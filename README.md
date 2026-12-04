@@ -60,4 +60,4 @@ Tests run against local servers. The `live-tests` feature enables the ones that 
 
 ## License
 
-[GPL-3.0-only](LICENSE).
+Licensed under either [Apache-2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), at your option. Contributions are accepted under the same terms.
