@@ -1,0 +1,305 @@
+//! State shared by the YouTube and YouTube Music providers of one resolver:
+//! visitor data, the current player script and the JavaScript engine.
+
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+
+use reqwest::header::USER_AGENT;
+use serde_json::{Value, json};
+use url::Url;
+
+use super::client::{self, BROWSER_USER_AGENT, Call, Cookie, Profile, WEB};
+use super::parse::str_at;
+use super::solver::{self, Challenge, JsEngine, PlayerScript, Solved};
+use crate::cache::Bounded;
+use crate::config::{CacheSettings, ResonareConfig};
+use crate::error::{Error, Result};
+use crate::net::Http;
+use crate::providers::ProviderContext;
+use crate::types::ProviderId;
+
+const VISITOR_TTL: u64 = 6 * 3600;
+const PLAYER_ID_TTL: u64 = 3600;
+const PLAYER_TTL: u64 = 24 * 3600;
+/// The `ias` build keeps the string literals the solver relies on.
+const PLAYER_PATH: &str = "player_ias.vflset/en_US/base.js";
+
+pub(super) struct Shared {
+    pub http: Http,
+    pub region: String,
+    pub cookie: Option<Cookie>,
+    visitor: Bounded<(), String>,
+    player_id: Bounded<(), String>,
+    players: Bounded<String, Arc<PlayerScript>>,
+    solved_n: Bounded<(String, String), String>,
+    js: JsEngine,
+}
+
+type Registry = Mutex<Vec<(Weak<ResonareConfig>, Weak<Shared>)>>;
+
+impl Shared {
+    /// Both providers built from one context get the same instance.
+    pub fn for_context(ctx: &ProviderContext) -> Arc<Self> {
+        static REGISTRY: Registry = Mutex::new(Vec::new());
+        let mut registry = REGISTRY.lock().unwrap_or_else(PoisonError::into_inner);
+        registry.retain(|(_, shared)| shared.strong_count() > 0);
+        let key = Arc::downgrade(&ctx.config);
+        if let Some(shared) = registry
+            .iter()
+            .find(|(config, _)| config.ptr_eq(&key))
+            .and_then(|(_, shared)| shared.upgrade())
+        {
+            return shared;
+        }
+        let shared = Arc::new(Self::new(ctx));
+        registry.push((key, Arc::downgrade(&shared)));
+        shared
+    }
+
+    fn new(ctx: &ProviderContext) -> Self {
+        // YouTube is not served in mainland China.
+        let region = ctx
+            .config
+            .market_codes()
+            .into_iter()
+            .find(|code| code != "CN")
+            .unwrap_or_else(|| "US".into());
+        let cookie = ctx
+            .config
+            .credentials
+            .youtube_cookie
+            .as_deref()
+            .and_then(Cookie::parse);
+        Self {
+            http: ctx.http.clone(),
+            region,
+            cookie,
+            visitor: Bounded::new(CacheSettings::new(VISITOR_TTL, 1), String::len),
+            player_id: Bounded::new(CacheSettings::new(PLAYER_ID_TTL, 1), String::len),
+            players: Bounded::new(CacheSettings::new(PLAYER_TTL, 2), |p| p.weight()),
+            solved_n: Bounded::new(CacheSettings::new(6 * 3600, 1024), String::len),
+            js: JsEngine::default(),
+        }
+    }
+
+    /// An InnerTube request. `authed` attaches the configured cookie where the
+    /// client accepts one.
+    pub async fn call(
+        &self,
+        provider: ProviderId,
+        profile: &Profile,
+        endpoint: &str,
+        body: Value,
+        visitor: Option<&str>,
+        authed: bool,
+    ) -> Result<Value> {
+        client::call(
+            &self.http,
+            Call {
+                provider,
+                profile,
+                endpoint,
+                body,
+                region: &self.region,
+                visitor,
+                cookie: self.cookie.as_ref().filter(|_| authed),
+            },
+        )
+        .await
+    }
+
+    /// Anonymous visitor identity. Player requests without one are much more
+    /// likely to be challenged, but its absence is not fatal.
+    pub async fn visitor(&self, provider: ProviderId) -> Option<String> {
+        self.visitor
+            .get_or_try((), async {
+                let response = self
+                    .call(provider, &WEB, "visitor_id", json!({}), None, false)
+                    .await?;
+                str_at(&response, "/responseContext/visitorData")
+                    .map(str::to_owned)
+                    .ok_or_else(|| Error::parse(provider, "no visitor data"))
+            })
+            .await
+            .map_err(|error| tracing::debug!(%error, "visitor data unavailable"))
+            .ok()
+    }
+
+    pub async fn forget_visitor(&self) {
+        self.visitor.invalidate(&()).await;
+    }
+
+    async fn asset(&self, provider: ProviderId, url: &str) -> Result<String> {
+        self.http
+            .text(
+                provider,
+                self.http.get(url).header(USER_AGENT, BROWSER_USER_AGENT),
+            )
+            .await
+    }
+
+    /// The current player script, fetched once per player version.
+    pub async fn player(&self, provider: ProviderId) -> Result<Arc<PlayerScript>> {
+        let id = self
+            .player_id
+            .get_or_try((), async {
+                let body = self
+                    .asset(provider, "https://www.youtube.com/iframe_api")
+                    .await?;
+                player_id(&body).ok_or_else(|| Error::parse(provider, "player version not found"))
+            })
+            .await?;
+        self.players
+            .get_or_try(id.clone(), async {
+                let url = format!("https://www.youtube.com/s/player/{id}/{PLAYER_PATH}");
+                let source = self.asset(provider, &url).await?;
+                solver::prepare(&id, &source)
+                    .map(Arc::new)
+                    .map_err(|reason| Error::parse(provider, reason))
+            })
+            .await
+    }
+
+    pub async fn solve(
+        &self,
+        provider: ProviderId,
+        script: &Arc<PlayerScript>,
+        challenge: Challenge,
+    ) -> Result<Solved> {
+        let key = challenge.n.as_ref().map(|n| (script.id.clone(), n.clone()));
+        if challenge.signature.is_none()
+            && let Some(key) = &key
+            && let Some(n) = self.solved_n.get(key).await
+        {
+            return Ok(Solved {
+                signature: None,
+                n: Some(n),
+            });
+        }
+        let solved = self
+            .js
+            .solve(script.clone(), challenge)
+            .await
+            .map_err(|reason| Error::parse(provider, reason))?;
+        if let (Some(key), Some(n)) = (key, &solved.n) {
+            self.solved_n.insert(key, n.clone()).await;
+        }
+        Ok(solved)
+    }
+
+    /// Applies the player challenges of one format address.
+    pub async fn unlock(
+        &self,
+        provider: ProviderId,
+        url: Option<&str>,
+        cipher: Option<&str>,
+    ) -> Result<Url> {
+        let bad = || Error::parse(provider, "malformed stream address");
+        let mut signature = None;
+        let mut signature_param = "signature".to_owned();
+        let address = match (url, cipher) {
+            (Some(url), _) => url.to_owned(),
+            (None, Some(cipher)) => {
+                let mut address = None;
+                for (key, value) in url::form_urlencoded::parse(cipher.as_bytes()) {
+                    match key.as_ref() {
+                        "url" => address = Some(value.into_owned()),
+                        "s" => signature = Some(value.into_owned()),
+                        "sp" => signature_param = value.into_owned(),
+                        _ => {}
+                    }
+                }
+                address.ok_or_else(bad)?
+            }
+            (None, None) => return Err(bad()),
+        };
+        let mut parsed = Url::parse(&address).map_err(|_| bad())?;
+        if parsed.scheme() != "https" {
+            return Err(bad());
+        }
+        let n = parsed
+            .query_pairs()
+            .find(|(key, _)| key == "n")
+            .map(|(_, value)| value.into_owned());
+        if signature.is_none() && n.is_none() {
+            return Ok(parsed);
+        }
+        let script = self.player(provider).await?;
+        let solved = self
+            .solve(provider, &script, Challenge { signature, n })
+            .await?;
+        let mut pairs: Vec<(String, String)> = parsed
+            .query_pairs()
+            .map(|(key, value)| (key.into_owned(), value.into_owned()))
+            .collect();
+        if let Some(n) = solved.n {
+            for pair in pairs.iter_mut().filter(|(key, _)| key == "n") {
+                pair.1.clone_from(&n);
+            }
+        }
+        if let Some(signature) = solved.signature {
+            pairs.push((signature_param, signature));
+        }
+        parsed.query_pairs_mut().clear().extend_pairs(pairs);
+        Ok(parsed)
+    }
+}
+
+/// Extracts the player version from the iframe API loader.
+fn player_id(body: &str) -> Option<String> {
+    body.match_indices("player").find_map(|(at, word)| {
+        // `player\/<8 hex>\/` or `player/<8 hex>/`.
+        let rest = body[at + word.len()..].trim_start_matches(['\\', '/']);
+        let id: String = rest.chars().take_while(char::is_ascii_hexdigit).collect();
+        (id.len() == 8 && rest[id.len()..].starts_with(['\\', '/'])).then_some(id)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_player_version() {
+        let body =
+            r"var url='https:\/\/www.youtube.com\/s\/player\/4478f82b\/www-widgetapi.vflset';";
+        assert_eq!(player_id(body).as_deref(), Some("4478f82b"));
+        assert_eq!(
+            player_id("/s/player/0000abcd/base.js").as_deref(),
+            Some("0000abcd")
+        );
+        assert_eq!(player_id("the player is loading"), None);
+    }
+
+    #[test]
+    fn providers_of_one_resolver_share_state() {
+        let config = Arc::new(ResonareConfig::default());
+        let http = Http::new(std::time::Duration::from_secs(1), 1, 16, false).unwrap();
+        let ctx = ProviderContext { http, config };
+        let first = Shared::for_context(&ctx);
+        assert!(Arc::ptr_eq(&first, &Shared::for_context(&ctx)));
+        let other = ProviderContext {
+            http: ctx.http.clone(),
+            config: Arc::new(ResonareConfig::default()),
+        };
+        assert!(!Arc::ptr_eq(&first, &Shared::for_context(&other)));
+    }
+
+    #[tokio::test]
+    async fn plain_addresses_need_no_player() {
+        let config = Arc::new(ResonareConfig::default());
+        let http = Http::new(std::time::Duration::from_secs(1), 1, 16, false).unwrap();
+        let shared = Shared::for_context(&ProviderContext { http, config });
+        let url = "https://r1.googlevideo.com/videoplayback?expire=1&itag=251";
+        let unlocked = shared
+            .unlock(ProviderId::YouTube, Some(url), None)
+            .await
+            .unwrap();
+        assert_eq!(unlocked.as_str(), url);
+        assert!(
+            shared
+                .unlock(ProviderId::YouTube, Some("http://x.example/a"), None)
+                .await
+                .is_err()
+        );
+    }
+}
