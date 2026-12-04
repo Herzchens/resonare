@@ -1,0 +1,919 @@
+//! Bilibili videos and the audio zone through the web API. Anonymous DASH audio
+//! needs a `Referer`; paid and members-only items are refused.
+//!
+//! Track ids: `BVxxxxxxxxxx`, `BVxxxxxxxxxx:2` (page), `au123` (audio zone).
+//! Collection ids: `am123` (audio menu), `ml123` (favourites),
+//! `season:mid:id` (video season).
+
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use async_trait::async_trait;
+use md5::{Digest, Md5};
+use reqwest::header::{COOKIE, HeaderValue, REFERER, USER_AGENT};
+use serde_json::Value;
+use url::Url;
+
+use crate::cache::Bounded;
+use crate::config::{CacheSettings, ResonareConfig};
+use crate::error::{Error, Result};
+use crate::net::Http;
+use crate::provider::{Capabilities, Link, Provider, SearchHit, SearchRequest};
+use crate::providers::ProviderContext;
+use crate::types::{Codec, Collection, Container, EntityKind, MediaSource, ProviderId, TrackInfo};
+
+const ID: ProviderId = ProviderId::Bilibili;
+const API: &str = "https://api.bilibili.com";
+const AUDIO_API: &str = "https://www.bilibili.com/audio/music-service-c/web";
+const SITE: &str = "https://www.bilibili.com/";
+const AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0 Safari/537.36";
+const PREVIEW_TOLERANCE: Duration = Duration::from_secs(10);
+/// `getMixinKey` permutation of the web player.
+const MIXIN: [usize; 32] = [
+    46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35, 27, 43, 5, 49, 33, 9, 42, 19, 29,
+    28, 14, 39, 12, 38, 41, 13,
+];
+
+pub struct Bilibili {
+    http: Http,
+    config: Arc<ResonareConfig>,
+    wbi_key: Bounded<(), String>,
+    visitor: Bounded<(), String>,
+}
+
+impl Bilibili {
+    pub fn new(ctx: &ProviderContext) -> Self {
+        Self {
+            http: ctx.http.clone(),
+            config: ctx.config.clone(),
+            wbi_key: Bounded::new(CacheSettings::new(3600, 1), String::len),
+            visitor: Bounded::new(CacheSettings::new(86_400, 1), String::len),
+        }
+    }
+
+    fn user_cookie(&self) -> Option<&str> {
+        self.config
+            .credentials
+            .bilibili_cookie
+            .as_deref()
+            .filter(|c| !c.trim().is_empty())
+    }
+
+    async fn send(&self, url: &str, cookie: Option<&str>) -> Result<Value> {
+        let mut request = self
+            .http
+            .get(url)
+            .header(USER_AGENT, AGENT)
+            .header(REFERER, SITE);
+        // The account cookie wins over the anonymous visitor cookie.
+        if let Some(cookie) = self.user_cookie().or(cookie) {
+            let mut value = HeaderValue::from_str(cookie)
+                .map_err(|_| Error::auth(ID, "bilibili_cookie is not a valid header value"))?;
+            value.set_sensitive(true);
+            request = request.header(COOKIE, value);
+        }
+        self.http
+            .json(ID, request)
+            .await
+            .map_err(|error| match error {
+                // 412 is the site's risk control.
+                Error::Unavailable { reason, .. } if reason == "HTTP 412" => Error::RateLimited {
+                    provider: ID,
+                    retry_after: None,
+                },
+                other => other,
+            })
+    }
+
+    /// GET returning the `data` member of a successful envelope.
+    async fn api(&self, base: &str, query: &[(&str, &str)]) -> Result<Value> {
+        let url = Url::parse_with_params(base, query)
+            .map_err(|_| Error::parse(ID, "invalid request URL"))?;
+        let url = if query.is_empty() { base } else { url.as_str() };
+        data(self.send(url, None).await?)
+    }
+
+    async fn wbi_key(&self) -> Result<String> {
+        self.wbi_key
+            .get_or_try((), async {
+                // `nav` answers "not logged in" but still carries the keys.
+                let value = self
+                    .send(&format!("{API}/x/web-interface/nav"), None)
+                    .await?;
+                let images = &value["data"]["wbi_img"];
+                let stem = |field: &str| {
+                    images[field]
+                        .as_str()
+                        .and_then(|u| u.rsplit('/').next())
+                        .and_then(|f| f.split('.').next())
+                };
+                match (stem("img_url"), stem("sub_url")) {
+                    (Some(img), Some(sub)) => mixin_key(img, sub)
+                        .ok_or_else(|| Error::parse(ID, "unexpected signing keys")),
+                    _ => Err(Error::parse(ID, "missing signing keys")),
+                }
+            })
+            .await
+    }
+
+    async fn signed(&self, path: &str, params: &[(&str, &str)]) -> Result<Value> {
+        let key = self.wbi_key().await?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let query = sign(params, &key, now);
+        let result = data(self.send(&format!("{API}{path}?{query}"), None).await?);
+        if matches!(result, Err(Error::AccessDenied { .. })) {
+            // Keys rotate daily; refetch on the next call.
+            self.wbi_key.invalidate(&()).await;
+        }
+        result
+    }
+
+    async fn video(&self, bvid: &str) -> Result<Value> {
+        let field = if bvid.starts_with("BV") {
+            "bvid"
+        } else {
+            "aid"
+        };
+        let value = bvid.strip_prefix("av").unwrap_or(bvid);
+        self.signed("/x/web-interface/wbi/view", &[(field, value)])
+            .await
+    }
+
+    async fn audio_info(&self, sid: &str) -> Result<Value> {
+        self.api(&format!("{AUDIO_API}/song/info"), &[("sid", sid)])
+            .await
+    }
+
+    /// The anonymous device id search expects, issued by a public endpoint.
+    async fn visitor_cookie(&self) -> Result<String> {
+        self.visitor
+            .get_or_try((), async {
+                let data = self
+                    .api(&format!("{API}/x/frontend/finger/spi"), &[])
+                    .await?;
+                data["b_3"]
+                    .as_str()
+                    .map(|b3| format!("buvid3={b3}"))
+                    .ok_or_else(|| Error::parse(ID, "missing visitor id"))
+            })
+            .await
+    }
+
+    async fn video_audio(&self, bvid: &str, page: usize) -> Result<MediaSource> {
+        let video = self.video(bvid).await?;
+        check_rights(&video)?;
+        let part = &video["pages"][page - 1];
+        let cid = part["cid"]
+            .as_u64()
+            .ok_or_else(|| Error::NotFound(format!("{ID}: no such page")))?
+            .to_string();
+        let bvid = text(&video["bvid"]).ok_or_else(|| Error::parse(ID, "video without bvid"))?;
+        let play = self
+            .signed(
+                "/x/player/wbi/playurl",
+                &[("bvid", &bvid), ("cid", &cid), ("fnval", "16")],
+            )
+            .await?;
+        media_from_playurl(&play, part["duration"].as_u64().map(Duration::from_secs))
+    }
+
+    async fn zone_audio(&self, sid: &str) -> Result<MediaSource> {
+        let data = self
+            .api(&format!("{AUDIO_API}/url"), &[("sid", sid)])
+            .await?;
+        media_from_zone(&data)
+    }
+}
+
+/// Unwraps `{code, data}`.
+fn data(mut value: Value) -> Result<Value> {
+    match value["code"].as_i64() {
+        Some(0) => {}
+        Some(-404 | 62002 | 62004 | 7_201_006 | 11010) => {
+            return Err(Error::NotFound(format!("{ID}: no such item")));
+        }
+        Some(-101) => return Err(Error::auth(ID, "login required")),
+        Some(-403 | -10403 | 62012 | 11011) => {
+            return Err(Error::denied(ID, "private or restricted item"));
+        }
+        Some(-352 | -412 | -509 | -799) => {
+            return Err(Error::RateLimited {
+                provider: ID,
+                retry_after: None,
+            });
+        }
+        Some(code) => return Err(Error::unavailable(ID, format!("API code {code}"))),
+        None => return Err(Error::parse(ID, "response without code")),
+    }
+    let data = value["data"].take();
+    if data["v_voucher"].is_string() {
+        // A human verification challenge; it is not worked around.
+        return Err(Error::denied(ID, "verification challenge required"));
+    }
+    if data.is_null() {
+        return Err(Error::NotFound(format!("{ID}: no data")));
+    }
+    Ok(data)
+}
+
+fn mixin_key(img: &str, sub: &str) -> Option<String> {
+    let lookup: Vec<char> = img.chars().chain(sub.chars()).collect();
+    MIXIN.iter().map(|&i| lookup.get(i).copied()).collect()
+}
+
+fn encode(value: &str) -> String {
+    let mut out = String::new();
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(char::from(byte));
+            }
+            // The server drops these before verifying.
+            b'!' | b'\'' | b'(' | b')' | b'*' => {}
+            other => out.push_str(&format!("%{other:02X}")),
+        }
+    }
+    out
+}
+
+/// WBI signature: md5 over the sorted query followed by the mixin key.
+fn sign(params: &[(&str, &str)], key: &str, timestamp: u64) -> String {
+    let timestamp = timestamp.to_string();
+    let mut all: Vec<(&str, &str)> = params.to_vec();
+    all.push(("wts", &timestamp));
+    all.sort_unstable();
+    let query = all
+        .iter()
+        .map(|(k, v)| format!("{k}={}", encode(v)))
+        .collect::<Vec<_>>()
+        .join("&");
+    let digest = Md5::digest(format!("{query}{key}"));
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    format!("{query}&w_rid={hex}")
+}
+
+fn text(v: &Value) -> Option<String> {
+    v.as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn artwork(v: &Value) -> Option<String> {
+    let url = text(v)?;
+    Some(if let Some(rest) = url.strip_prefix("http://") {
+        format!("https://{rest}")
+    } else if url.starts_with("//") {
+        format!("https:{url}")
+    } else {
+        url
+    })
+}
+
+/// Search titles carry highlight tags and HTML entities.
+fn clean_title(title: &str) -> String {
+    let mut out = String::with_capacity(title.len());
+    let mut rest = title;
+    while let Some(start) = rest.find("<em") {
+        out.push_str(&rest[..start]);
+        rest = rest[start..]
+            .find('>')
+            .map_or("", |end| &rest[start + end + 1..]);
+    }
+    out.push_str(rest);
+    out.replace("</em>", "")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&")
+}
+
+/// Seconds as a number, or `m:ss` as search returns it.
+fn duration_of(v: &Value) -> Option<Duration> {
+    let seconds = v.as_u64().or_else(|| {
+        v.as_str()?.split(':').try_fold(0u64, |total, part| {
+            total.checked_mul(60)?.checked_add(part.parse().ok()?)
+        })
+    })?;
+    (seconds > 0).then(|| Duration::from_secs(seconds))
+}
+
+fn video_url(bvid: &str, page: usize) -> String {
+    if page > 1 {
+        format!("{SITE}video/{bvid}?p={page}")
+    } else {
+        format!("{SITE}video/{bvid}")
+    }
+}
+
+/// Video entries of view, related, favourites, season and search responses.
+fn video_from(v: &Value) -> Option<TrackInfo> {
+    let bvid = text(&v["bvid"]).filter(|b| is_bvid(b))?;
+    let title = clean_title(v["title"].as_str()?);
+    let mut track = TrackInfo::new(ID, &bvid, video_url(&bvid, 1), title);
+    track.artists = text(&v["owner"]["name"])
+        .or_else(|| text(&v["upper"]["name"]))
+        .or_else(|| text(&v["author"]))
+        .into_iter()
+        .collect();
+    track.duration = duration_of(&v["duration"]);
+    track.artwork = artwork(&v["pic"]).or_else(|| artwork(&v["cover"]));
+    track.popularity = v["stat"]["view"]
+        .as_u64()
+        .or_else(|| v["cnt_info"]["play"].as_u64())
+        .or_else(|| v["play"].as_u64());
+    Some(track)
+}
+
+fn audio_from(v: &Value) -> Option<TrackInfo> {
+    let sid = v["id"].as_u64()?;
+    let mut track = TrackInfo::new(
+        ID,
+        format!("au{sid}"),
+        format!("{SITE}audio/au{sid}"),
+        text(&v["title"])?,
+    );
+    track.artists = text(&v["author"])
+        .or_else(|| text(&v["uname"]))
+        .into_iter()
+        .collect();
+    track.duration = duration_of(&v["duration"]);
+    track.artwork = artwork(&v["cover"]);
+    track.popularity = v["statistic"]["play"].as_u64();
+    Some(track)
+}
+
+fn check_rights(video: &Value) -> Result<()> {
+    let rights = &video["rights"];
+    if ["pay", "ugc_pay", "arc_pay"]
+        .iter()
+        .any(|key| rights[*key] == 1)
+        || video["is_upower_exclusive"] == true
+    {
+        return Err(Error::denied(ID, "paid or supporters-only video"));
+    }
+    Ok(())
+}
+
+fn stream(url: &str) -> MediaSource {
+    let mut source = MediaSource::progressive(ID, url);
+    source.expires_at = Url::parse(url).ok().and_then(|u| {
+        let (_, value) = u.query_pairs().find(|(k, _)| k == "deadline")?;
+        UNIX_EPOCH.checked_add(Duration::from_secs(value.parse().ok()?))
+    });
+    source.headers = vec![
+        ("User-Agent".into(), AGENT.into()),
+        ("Referer".into(), SITE.into()),
+    ];
+    source.container = Container::Mp4;
+    source.codec = Codec::Aac;
+    source
+}
+
+fn media_from_playurl(play: &Value, full: Option<Duration>) -> Result<MediaSource> {
+    let served = play["timelength"].as_u64().map(Duration::from_millis);
+    if let (Some(served), Some(full)) = (served, full)
+        && served + PREVIEW_TOLERANCE < full
+    {
+        return Err(Error::denied(ID, "only a preview is offered"));
+    }
+    let best = play["dash"]["audio"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .max_by_key(|a| a["bandwidth"].as_u64());
+    if let Some(audio) = best {
+        let url = audio["baseUrl"]
+            .as_str()
+            .or_else(|| audio["base_url"].as_str())
+            .ok_or_else(|| Error::parse(ID, "audio stream without URL"))?;
+        let mut source = stream(url);
+        source.bitrate_bps = audio["bandwidth"]
+            .as_u64()
+            .and_then(|b| u32::try_from(b).ok());
+        return Ok(source);
+    }
+    // Old uploads only have a single muxed MP4.
+    match play["durl"].as_array().map(Vec::as_slice) {
+        Some([only])
+            if play["format"]
+                .as_str()
+                .is_some_and(|f| f.starts_with("mp4")) =>
+        {
+            let url = only["url"]
+                .as_str()
+                .ok_or_else(|| Error::parse(ID, "stream without URL"))?;
+            let mut source = stream(url);
+            source.content_length = only["size"].as_u64();
+            Ok(source)
+        }
+        Some(_) => Err(Error::Unsupported(format!("{ID} segmented legacy video"))),
+        None => Err(Error::denied(ID, "no stream offered")),
+    }
+}
+
+fn media_from_zone(data: &Value) -> Result<MediaSource> {
+    // Type -1 is the trial clip of a paid song.
+    if data["type"] == -1 {
+        return Err(Error::denied(ID, "only a trial clip is available"));
+    }
+    let url = data["cdns"][0]
+        .as_str()
+        .ok_or_else(|| Error::denied(ID, "no stream offered"))?;
+    let mut source = stream(url);
+    source.content_length = data["size"].as_u64();
+    Ok(source)
+}
+
+fn is_bvid(s: &str) -> bool {
+    s.len() == 12 && s.starts_with("BV") && s.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+fn is_numeric(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn prefixed<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    s.strip_prefix(prefix).filter(|rest| is_numeric(rest))
+}
+
+enum TrackRef<'a> {
+    Video { id: &'a str, page: usize },
+    Audio(&'a str),
+}
+
+fn track_ref(id: &str) -> Result<TrackRef<'_>> {
+    if let Some(sid) = prefixed(id, "au") {
+        return Ok(TrackRef::Audio(sid));
+    }
+    let (video, page) = match id.split_once(':') {
+        Some((video, page)) => (video, page.parse().ok().filter(|p| *p > 0)),
+        None => (id, Some(1)),
+    };
+    match page {
+        Some(page) if is_bvid(video) || prefixed(video, "av").is_some() => {
+            Ok(TrackRef::Video { id: video, page })
+        }
+        _ => Err(Error::NotFound(format!("{ID}: invalid id"))),
+    }
+}
+
+fn parse_link(url: &Url) -> Option<Link> {
+    let host = url.host_str()?;
+    if !matches!(
+        host,
+        "bilibili.com" | "www.bilibili.com" | "m.bilibili.com" | "space.bilibili.com"
+    ) {
+        return None;
+    }
+    let segments: Vec<&str> = url.path_segments()?.filter(|s| !s.is_empty()).collect();
+    let query = |name: &str| {
+        url.query_pairs()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.into_owned())
+            .filter(|v| is_numeric(v))
+    };
+    let playlist = |id: String| Some(Link::new(EntityKind::Playlist, id));
+    if host == "space.bilibili.com" {
+        return match segments.as_slice() {
+            [_, "favlist"] => playlist(format!("ml{}", query("fid")?)),
+            [mid, "channel", "collectiondetail"] if is_numeric(mid) => {
+                playlist(format!("season:{mid}:{}", query("sid")?))
+            }
+            [mid, "lists", sid]
+                if is_numeric(mid)
+                    && is_numeric(sid)
+                    && url.query_pairs().any(|(k, v)| k == "type" && v == "season") =>
+            {
+                playlist(format!("season:{mid}:{sid}"))
+            }
+            _ => None,
+        };
+    }
+    match segments.as_slice() {
+        ["video", id] if is_bvid(id) || prefixed(id, "av").is_some() => {
+            let id = match query("p").filter(|p| p != "1" && p != "0") {
+                Some(page) => format!("{id}:{page}"),
+                None => (*id).to_owned(),
+            };
+            Some(Link::new(EntityKind::Video, id))
+        }
+        ["audio", id] if prefixed(id, "au").is_some() => Some(Link::new(EntityKind::Track, *id)),
+        ["audio", id] if prefixed(id, "am").is_some() => playlist((*id).to_owned()),
+        ["medialist", "detail" | "play", id] | ["list", id] if prefixed(id, "ml").is_some() => {
+            playlist((*id).to_owned())
+        }
+        _ => None,
+    }
+}
+
+#[async_trait]
+impl Provider for Bilibili {
+    fn id(&self) -> ProviderId {
+        ID
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            search: true,
+            search_albums: false,
+            search_artists: false,
+            search_playlists: false,
+            collections: true,
+            audio: true,
+            related: true,
+            requires_auth: false,
+        }
+    }
+
+    fn parse_url(&self, url: &Url) -> Option<Link> {
+        parse_link(url)
+    }
+
+    async fn expand_url(&self, url: &Url) -> Result<Option<Url>> {
+        if !matches!(url.host_str(), Some("b23.tv" | "bili2233.cn")) {
+            return Ok(None);
+        }
+        let request = self.http.get(url.as_str()).header(USER_AGENT, AGENT);
+        let response = self.http.send(ID, request).await?;
+        Ok(Some(response.url().clone()))
+    }
+
+    async fn search(&self, request: &SearchRequest) -> Result<Vec<SearchHit>> {
+        if !matches!(request.kind, EntityKind::Track | EntityKind::Video) {
+            return Err(Error::Unsupported(format!(
+                "{ID} {:?} search",
+                request.kind
+            )));
+        }
+        let visitor = self.visitor_cookie().await?;
+        let url = Url::parse_with_params(
+            &format!("{API}/x/web-interface/search/type"),
+            &[
+                ("search_type", "video"),
+                ("keyword", &request.query),
+                ("page", "1"),
+            ],
+        )
+        .map_err(|_| Error::parse(ID, "invalid request URL"))?;
+        let found = data(self.send(url.as_str(), Some(&visitor)).await?)?;
+        Ok(found["result"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|v| v["type"] == "video" && v["is_pay"] != 1)
+            .filter_map(video_from)
+            .take(request.limit)
+            .map(SearchHit::track)
+            .collect())
+    }
+
+    async fn track(&self, id: &str) -> Result<TrackInfo> {
+        match track_ref(id)? {
+            TrackRef::Audio(sid) => audio_from(&self.audio_info(sid).await?)
+                .ok_or_else(|| Error::parse(ID, "incomplete audio entry")),
+            TrackRef::Video { id: video, page } => {
+                let value = self.video(video).await?;
+                let mut track =
+                    video_from(&value).ok_or_else(|| Error::parse(ID, "incomplete video"))?;
+                let pages = value["pages"].as_array().map_or(0, Vec::len);
+                if pages > 1 || page > 1 {
+                    let part = &value["pages"][page - 1];
+                    if part.is_null() {
+                        return Err(Error::NotFound(format!("{ID}: no such page")));
+                    }
+                    // The part name identifies the recording within the upload.
+                    if let Some(name) = text(&part["part"]) {
+                        track.album = Some(std::mem::replace(&mut track.title, name));
+                    }
+                    track.duration = duration_of(&part["duration"]);
+                    track.url = video_url(&track.id, page);
+                }
+                track.id = id.to_owned();
+                Ok(track)
+            }
+        }
+    }
+
+    async fn collection(&self, link: &Link, limit: usize) -> Result<Collection> {
+        let id = link.id.as_str();
+        let (url, title, author, artwork_url, mut tracks, total, more) =
+            if let Some(menu) = prefixed(id, "am") {
+                let info = self
+                    .api(&format!("{AUDIO_API}/menu/info"), &[("sid", menu)])
+                    .await?;
+                let mut tracks = Vec::new();
+                let mut total = 0;
+                let mut page = 1;
+                while tracks.len() < limit {
+                    let number = page.to_string();
+                    let songs = self
+                        .api(
+                            &format!("{AUDIO_API}/song/of-menu"),
+                            &[("sid", menu), ("pn", &number), ("ps", "100")],
+                        )
+                        .await?;
+                    total = songs["totalSize"].as_u64().unwrap_or_default() as usize;
+                    let before = tracks.len();
+                    tracks.extend(
+                        songs["data"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(audio_from),
+                    );
+                    if tracks.len() == before || page >= songs["pageCount"].as_u64().unwrap_or(1) {
+                        break;
+                    }
+                    page += 1;
+                }
+                (
+                    format!("{SITE}audio/{id}"),
+                    text(&info["title"]),
+                    text(&info["uname"]),
+                    artwork(&info["cover"]),
+                    tracks,
+                    Some(total),
+                    false,
+                )
+            } else if let Some(media) = prefixed(id, "ml") {
+                let mut tracks = Vec::new();
+                let mut info = Value::Null;
+                let mut page = 1u32;
+                let mut more = true;
+                while more && tracks.len() < limit {
+                    let number = page.to_string();
+                    let mut list = self
+                        .api(
+                            &format!("{API}/x/v3/fav/resource/list"),
+                            &[
+                                ("media_id", media),
+                                ("pn", &number),
+                                ("ps", "20"),
+                                ("platform", "web"),
+                            ],
+                        )
+                        .await?;
+                    more = list["has_more"] == true;
+                    tracks.extend(
+                        list["medias"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            // Type 2 is a video; deleted entries keep attr != 0.
+                            .filter(|m| m["type"] == 2 && m["attr"].as_u64().unwrap_or(0) & 1 == 0)
+                            .filter_map(video_from),
+                    );
+                    info = list["info"].take();
+                    page += 1;
+                }
+                (
+                    format!("{SITE}medialist/detail/{id}"),
+                    text(&info["title"]),
+                    text(&info["upper"]["name"]),
+                    artwork(&info["cover"]),
+                    tracks,
+                    info["media_count"].as_u64().map(|c| c as usize),
+                    more,
+                )
+            } else {
+                let (mid, season) = id
+                    .strip_prefix("season:")
+                    .and_then(|rest| rest.split_once(':'))
+                    .filter(|(m, s)| is_numeric(m) && is_numeric(s))
+                    .ok_or_else(|| Error::NotFound(format!("{ID}: invalid collection id")))?;
+                let mut tracks = Vec::new();
+                let mut meta = Value::Null;
+                let mut page = 1u32;
+                let mut total = 0;
+                while tracks.len() < limit {
+                    let number = page.to_string();
+                    let mut list = self
+                        .api(
+                            &format!("{API}/x/polymer/web-space/seasons_archives_list"),
+                            &[
+                                ("mid", mid),
+                                ("season_id", season),
+                                ("page_num", &number),
+                                ("page_size", "30"),
+                            ],
+                        )
+                        .await?;
+                    total = list["page"]["total"].as_u64().unwrap_or_default() as usize;
+                    let before = tracks.len();
+                    tracks.extend(
+                        list["archives"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(video_from),
+                    );
+                    meta = list["meta"].take();
+                    if tracks.len() == before || tracks.len() >= total {
+                        break;
+                    }
+                    page += 1;
+                }
+                (
+                    format!("https://space.bilibili.com/{mid}/lists/{season}?type=season"),
+                    text(&meta["name"]),
+                    None,
+                    artwork(&meta["cover"]),
+                    tracks,
+                    Some(total),
+                    false,
+                )
+            };
+        let found = tracks.len();
+        tracks.truncate(limit);
+        Ok(Collection {
+            provider: ID,
+            kind: EntityKind::Playlist,
+            id: link.id.clone(),
+            url,
+            title: title.ok_or_else(|| Error::parse(ID, "missing title"))?,
+            author,
+            artwork: artwork_url,
+            truncated: more
+                || found > tracks.len()
+                || total.is_some_and(|t| t > found && found >= limit),
+            total,
+            tracks,
+        })
+    }
+
+    async fn resolve_audio(&self, track: &TrackInfo) -> Result<MediaSource> {
+        match track_ref(&track.id)? {
+            TrackRef::Audio(sid) => self.zone_audio(sid).await,
+            TrackRef::Video { id, page } => self.video_audio(id, page).await,
+        }
+    }
+
+    async fn related(&self, seed: &TrackInfo, limit: usize) -> Result<Vec<TrackInfo>> {
+        let TrackRef::Video { id, .. } = track_ref(&seed.id)? else {
+            return Err(Error::Unsupported(format!("{ID} audio zone related")));
+        };
+        let field = if id.starts_with("BV") { "bvid" } else { "aid" };
+        let value = id.strip_prefix("av").unwrap_or(id);
+        let list = self
+            .api(
+                &format!("{API}/x/web-interface/archive/related"),
+                &[(field, value)],
+            )
+            .await?;
+        Ok(list
+            .as_array()
+            .ok_or_else(|| Error::parse(ID, "related is not a list"))?
+            .iter()
+            .filter_map(video_from)
+            .take(limit)
+            .collect())
+    }
+
+    async fn health(&self) -> Result<()> {
+        self.video("BV1Yt411u7UD").await.map(|_| ())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn link(url: &str) -> Option<Link> {
+        parse_link(&Url::parse(url).unwrap())
+    }
+
+    #[test]
+    fn parses_links() {
+        assert_eq!(
+            link("https://www.bilibili.com/video/BV1Yt411u7UD/?spm=1&p=2"),
+            Some(Link::new(EntityKind::Video, "BV1Yt411u7UD:2"))
+        );
+        assert_eq!(
+            link("https://m.bilibili.com/video/av170001"),
+            Some(Link::new(EntityKind::Video, "av170001"))
+        );
+        assert_eq!(
+            link("https://www.bilibili.com/audio/au1003142"),
+            Some(Link::new(EntityKind::Track, "au1003142"))
+        );
+        for (url, id) in [
+            ("https://www.bilibili.com/audio/am10624", "am10624"),
+            (
+                "https://www.bilibili.com/medialist/detail/ml1103407912",
+                "ml1103407912",
+            ),
+            (
+                "https://space.bilibili.com/84912/favlist?fid=1103407912",
+                "ml1103407912",
+            ),
+            (
+                "https://space.bilibili.com/8251621/channel/collectiondetail?sid=624793",
+                "season:8251621:624793",
+            ),
+            (
+                "https://space.bilibili.com/8251621/lists/624793?type=season",
+                "season:8251621:624793",
+            ),
+        ] {
+            assert_eq!(
+                link(url),
+                Some(Link::new(EntityKind::Playlist, id)),
+                "{url}"
+            );
+        }
+        assert_eq!(link("https://www.bilibili.com/video/xyz"), None);
+    }
+
+    /// Published reference keys of the signing scheme.
+    #[test]
+    fn signs_requests() {
+        let key = mixin_key(
+            "7cd084941338484aae1ad9425b84077c",
+            "4932caff0ff746eab6f01bf08b70ac45",
+        )
+        .unwrap();
+        assert_eq!(key, "ea1db124af3c7062474693fa704f4ff8");
+        let query = sign(
+            &[("zab", "1919810"), ("foo", "114"), ("bar", "514")],
+            &key,
+            1_702_204_169,
+        );
+        assert_eq!(
+            query,
+            "bar=514&foo=114&wts=1702204169&zab=1919810&w_rid=8f6f2b5b3d485fe1886cec6a0be8c5d4"
+        );
+        assert_eq!(encode("a b(c)*"), "a%20bc");
+    }
+
+    #[test]
+    fn parses_search_entries_and_streams() {
+        let track = video_from(&json!({
+            "bvid": "BV1Yt411u7UD", "title": "a <em class=\"keyword\">b</em> &amp; c",
+            "author": "up", "duration": "3:01", "pic": "//i0.hdslb.com/x.jpg", "play": 5
+        }))
+        .unwrap();
+        assert_eq!(track.title, "a b & c");
+        assert_eq!(track.duration, Some(Duration::from_secs(181)));
+        assert_eq!(track.artwork.as_deref(), Some("https://i0.hdslb.com/x.jpg"));
+
+        let play = json!({"timelength": 181_000, "dash": {"audio": [
+            {"baseUrl": "https://c/low.m4s", "bandwidth": 1},
+            {"baseUrl": "https://c/high.m4s?deadline=100", "bandwidth": 2}
+        ]}});
+        let source = media_from_playurl(&play, Some(Duration::from_secs(181))).unwrap();
+        assert!(source.url.contains("high"));
+        assert!(source.expires_at.is_some());
+        assert!(source.headers.iter().any(|(k, _)| k == "Referer"));
+        assert!(media_from_playurl(&play, Some(Duration::from_secs(600))).is_err());
+        assert!(media_from_zone(&json!({"type": -1, "cdns": ["https://x"]})).is_err());
+        assert!(check_rights(&json!({"rights": {"ugc_pay": 1}})).is_err());
+        assert!(matches!(
+            data(json!({"code": 0, "data": {"v_voucher": "x"}})),
+            Err(Error::AccessDenied { .. })
+        ));
+    }
+}
+
+#[cfg(all(test, feature = "live-tests"))]
+mod live {
+    use super::*;
+
+    async fn play(p: &Bilibili, track: &TrackInfo) {
+        let source = p.resolve_audio(track).await.unwrap();
+        let mut request = p.http.get(&source.url).header("Range", "bytes=0-4095");
+        for (name, value) in &source.headers {
+            request = request.header(name, value);
+        }
+        let mut response = p.http.send(ID, request).await.unwrap();
+        assert!(!response.chunk().await.unwrap().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn live_metadata_and_audio() {
+        let p = Bilibili::new(&ProviderContext {
+            http: Http::new(Duration::from_secs(25), 4, 8 << 20, false).unwrap(),
+            config: Arc::new(ResonareConfig::default()),
+        });
+        let video = p.track("BV1Yt411u7UD").await.unwrap();
+        play(&p, &video).await;
+        let audio = p.track("au1003142").await.unwrap();
+        play(&p, &audio).await;
+        assert!(!p.related(&video, 3).await.unwrap().is_empty());
+        for id in ["am10624", "ml1103407912", "season:8251621:624793"] {
+            match p.collection(&Link::new(EntityKind::Playlist, id), 3).await {
+                Ok(list) => println!("{id}: {} tracks", list.tracks.len()),
+                Err(error) => println!("{id}: {error}"),
+            }
+        }
+        match p.search(&SearchRequest::tracks("yellow tsukimi", 3)).await {
+            Ok(hits) => println!("search hits: {}", hits.len()),
+            Err(error) => println!("search refused: {error}"),
+        }
+        p.health().await.unwrap();
+    }
+}
