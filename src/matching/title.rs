@@ -387,7 +387,10 @@ mod tests {
     #[test]
     fn versions_in_brackets_and_suffixes() {
         assert_eq!(parse("Song (Live)").versions, [Version::Live]);
-        assert_eq!(parse("Song - Acoustic Version").versions, [Version::Acoustic]);
+        assert_eq!(
+            parse("Song - Acoustic Version").versions,
+            [Version::Acoustic]
+        );
         assert_eq!(parse("Song (KAIZ Remix)").versions, [Version::Remix]);
         assert_eq!(parse("晴天 现场版").versions, [Version::Live]);
         assert_eq!(parse("Song (Original Mix)").versions, []);

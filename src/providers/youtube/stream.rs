@@ -1,0 +1,372 @@
+//! Audio resolution: client rotation, format selection and delivery proof.
+
+use std::time::Duration;
+
+use reqwest::StatusCode;
+use reqwest::header::{CONTENT_RANGE, RANGE, USER_AGENT};
+use serde_json::{Value, json};
+use tokio::time::Instant;
+use url::Url;
+
+use super::client::{ANDROID_VR, Profile, TV, VISIONOS};
+use super::player::{self, AudioFormat, Playability};
+use super::session::Shared;
+use super::solver::Challenge;
+use crate::error::{Error, Result};
+use crate::types::{Codec, Container, Delivery, MediaSource, ProviderId};
+
+/// Tried in order. VISIONOS needs no JavaScript; TV covers what it refuses.
+const CLIENTS: [&Profile; 3] = [&VISIONOS, &TV, &ANDROID_VR];
+const PROBE_BYTES: u64 = 1024;
+
+enum Failure {
+    Refused(Playability),
+    /// The item is playable but no stream could be proven to deliver.
+    Delivery(String),
+    Transport(Error),
+}
+
+impl From<Error> for Failure {
+    fn from(error: Error) -> Self {
+        Self::Transport(error)
+    }
+}
+
+/// Keeps the most meaningful reason across clients. Transient causes outrank
+/// restrictions so that they are never cached as a permanent answer.
+#[derive(Default)]
+struct Failures {
+    delivery: Option<Error>,
+    transport: Option<Error>,
+    restricted: Option<Error>,
+    missing: Option<Error>,
+    unplayable: Option<Error>,
+}
+
+impl Failures {
+    fn record(&mut self, provider: ProviderId, failure: Failure) {
+        match failure {
+            Failure::Delivery(reason) => {
+                self.delivery = Some(Error::unavailable(provider, reason));
+            }
+            Failure::Transport(error) => self.transport = Some(error),
+            Failure::Refused(playability) => {
+                let slot = match playability {
+                    Playability::AgeRestricted | Playability::SignInRequired(_) => {
+                        &mut self.restricted
+                    }
+                    Playability::Missing(_) => &mut self.missing,
+                    _ => &mut self.unplayable,
+                };
+                *slot = playability.error(provider);
+            }
+        }
+    }
+
+    fn into_error(self, provider: ProviderId) -> Error {
+        self.delivery
+            .or(self.transport)
+            .or(self.restricted)
+            .or(self.missing)
+            .or(self.unplayable)
+            .unwrap_or_else(|| Error::unavailable(provider, "no client could be tried"))
+    }
+}
+
+pub(super) async fn resolve(
+    shared: &Shared,
+    provider: ProviderId,
+    id: &str,
+) -> Result<MediaSource> {
+    let mut failures = Failures::default();
+    let mut challenged = false;
+    for profile in CLIENTS {
+        // After a bot check only a signed-in request is worth sending.
+        if challenged && !profile.cookies {
+            continue;
+        }
+        match attempt(shared, provider, profile, id).await {
+            Ok(source) => {
+                tracing::debug!(
+                    client = profile.name,
+                    video = id,
+                    host = %source.host(),
+                    "resolved audio"
+                );
+                return Ok(source);
+            }
+            Err(Failure::Refused(Playability::BotCheck)) => {
+                tracing::warn!(client = profile.name, "YouTube bot check");
+                shared.forget_visitor().await;
+                challenged = true;
+                if shared.cookie.is_none() || profile.cookies {
+                    break;
+                }
+            }
+            Err(failure) => {
+                let reason = match &failure {
+                    Failure::Refused(playability) => format!("{playability:?}"),
+                    Failure::Delivery(reason) => reason.clone(),
+                    Failure::Transport(error) => error.to_string(),
+                };
+                tracing::debug!(client = profile.name, video = id, %reason, "client failed");
+                failures.record(provider, failure);
+            }
+        }
+    }
+    if challenged {
+        return Err(Playability::BotCheck
+            .error(provider)
+            .unwrap_or(Error::Timeout));
+    }
+    Err(failures.into_error(provider))
+}
+
+async fn attempt(
+    shared: &Shared,
+    provider: ProviderId,
+    profile: &Profile,
+    id: &str,
+) -> Result<MediaSource, Failure> {
+    let mut context = json!({ "html5Preference": "HTML5_PREF_WANTS" });
+    if profile.needs_player {
+        context["signatureTimestamp"] = json!(shared.player(provider).await?.sts);
+    }
+    let visitor = shared.visitor(provider).await;
+    let response = shared
+        .call(
+            provider,
+            profile,
+            "player",
+            json!({
+                "videoId": id,
+                "contentCheckOk": true,
+                "racyCheckOk": true,
+                "playbackContext": { "contentPlaybackContext": context },
+            }),
+            visitor.as_deref(),
+            true,
+        )
+        .await?;
+    let answered = Instant::now();
+    if !player::is_for(&response, id) {
+        return Err(Failure::Delivery("a different video was returned".into()));
+    }
+    let playability = Playability::of(&response);
+    if playability != Playability::Ok {
+        return Err(Failure::Refused(playability));
+    }
+    let formats = player::audio_formats(&response);
+    if player::is_live(&response) || formats.is_empty() {
+        return live(shared, provider, profile, &response).await;
+    }
+
+    let ready_at = answered + player::ad_delay(&response);
+    // The best rendition, then the best of the other codec.
+    let alternative = formats.iter().find(|f| f.codec != formats[0].codec);
+    let mut last = Failure::Delivery("no stream address".into());
+    for format in formats.first().into_iter().chain(alternative) {
+        match progressive(shared, provider, profile, format, ready_at).await {
+            Ok(source) => return Ok(source),
+            Err(failure) => last = failure,
+        }
+    }
+    Err(last)
+}
+
+async fn progressive(
+    shared: &Shared,
+    provider: ProviderId,
+    profile: &Profile,
+    format: &AudioFormat,
+    ready_at: Instant,
+) -> Result<MediaSource, Failure> {
+    let url = shared
+        .unlock(provider, format.url.as_deref(), format.cipher.as_deref())
+        .await?;
+    tokio::time::sleep_until(ready_at).await;
+
+    // Some clients serve the first range and refuse later ones, so both ends
+    // of the resource must answer.
+    let head = probe(shared, provider, profile, &url, 0, PROBE_BYTES - 1).await?;
+    let length = format.content_length.or(head.total);
+    if let Some(length) = length
+        && length > PROBE_BYTES
+    {
+        let start = length - PROBE_BYTES;
+        probe(shared, provider, profile, &url, start, length - 1).await?;
+    }
+    if !head.partial {
+        return Err(Failure::Delivery("stream ignores range requests".into()));
+    }
+
+    let mut source = MediaSource::progressive(provider, String::from(url));
+    source.headers = vec![("User-Agent".into(), profile.user_agent.into())];
+    source.expires_at = player::expiry(&source.url);
+    source.container = format.container;
+    source.codec = format.codec;
+    source.bitrate_bps = format.bitrate;
+    source.sample_rate = format.sample_rate;
+    source.content_length = length;
+    Ok(source)
+}
+
+struct Probe {
+    partial: bool,
+    total: Option<u64>,
+    first_byte: u8,
+}
+
+/// Reads the first chunk of a small ranged request.
+async fn probe(
+    shared: &Shared,
+    provider: ProviderId,
+    profile: &Profile,
+    url: &Url,
+    start: u64,
+    end: u64,
+) -> Result<Probe, Failure> {
+    let request = shared
+        .http
+        .get(url.as_str())
+        .header(USER_AGENT, profile.user_agent)
+        .header(RANGE, format!("bytes={start}-{end}"));
+    let mut response = shared.http.send(provider, request).await.map_err(|error| {
+        // A refused stream address is a delivery problem of this client, not a
+        // statement about the item.
+        match error {
+            Error::AccessDenied { .. } | Error::NotFound(_) => {
+                Failure::Delivery(format!("stream probe refused: {error}"))
+            }
+            other => Failure::Transport(other),
+        }
+    })?;
+    let partial = response.status() == StatusCode::PARTIAL_CONTENT;
+    let total = response
+        .headers()
+        .get(CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.rsplit_once('/'))
+        .and_then(|(_, total)| total.parse().ok());
+    let first_byte = tokio::time::timeout(shared.http.timeout(), response.chunk())
+        .await
+        .map_err(|_| Error::Timeout)?
+        .map_err(Error::from)?
+        .and_then(|chunk| chunk.first().copied())
+        .ok_or_else(|| Failure::Delivery("stream delivered no bytes".into()))?;
+    Ok(Probe {
+        partial,
+        total,
+        first_byte,
+    })
+}
+
+async fn fetch_playlist(
+    shared: &Shared,
+    provider: ProviderId,
+    profile: &Profile,
+    url: &Url,
+) -> Result<String> {
+    shared
+        .http
+        .text(
+            provider,
+            shared
+                .http
+                .get(url.as_str())
+                .header(USER_AGENT, profile.user_agent),
+        )
+        .await
+}
+
+/// Live streams are delivered as HLS.
+async fn live(
+    shared: &Shared,
+    provider: ProviderId,
+    profile: &Profile,
+    response: &Value,
+) -> Result<MediaSource, Failure> {
+    let missing = || Failure::Delivery("no audio formats or HLS manifest".into());
+    let mut manifest = player::hls_manifest(response)
+        .and_then(|m| Url::parse(m).ok())
+        .filter(|m| m.scheme() == "https")
+        .ok_or_else(missing)?;
+    if profile.needs_player {
+        let n = manifest.path_segments().and_then(|mut segments| {
+            segments.find(|s| *s == "n")?;
+            segments.next().map(str::to_owned)
+        });
+        if let Some(n) = n {
+            let script = shared.player(provider).await?;
+            let challenge = Challenge {
+                signature: None,
+                n: Some(n.clone()),
+            };
+            if let Some(solved) = shared.solve(provider, &script, challenge).await?.n {
+                let path = manifest
+                    .path()
+                    .replace(&format!("/n/{n}/"), &format!("/n/{solved}/"));
+                manifest.set_path(&path);
+            }
+        }
+    }
+    let master = fetch_playlist(shared, provider, profile, &manifest).await?;
+    let media = player::hls_audio(&master, &manifest).ok_or_else(missing)?;
+    let playlist = fetch_playlist(shared, provider, profile, &media).await?;
+    let segment = player::last_segment(&playlist, &media)
+        .ok_or_else(|| Failure::Delivery("empty HLS playlist".into()))?;
+    let probe = probe(shared, provider, profile, &segment, 0, PROBE_BYTES - 1).await?;
+
+    let mut source = MediaSource::progressive(provider, String::from(media));
+    source.delivery = Delivery::Hls;
+    source.headers = vec![("User-Agent".into(), profile.user_agent.into())];
+    source.expires_at = player::expiry(&source.url);
+    source.codec = Codec::Aac;
+    source.container = match probe.first_byte {
+        // MPEG-TS sync byte, or an ID3 tag in front of packed ADTS audio.
+        0x47 => Container::MpegTs,
+        b'I' => Container::Aac,
+        _ => Container::Unknown,
+    };
+    source.seekable = false;
+    Ok(source)
+}
+
+/// Upper bound for the whole rotation, including advertisement waits.
+pub(super) const RESOLVE_BUDGET: Duration = Duration::from_secs(45);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PROVIDER: ProviderId = ProviderId::YouTube;
+
+    #[test]
+    fn transient_causes_outrank_restrictions() {
+        let mut failures = Failures::default();
+        failures.record(
+            PROVIDER,
+            Failure::Refused(Playability::Missing("gone".into())),
+        );
+        failures.record(PROVIDER, Failure::Transport(Error::Timeout));
+        assert!(matches!(failures.into_error(PROVIDER), Error::Timeout));
+
+        let mut failures = Failures::default();
+        failures.record(
+            PROVIDER,
+            Failure::Refused(Playability::Unplayable("kids".into())),
+        );
+        failures.record(PROVIDER, Failure::Refused(Playability::AgeRestricted));
+        let error = failures.into_error(PROVIDER);
+        assert!(matches!(error, Error::AccessDenied { .. }));
+        assert!(error.is_cacheable_negative());
+
+        let mut failures = Failures::default();
+        failures.record(PROVIDER, Failure::Delivery("403".into()));
+        failures.record(PROVIDER, Failure::Refused(Playability::AgeRestricted));
+        assert!(matches!(
+            failures.into_error(PROVIDER),
+            Error::Unavailable { .. }
+        ));
+    }
+}

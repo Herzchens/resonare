@@ -104,6 +104,8 @@ where
         }
     }
 
+    // Async and for diagnostics; an `is_empty` would have no caller.
+    #[allow(clippy::len_without_is_empty)]
     /// Entry count after pending maintenance.
     pub async fn len(&self) -> u64 {
         match &self.inner {
@@ -117,11 +119,7 @@ where
 
     /// Returns the cached value or runs `init` once for all concurrent callers.
     /// Failures are shared with the waiting callers but not cached.
-    pub async fn get_or_try(
-        &self,
-        key: K,
-        init: impl Future<Output = Result<V>>,
-    ) -> Result<V> {
+    pub async fn get_or_try(&self, key: K, init: impl Future<Output = Result<V>>) -> Result<V> {
         match &self.inner {
             Some(cache) => cache
                 .try_get_with(key, init)
@@ -156,7 +154,12 @@ mod tests {
     #[tokio::test]
     async fn failures_are_not_cached_and_disabled_cache_stores_nothing() {
         let cache: Bounded<u8, u8> = Bounded::new(CacheSettings::new(60, 4), |_| 1);
-        assert!(cache.get_or_try(1, async { Err(Error::Timeout) }).await.is_err());
+        assert!(
+            cache
+                .get_or_try(1, async { Err(Error::Timeout) })
+                .await
+                .is_err()
+        );
         assert_eq!(cache.get_or_try(1, async { Ok(2) }).await.unwrap(), 2);
 
         let off: Bounded<u8, u8> = Bounded::new(CacheSettings::new(60, 0), |_| 1);

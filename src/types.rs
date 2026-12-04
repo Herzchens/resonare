@@ -233,6 +233,8 @@ pub enum Container {
     Aac,
     Flac,
     Wav,
+    Aiff,
+    Caf,
     MpegTs,
     #[default]
     Unknown,
@@ -246,6 +248,7 @@ pub enum Codec {
     Mp3,
     Vorbis,
     Flac,
+    Alac,
     Pcm,
     #[default]
     Unknown,
@@ -333,10 +336,8 @@ mod tests {
 
     #[test]
     fn media_source_debug_hides_signed_url() {
-        let source = MediaSource::progressive(
-            ProviderId::YouTube,
-            "https://cdn.example.com/a?sig=SECRET",
-        );
+        let source =
+            MediaSource::progressive(ProviderId::YouTube, "https://cdn.example.com/a?sig=SECRET");
         assert!(!format!("{source:?}").contains("SECRET"));
     }
 }

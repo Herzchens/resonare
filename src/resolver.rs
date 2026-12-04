@@ -272,9 +272,10 @@ impl Resonare {
     /// Runs a real capability check and records the outcome.
     pub async fn health_check(&self, id: ProviderId) -> Result<()> {
         let provider = self.provider(id)?;
-        let result = tokio::time::timeout(self.inner.config.request_timeout() * 2, provider.health())
-            .await
-            .unwrap_or(Err(Error::Timeout));
+        let result =
+            tokio::time::timeout(self.inner.config.request_timeout() * 2, provider.health())
+                .await
+                .unwrap_or(Err(Error::Timeout));
         self.observe(id, &result);
         result
     }
@@ -293,7 +294,9 @@ impl Resonare {
                 }
             }
         }
-        Err(Error::Unsupported("no enabled provider handles this link".into()))
+        Err(Error::Unsupported(
+            "no enabled provider handles this link".into(),
+        ))
     }
 
     fn parse_link(&self, url: &Url) -> Option<(Arc<dyn Provider>, Link)> {
@@ -384,7 +387,11 @@ impl Resonare {
     }
 
     /// Search providers in the order to try them.
-    fn search_providers(&self, options: &ResolveOptions, kind: EntityKind) -> Result<Vec<Arc<dyn Provider>>> {
+    fn search_providers(
+        &self,
+        options: &ResolveOptions,
+        kind: EntityKind,
+    ) -> Result<Vec<Arc<dyn Provider>>> {
         let supports = |c: Capabilities| match kind {
             EntityKind::Track | EntityKind::Video => c.search,
             EntityKind::Album => c.search_albums,
@@ -420,12 +427,10 @@ impl Resonare {
         provider: &Arc<dyn Provider>,
         request: &SearchRequest,
     ) -> Result<Vec<SearchHit>> {
-        let result = tokio::time::timeout(
-            self.inner.config.search_timeout(),
-            provider.search(request),
-        )
-        .await
-        .unwrap_or(Err(Error::Timeout));
+        let result =
+            tokio::time::timeout(self.inner.config.search_timeout(), provider.search(request))
+                .await
+                .unwrap_or(Err(Error::Timeout));
         self.observe(provider.id(), &result);
         if let Err(error) = &result {
             tracing::debug!(provider = provider.id().key(), %error, "search failed");
@@ -450,7 +455,10 @@ impl Resonare {
             let mut options = options.clone();
             options.auto_select = false;
             let found = self.ranked_tracks(query, &options).await?;
-            return Ok(found.into_iter().map(|(t, _)| SearchHit::track(t)).collect());
+            return Ok(found
+                .into_iter()
+                .map(|(t, _)| SearchHit::track(t))
+                .collect());
         }
         let providers = self.search_providers(options, kind)?;
         let mut hits = Vec::new();
@@ -480,7 +488,11 @@ impl Resonare {
         text: &str,
         options: &ResolveOptions,
     ) -> Result<Vec<(TrackInfo, f64)>> {
-        let query = Query::new(text, options.version.as_deref(), options.language.as_deref());
+        let query = Query::new(
+            text,
+            options.version.as_deref(),
+            options.language.as_deref(),
+        );
         let mut search_text = text.to_owned();
         if let Some(version) = &options.version
             && !text.to_lowercase().contains(version.as_str())
@@ -540,10 +552,7 @@ impl Resonare {
     async fn resolve_query(&self, text: &str, options: &ResolveOptions) -> Result<Resolution> {
         let ranked = self.ranked_tracks(text, options).await?;
         let ambiguous = ranked.len() > 1
-            && matching::is_ambiguous(
-                (&ranked[0].0, ranked[0].1),
-                (&ranked[1].0, ranked[1].1),
-            );
+            && matching::is_ambiguous((&ranked[0].0, ranked[0].1), (&ranked[1].0, ranked[1].1));
         // A weak best answer is not selected silently outside best mode.
         let weak = options.mode != MatchMode::Best && ranked[0].1 < 0.55;
         if !options.auto_select || weak || (ambiguous && options.mode != MatchMode::Best) {
@@ -625,7 +634,11 @@ impl Resonare {
             return Err(original);
         }
 
-        let text = format!("{} {}", track.artists.first().map_or("", String::as_str), track.title);
+        let text = format!(
+            "{} {}",
+            track.artists.first().map_or("", String::as_str),
+            track.title
+        );
         let request = SearchRequest {
             query: text.trim().to_owned(),
             kind: EntityKind::Track,

@@ -112,8 +112,12 @@ impl Resolve for PublicResolver {
 /// Install the ring TLS provider unless the host already installed one.
 pub fn ensure_crypto_provider() {
     if rustls::crypto::CryptoProvider::get_default().is_none() {
+        // `ring` is deliberate: the Discord stack of hosts already links it,
+        // and a second crypto library is not worth the post-quantum suites.
+        #[allow(deprecated)]
+        let provider = rustls::crypto::ring::default_provider();
         // A concurrent install is fine; either way a provider exists.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = provider.install_default();
     }
 }
 

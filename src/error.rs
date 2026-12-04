@@ -12,7 +12,10 @@ pub enum Error {
     #[error("not found: {0}")]
     NotFound(String),
     #[error("{provider}: authentication required or rejected: {reason}")]
-    Auth { provider: ProviderId, reason: String },
+    Auth {
+        provider: ProviderId,
+        reason: String,
+    },
     #[error("{provider}: rate limited")]
     RateLimited {
         provider: ProviderId,
@@ -20,9 +23,15 @@ pub enum Error {
     },
     /// Geo restriction, premium only, DRM, age gate, private item and similar.
     #[error("{provider}: access denied: {reason}")]
-    AccessDenied { provider: ProviderId, reason: String },
+    AccessDenied {
+        provider: ProviderId,
+        reason: String,
+    },
     #[error("{provider}: unavailable: {reason}")]
-    Unavailable { provider: ProviderId, reason: String },
+    Unavailable {
+        provider: ProviderId,
+        reason: String,
+    },
     #[error("network error: {0}")]
     Network(String),
     #[error("{provider}: unexpected response: {context}")]
