@@ -56,7 +56,8 @@ async fn search_tracks(provider: &dyn Provider, query: &str) -> Vec<TrackInfo> {
     assert!(!tracks.is_empty(), "no results for {query}");
     assert!(tracks.iter().all(|t| !t.title.is_empty()));
     assert!(tracks.iter().any(|t| !t.artists.is_empty()));
-    assert!(tracks.iter().any(|t| t.duration.is_some()));
+    // A search for streams may return nothing with a length.
+    assert!(tracks.iter().any(|t| t.live || t.duration.is_some()));
     assert!(tracks.iter().any(|t| t.artwork.is_some()));
     tracks
 }
@@ -82,7 +83,7 @@ async fn resolve_and_download(ctx: &ProviderContext, provider: &dyn Provider, id
     let agent: String = source
         .headers
         .iter()
-        .map(|(_, v)| v.chars().take(40).collect())
+        .map(|(_, v)| v.chars().take(40).collect::<String>())
         .collect();
     println!(
         "--- {id}: {source:?} length={:?} rate={:?} agent={agent} in {:?}",

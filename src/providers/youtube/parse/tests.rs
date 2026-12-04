@@ -270,6 +270,20 @@ fn command(token: &str) -> Value {
     json!({"continuationCommand": {"token": token, "request": "CONTINUATION_REQUEST_TYPE_BROWSE"}})
 }
 
+/// The section list around a Music playlist has its own continuation, for
+/// suggestions, which must not replace the one of the tracks.
+#[test]
+fn an_outer_list_continuation_does_not_replace_the_tracks_one() {
+    let page = json!({"contents": {"sectionListRenderer": {
+        "contents": [{"musicPlaylistShelfRenderer": {"contents": [
+            row("DDDDDDDDDDD"),
+            {"continuationItemRenderer": {"continuationEndpoint": command("more-tracks")}}
+        ]}}],
+        "continuations": [{"nextContinuationData": {"continuation": "suggestions"}}]
+    }}});
+    assert_eq!(track_page(MUSIC, &page).1.as_deref(), Some("more-tracks"));
+}
+
 #[test]
 fn takes_the_continuation_that_belongs_to_the_track_list() {
     let first = json!({"contents": {"sectionListRenderer": {"contents": [

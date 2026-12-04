@@ -645,13 +645,16 @@ pub(super) fn track_page(provider: ProviderId, root: &Value) -> (Vec<TrackInfo>,
         tracks: &mut Vec<TrackInfo>,
         token: &mut Option<String>,
     ) {
+        let holds_items = |array: &[Value]| {
+            array.iter().any(|element| {
+                element
+                    .as_object()
+                    .is_some_and(|o| o.keys().any(|k| is_list_item_key(k)))
+            })
+        };
         match value {
             Value::Array(array) => {
-                let holds_items = array.iter().any(|element| {
-                    element
-                        .as_object()
-                        .is_some_and(|o| o.keys().any(|k| is_list_item_key(k)))
-                });
+                let holds_items = holds_items(array);
                 for element in array {
                     let continuation = element
                         .get("continuationItemRenderer")
@@ -683,10 +686,14 @@ pub(super) fn track_page(provider: ProviderId, root: &Value) -> (Vec<TrackInfo>,
                     }
                 }
                 // Older shape: the token is attached to the list renderer.
-                if let Some(next) = object
-                    .get("continuations")
-                    .and_then(|c| find(c, "continuation"))
-                    .and_then(Value::as_str)
+                if object
+                    .get("contents")
+                    .and_then(Value::as_array)
+                    .is_some_and(|list| holds_items(list))
+                    && let Some(next) = object
+                        .get("continuations")
+                        .and_then(|c| find(c, "continuation"))
+                        .and_then(Value::as_str)
                 {
                     *token = Some(next.to_owned());
                 }
