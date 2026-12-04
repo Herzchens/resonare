@@ -1,0 +1,324 @@
+//! Shared HTTP access with SSRF protection and bounded response bodies.
+
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures_util::StreamExt;
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+use serde::de::DeserializeOwned;
+use tokio::sync::Semaphore;
+use url::{Host, Url};
+
+use crate::error::{Error, Result};
+use crate::types::ProviderId;
+
+const MAX_REDIRECTS: usize = 5;
+
+/// True for globally routable unicast addresses only.
+pub fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_public_v4(v4),
+        IpAddr::V6(v6) => is_public_v6(v6),
+    }
+}
+
+fn is_public_v4(ip: Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    !(a == 0
+        || a == 10
+        || a == 127
+        || a >= 224
+        || (a == 100 && (64..128).contains(&b))
+        || (a == 169 && b == 254)
+        || (a == 172 && (16..32).contains(&b))
+        || (a == 192 && b == 0 && (c == 0 || c == 2))
+        || (a == 192 && b == 88 && c == 99)
+        || (a == 192 && b == 168)
+        || (a == 198 && (b == 18 || b == 19))
+        || (a == 198 && b == 51 && c == 100)
+        || (a == 203 && b == 0 && c == 113))
+}
+
+fn is_public_v6(ip: Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_public_v4(v4);
+    }
+    let seg = ip.segments();
+    // Only global unicast 2000::/3 is allowed, minus tunnelling and
+    // documentation ranges that can embed private IPv4 destinations.
+    (seg[0] & 0xe000) == 0x2000
+        && !(seg[0] == 0x2001 && seg[1] == 0x0db8)
+        && !(seg[0] == 0x2001 && seg[1] == 0x0000)
+        && seg[0] != 0x2002
+        && seg[0] != 0x3fff
+}
+
+/// Validates scheme and literal hosts. Domain names are checked again by the
+/// DNS resolver at connection time, so rebinding cannot bypass the policy.
+pub fn validate_url(url: &Url, allow_private: bool) -> Result<()> {
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(Error::Blocked(format!("scheme `{}`", url.scheme())));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(Error::Blocked("credentials in URL".into()));
+    }
+    let Some(host) = url.host() else {
+        return Err(Error::Blocked("missing host".into()));
+    };
+    if allow_private {
+        return Ok(());
+    }
+    let ok = match host {
+        Host::Ipv4(ip) => is_public_v4(ip),
+        Host::Ipv6(ip) => is_public_v6(ip),
+        Host::Domain(domain) => {
+            let domain = domain.trim_end_matches('.').to_ascii_lowercase();
+            domain.contains('.')
+                && ![".localhost", ".local", ".internal", ".home.arpa"]
+                    .iter()
+                    .any(|suffix| domain.ends_with(suffix))
+        }
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(Error::Blocked("non-public destination".into()))
+    }
+}
+
+/// DNS resolver that refuses to hand out non-public addresses.
+#[derive(Debug, Clone, Copy)]
+struct PublicResolver {
+    allow_private: bool,
+}
+
+impl Resolve for PublicResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let allow_private = self.allow_private;
+        Box::pin(async move {
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((name.as_str(), 0))
+                .await?
+                .filter(|addr| allow_private || is_public_ip(addr.ip()))
+                .collect();
+            if addrs.is_empty() {
+                return Err("destination resolves to no public address".into());
+            }
+            Ok(Box::new(addrs.into_iter()) as Addrs)
+        })
+    }
+}
+
+/// Install the ring TLS provider unless the host already installed one.
+pub fn ensure_crypto_provider() {
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        // A concurrent install is fine; either way a provider exists.
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    }
+}
+
+/// Builds a guarded client. Used by Resonare and by hosts that fetch media.
+pub fn guarded_client_builder(allow_private: bool) -> reqwest::ClientBuilder {
+    ensure_crypto_provider();
+    let redirect = reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= MAX_REDIRECTS {
+            attempt.error("too many redirects")
+        } else if validate_url(attempt.url(), allow_private).is_err() {
+            attempt.error("redirect blocked by URL policy")
+        } else {
+            attempt.follow()
+        }
+    });
+    let mut builder = reqwest::Client::builder()
+        .redirect(redirect)
+        .dns_resolver(Arc::new(PublicResolver { allow_private }))
+        .connect_timeout(Duration::from_secs(5))
+        .pool_idle_timeout(Duration::from_secs(30));
+    if !allow_private {
+        // A system proxy would resolve names itself and bypass the guard.
+        builder = builder.no_proxy();
+    }
+    builder
+}
+
+/// A small, cloneable HTTP facade shared by all providers.
+#[derive(Debug, Clone)]
+pub struct Http {
+    client: reqwest::Client,
+    permits: Arc<Semaphore>,
+    max_body: usize,
+    timeout: Duration,
+    allow_private: bool,
+}
+
+impl Http {
+    pub fn new(
+        timeout: Duration,
+        max_concurrent: usize,
+        max_body: usize,
+        allow_private: bool,
+    ) -> Result<Self> {
+        Ok(Self {
+            client: guarded_client_builder(allow_private).build()?,
+            permits: Arc::new(Semaphore::new(max_concurrent.max(1))),
+            max_body,
+            timeout,
+            allow_private,
+        })
+    }
+
+    /// Underlying client for building requests.
+    pub fn client(&self) -> &reqwest::Client {
+        &self.client
+    }
+
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    pub fn get(&self, url: impl AsRef<str>) -> reqwest::RequestBuilder {
+        self.client.get(url.as_ref())
+    }
+
+    pub fn post(&self, url: impl AsRef<str>) -> reqwest::RequestBuilder {
+        self.client.post(url.as_ref())
+    }
+
+    pub fn check_url(&self, url: &str) -> Result<Url> {
+        let parsed = Url::parse(url).map_err(|_| Error::Blocked("invalid URL".into()))?;
+        validate_url(&parsed, self.allow_private)?;
+        Ok(parsed)
+    }
+
+    /// Sends a request under the concurrency limit and timeout and maps the
+    /// common status codes. The body is not read.
+    pub async fn send(
+        &self,
+        provider: ProviderId,
+        request: reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response> {
+        let request = request.timeout(self.timeout).build()?;
+        validate_url(request.url(), self.allow_private)?;
+        let _permit = self
+            .permits
+            .acquire()
+            .await
+            .map_err(|_| Error::unavailable(provider, "client closed"))?;
+        let response = self.client.execute(request).await?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(response);
+        }
+        Err(match status.as_u16() {
+            401 => Error::auth(provider, "HTTP 401"),
+            403 => Error::denied(provider, "HTTP 403"),
+            404 | 410 => Error::NotFound(format!("{provider}: HTTP {}", status.as_u16())),
+            429 => Error::RateLimited {
+                provider,
+                retry_after: response
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.parse().ok())
+                    .map(Duration::from_secs),
+            },
+            code => Error::unavailable(provider, format!("HTTP {code}")),
+        })
+    }
+
+    /// Reads a body, failing as soon as it exceeds the configured maximum.
+    pub async fn read_body(&self, response: reqwest::Response) -> Result<Vec<u8>> {
+        let too_big = || Error::LimitExceeded(format!("response larger than {}", self.max_body));
+        if response
+            .content_length()
+            .is_some_and(|len| len > self.max_body as u64)
+        {
+            return Err(too_big());
+        }
+        let mut body = Vec::new();
+        let mut stream = response.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk?;
+            if body.len() + chunk.len() > self.max_body {
+                return Err(too_big());
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok(body)
+    }
+
+    pub async fn text(
+        &self,
+        provider: ProviderId,
+        request: reqwest::RequestBuilder,
+    ) -> Result<String> {
+        let response = self.send(provider, request).await?;
+        let body = self.read_body(response).await?;
+        Ok(String::from_utf8_lossy(&body).into_owned())
+    }
+
+    pub async fn json<T: DeserializeOwned>(
+        &self,
+        provider: ProviderId,
+        request: reqwest::RequestBuilder,
+    ) -> Result<T> {
+        let response = self.send(provider, request).await?;
+        let body = self.read_body(response).await?;
+        serde_json::from_slice(&body)
+            .map_err(|e| Error::parse(provider, format!("invalid JSON: {e}")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn blocked(url: &str) -> bool {
+        validate_url(&Url::parse(url).unwrap(), false).is_err()
+    }
+
+    #[test]
+    fn rejects_private_and_special_destinations() {
+        for url in [
+            "http://127.0.0.1/a",
+            "http://2130706433/a",
+            "http://0x7f.1/a",
+            "http://10.0.0.1/",
+            "http://169.254.169.254/latest/meta-data",
+            "http://192.168.1.1/",
+            "http://100.64.0.1/",
+            "http://[::1]/",
+            "http://[fc00::1]/",
+            "http://[fe80::1]/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://[64:ff9b::7f00:1]/",
+            "http://localhost/",
+            "http://printer.local/",
+            "http://user:pw@example.com/",
+            "file:///etc/passwd",
+            "ftp://example.com/",
+        ] {
+            assert!(blocked(url), "{url} must be blocked");
+        }
+        for url in [
+            "https://example.com/a.mp3",
+            "http://93.184.216.34/",
+            "https://[2606:4700::1111]/",
+        ] {
+            assert!(!blocked(url), "{url} must be allowed");
+        }
+    }
+
+    #[tokio::test]
+    async fn names_resolving_to_loopback_are_refused() {
+        let http = Http::new(Duration::from_secs(2), 1, 16, false).unwrap();
+        // `localtest.me` style names are covered by the resolver filter; the
+        // resolver is exercised directly to stay offline.
+        let resolver = PublicResolver {
+            allow_private: false,
+        };
+        let name: Name = "localhost".parse().unwrap();
+        assert!(resolver.resolve(name).await.is_err());
+        assert!(http.check_url("http://127.0.0.1/").is_err());
+    }
+}

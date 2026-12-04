@@ -1,0 +1,171 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use async_trait::async_trait;
+
+use super::*;
+
+struct Fake {
+    id: ProviderId,
+    audio: bool,
+    results: Vec<TrackInfo>,
+    fail_search: bool,
+    audio_calls: AtomicUsize,
+}
+
+impl Fake {
+    fn new(id: ProviderId, audio: bool, results: Vec<TrackInfo>) -> Self {
+        Self {
+            id,
+            audio,
+            results,
+            fail_search: false,
+            audio_calls: AtomicUsize::new(0),
+        }
+    }
+}
+
+#[async_trait]
+impl Provider for Fake {
+    fn id(&self) -> ProviderId {
+        self.id
+    }
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            search: true,
+            audio: self.audio,
+            ..Capabilities::default()
+        }
+    }
+    fn parse_url(&self, url: &Url) -> Option<Link> {
+        (url.host_str() == Some(&format!("{}.test", self.id.key())))
+            .then(|| Link::new(EntityKind::Track, url.path().trim_start_matches('/')))
+    }
+    async fn search(&self, _: &SearchRequest) -> Result<Vec<SearchHit>> {
+        if self.fail_search {
+            return Err(Error::Timeout);
+        }
+        Ok(self.results.iter().cloned().map(SearchHit::track).collect())
+    }
+    async fn track(&self, id: &str) -> Result<TrackInfo> {
+        self.results
+            .iter()
+            .find(|t| t.id == id)
+            .cloned()
+            .ok_or_else(|| Error::NotFound(id.into()))
+    }
+    async fn resolve_audio(&self, track: &TrackInfo) -> Result<MediaSource> {
+        self.audio_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(MediaSource::progressive(
+            self.id,
+            format!("https://cdn.example.com/{}", track.id),
+        ))
+    }
+    async fn health(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+fn track(provider: ProviderId, id: &str, title: &str, artist: &str) -> TrackInfo {
+    let mut t = TrackInfo::new(provider, id, "https://example.com/", title);
+    t.artists = vec![artist.into()];
+    t.duration = Some(Duration::from_secs(200));
+    t
+}
+
+fn resolver(providers: Vec<Arc<dyn Provider>>) -> Resonare {
+    let config = ResonareConfig {
+        search_order: providers.iter().map(|p| p.id()).collect(),
+        audio_order: vec![ProviderId::YouTube],
+        ..ResonareConfig::default()
+    };
+    Resonare::with_providers(config, providers).unwrap()
+}
+
+use ProviderId::{Spotify, YouTube};
+
+#[tokio::test]
+async fn metadata_only_track_falls_back_to_verified_recording_only() {
+    let youtube = Arc::new(Fake::new(
+        YouTube,
+        true,
+        vec![
+            track(YouTube, "cover", "Song (Cover)", "Someone"),
+            track(YouTube, "real", "Song", "Artist"),
+        ],
+    ));
+    let r = resolver(vec![youtube.clone()]);
+    let r = {
+        let spotify = Arc::new(Fake::new(Spotify, false, vec![]));
+        Resonare::with_providers(r.config().clone(), vec![spotify, youtube.clone()]).unwrap()
+    };
+    let wanted = track(Spotify, "s1", "Song", "Artist");
+
+    let audio = r.resolve_audio(&wanted, MatchMode::Exact, &[]).await.unwrap();
+    assert!(audio.substituted);
+    assert_eq!(audio.track.id, "real");
+
+    let strict = r.resolve_audio(&wanted, MatchMode::Strict, &[]).await;
+    assert!(matches!(strict, Err(Error::Unsupported(_))));
+
+    let unknown = track(Spotify, "s2", "Another Title", "Artist");
+    let missing = r.resolve_audio(&unknown, MatchMode::Exact, &[]).await;
+    assert!(matches!(missing, Err(Error::NoVerifiedMatch)), "{missing:?}");
+
+    // Excluding the only audio provider never substitutes something else.
+    let excluded = r.resolve_audio(&wanted, MatchMode::Exact, &[YouTube]).await;
+    assert!(excluded.is_err());
+}
+
+#[tokio::test]
+async fn stream_is_cached_until_invalidated() {
+    let youtube = Arc::new(Fake::new(YouTube, true, vec![]));
+    let r = resolver(vec![youtube.clone()]);
+    let t = track(YouTube, "a", "Song", "Artist");
+    for _ in 0..3 {
+        r.resolve_audio(&t, MatchMode::Exact, &[]).await.unwrap();
+    }
+    assert_eq!(youtube.audio_calls.load(Ordering::SeqCst), 1);
+    r.invalidate_audio(&t).await;
+    r.resolve_audio(&t, MatchMode::Exact, &[]).await.unwrap();
+    assert_eq!(youtube.audio_calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn failing_provider_opens_the_breaker_and_others_still_answer() {
+    let mut broken = Fake::new(Spotify, false, vec![]);
+    broken.fail_search = true;
+    let youtube = Fake::new(YouTube, true, vec![track(YouTube, "a", "Song", "Artist")]);
+    let r = resolver(vec![Arc::new(broken), Arc::new(youtube)]);
+    for i in 0..3 {
+        let found = r
+            .resolve(&format!("artist song{}", " ".repeat(i)), &ResolveOptions::default())
+            .await;
+        assert!(found.is_ok(), "{found:?}");
+        // Distinct cache keys so every round reaches the providers.
+        r.clear_caches();
+    }
+    let spotify = r.status().into_iter().find(|s| s.id == Spotify).unwrap();
+    assert!(!spotify.health.is_available());
+}
+
+#[tokio::test]
+async fn manual_selection_returns_choices_and_links_are_routed() {
+    let youtube = Fake::new(YouTube, true, vec![track(YouTube, "a", "Song", "Artist")]);
+    let r = resolver(vec![Arc::new(youtube)]);
+    let manual = ResolveOptions {
+        auto_select: false,
+        ..ResolveOptions::default()
+    };
+    assert!(matches!(
+        r.resolve("artist song", &manual).await.unwrap(),
+        Resolution::Choices(c) if c.len() == 1
+    ));
+    assert!(matches!(
+        r.resolve("https://youtube.test/a", &manual).await.unwrap(),
+        Resolution::Track(t) if t.id == "a"
+    ));
+    assert!(matches!(
+        r.resolve("http://127.0.0.1/a", &manual).await,
+        Err(Error::Blocked(_))
+    ));
+}

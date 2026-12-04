@@ -1,0 +1,307 @@
+//! Recording identity: is a candidate the same recording as a reference, and
+//! how well does it answer a free-text query.
+
+pub mod text;
+pub mod title;
+
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use crate::types::TrackInfo;
+use text::{compact, contains_phrase, fold, normalize, similarity, tokens};
+pub use title::{ParsedTitle, Version, parse};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MatchMode {
+    /// Only the requested source.
+    Strict,
+    /// The same recording, verified.
+    #[default]
+    Exact,
+    /// Closest available recording; explicit opt-in.
+    Best,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    /// Verified same recording.
+    Same,
+    /// Plausible but not verifiable; never auto-selected in exact mode.
+    Uncertain,
+    /// Another composition, version or performer.
+    Different,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Assessment {
+    pub verdict: Verdict,
+    pub score: f64,
+    pub reason: &'static str,
+}
+
+impl Assessment {
+    const fn new(verdict: Verdict, score: f64, reason: &'static str) -> Self {
+        Self {
+            verdict,
+            score,
+            reason,
+        }
+    }
+}
+
+fn parsed(track: &TrackInfo) -> ParsedTitle {
+    let mut p = parse(&track.title);
+    for alias in &track.aliases {
+        let alias = parse(alias);
+        if !alias.core.is_empty() && !p.names().any(|n| n == alias.core) {
+            p.aliases.push(alias.core);
+        }
+    }
+    p
+}
+
+/// Normalised artist names including bracketed aliases and channel suffixes.
+fn artist_names(track: &TrackInfo) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in &track.artists {
+        for part in raw.split([',', '&', '、', ';', '(', ')', '（', '）']) {
+            let mut name = normalize(part);
+            for suffix in [" topic", " official", " vevo", "vevo", " official channel"] {
+                if let Some(stripped) = name.strip_suffix(suffix) {
+                    name = stripped.trim().to_owned();
+                }
+            }
+            if !name.is_empty() && !out.contains(&name) {
+                out.push(name);
+            }
+        }
+    }
+    out
+}
+
+fn artist_matches(reference: &[String], candidate: &TrackInfo) -> bool {
+    let candidate_names = artist_names(candidate);
+    let title = fold(&normalize(&candidate.title));
+    reference.iter().any(|wanted| {
+        let wanted = fold(wanted);
+        let wanted_compact = compact(&wanted);
+        candidate_names.iter().any(|name| {
+            let name = fold(name);
+            compact(&name) == wanted_compact || contains_phrase(&name, &wanted)
+        }) || (wanted_compact.len() >= 3 && contains_phrase(&title, &wanted))
+    })
+}
+
+/// Removes performer names from a video title so "Artist - Song" compares to
+/// "Song".
+fn without_artists(name: &str, artists: &[String]) -> String {
+    let mut out = format!(" {} ", fold(name));
+    for artist in artists {
+        out = out.replace(&format!(" {} ", fold(artist)), " ");
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn title_similarity(reference: &ParsedTitle, candidate: &ParsedTitle, artists: &[String]) -> f64 {
+    let mut best: f64 = 0.0;
+    for a in reference.names() {
+        for b in candidate.names() {
+            best = best.max(similarity(a, b));
+            let stripped = without_artists(b, artists);
+            if !stripped.is_empty() && stripped != fold(b) {
+                best = best.max(similarity(&fold(a), &stripped).min(0.97));
+            }
+        }
+    }
+    best
+}
+
+fn seconds_between(a: Duration, b: Duration) -> f64 {
+    (a.as_secs_f64() - b.as_secs_f64()).abs()
+}
+
+/// Verifies that `candidate` is the recording described by `reference`.
+pub fn verify(reference: &TrackInfo, candidate: &TrackInfo) -> Assessment {
+    use Verdict::{Different, Same, Uncertain};
+
+    if reference.provider == candidate.provider && reference.id == candidate.id {
+        return Assessment::new(Same, 1.0, "same provider item");
+    }
+    if let (Some(a), Some(b)) = (&reference.isrc, &candidate.isrc)
+        && a.eq_ignore_ascii_case(b)
+    {
+        return Assessment::new(Same, 1.0, "same ISRC");
+    }
+
+    let want = parsed(reference);
+    let have = parsed(candidate);
+    if want.versions != have.versions {
+        return Assessment::new(Different, 0.0, "version differs");
+    }
+    if want.language != have.language && (want.language.is_some() || have.language.is_some()) {
+        return Assessment::new(Different, 0.0, "language rendition differs");
+    }
+    if let (Some(a), Some(b)) = (&reference.language, &candidate.language)
+        && a != b
+    {
+        return Assessment::new(Different, 0.0, "vocal language differs");
+    }
+
+    let mut artists = artist_names(reference);
+    artists.extend(want.featured.iter().cloned());
+    let title = title_similarity(&want, &have, &artists);
+    if title < 0.70 {
+        return Assessment::new(Different, title * 0.5, "title differs");
+    }
+    let artist_ok = !artists.is_empty() && artist_matches(&artists, candidate);
+
+    let duration = match (reference.duration, candidate.duration) {
+        (Some(a), Some(b)) => Some((seconds_between(a, b), a.as_secs_f64())),
+        _ => None,
+    };
+    if let Some((diff, expected)) = duration
+        && diff > (expected * 0.08).max(15.0)
+    {
+        return Assessment::new(Different, title * 0.4, "duration differs");
+    }
+
+    let tight = duration.is_some_and(|(diff, expected)| diff <= (expected * 0.02).max(3.0));
+    let near = duration.is_some_and(|(diff, expected)| diff <= (expected * 0.03).max(6.0));
+    let score = (0.55 * title
+        + 0.30 * f64::from(u8::from(artist_ok))
+        + 0.15 * if tight { 1.0 } else if near { 0.7 } else { 0.0 })
+    .min(0.99);
+
+    if !artist_ok {
+        // Same name and length by another performer is typically a cover.
+        let verdict = if artists.is_empty() || candidate.artists.is_empty() {
+            Uncertain
+        } else if title >= 0.95 && tight {
+            Uncertain
+        } else {
+            Different
+        };
+        return Assessment::new(verdict, score, "performer not confirmed");
+    }
+    if (title >= 0.95 && near) || (title >= 0.90 && tight) {
+        Assessment::new(Same, score, "title, performer and duration agree")
+    } else {
+        Assessment::new(Uncertain, score, "identity not fully verified")
+    }
+}
+
+/// What the user asked for in a free-text query.
+#[derive(Debug, Clone)]
+pub struct Query {
+    pub text: String,
+    parsed: ParsedTitle,
+    tokens: Vec<String>,
+    pub version: Option<Version>,
+    pub language: Option<String>,
+}
+
+impl Query {
+    pub fn new(text: &str, version: Option<&str>, language: Option<&str>) -> Self {
+        let parsed = parse(text);
+        let tokens = tokens(&fold(&normalize(text)));
+        Self {
+            text: text.to_owned(),
+            tokens,
+            // "original" asks for the unmodified recording.
+            version: version.and_then(Version::parse),
+            language: language.map(str::to_ascii_lowercase),
+            parsed,
+        }
+    }
+
+    fn wanted_versions(&self) -> Vec<Version> {
+        let mut wanted = self.parsed.versions.clone();
+        // A bare trailing word such as "song live" also requests a version.
+        if let Some(last) = self.tokens.last()
+            && let Some(v) = Version::parse(last)
+            && self.tokens.len() > 1
+        {
+            wanted.push(v);
+        }
+        wanted.extend(self.version);
+        wanted.sort_unstable();
+        wanted.dedup();
+        wanted
+    }
+}
+
+/// Relevance of `candidate` for `query`; `None` rejects it. `rank` is the
+/// zero-based position the provider returned.
+pub fn score_query(query: &Query, candidate: &TrackInfo, rank: usize) -> Option<f64> {
+    let have = parsed(candidate);
+    let wanted = query.wanted_versions();
+    if have.versions.contains(&Version::NotARecording) {
+        return None;
+    }
+    // Every requested version must be present and nothing unrequested added.
+    if wanted.iter().any(|v| !have.versions.contains(v))
+        || have.versions.iter().any(|v| !wanted.contains(v))
+    {
+        return None;
+    }
+    if let Some(language) = &query.language {
+        let stated = candidate.language.as_deref().or(have.language);
+        if stated.is_some_and(|l| !l.eq_ignore_ascii_case(language)) {
+            return None;
+        }
+    }
+
+    let mut haystack = fold(&normalize(&candidate.title));
+    for part in candidate
+        .artists
+        .iter()
+        .chain(&candidate.aliases)
+        .chain(&candidate.album)
+    {
+        haystack.push(' ');
+        haystack.push_str(&fold(&normalize(part)));
+    }
+    let have_tokens = tokens(&haystack);
+    if query.tokens.is_empty() {
+        return None;
+    }
+    let covered = query
+        .tokens
+        .iter()
+        .filter(|t| have_tokens.contains(t) || Version::parse(t).is_some())
+        .count() as f64
+        / query.tokens.len() as f64;
+    if covered < 0.5 {
+        return None;
+    }
+
+    let query_title = without_artists(&query.parsed.core, &artist_names(candidate));
+    let title = have
+        .names()
+        .map(|n| similarity(&query_title, &fold(n)).max(similarity(&query.parsed.core, n)))
+        .fold(0.0, f64::max);
+
+    let popularity = candidate
+        .popularity
+        .map_or(0.0, |p| ((p as f64 + 1.0).log10() / 10.0).min(1.0));
+    Some(
+        0.50 * covered
+            + 0.30 * title
+            + 0.08 / (1.0 + rank as f64)
+            + 0.07 * f64::from(u8::from(candidate.official))
+            + 0.05 * popularity,
+    )
+}
+
+/// True when the two best answers are distinct recordings that the query
+/// cannot tell apart.
+pub fn is_ambiguous(first: (&TrackInfo, f64), second: (&TrackInfo, f64)) -> bool {
+    first.1 - second.1 < 0.015
+        && first.0.official == second.0.official
+        && verify(first.0, second.0).verdict == Verdict::Different
+}
+
+#[cfg(test)]
+mod tests;

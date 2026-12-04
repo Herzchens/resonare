@@ -1,0 +1,721 @@
+//! The facade: input resolution, adaptive search, verified audio fallback,
+//! caching and provider health.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use futures_util::future::join_all;
+use url::Url;
+
+use crate::cache::Bounded;
+use crate::config::ResonareConfig;
+use crate::error::{Error, Result};
+use crate::matching::{self, MatchMode, Query, Verdict};
+use crate::net::Http;
+use crate::provider::{Capabilities, Link, Provider, SearchHit, SearchRequest};
+use crate::providers::{self, ProviderContext};
+use crate::types::{Collection, EntityKind, MediaSource, ProviderId, TrackInfo};
+
+/// Providers queried together in the first search round.
+const SEARCH_FAN_OUT: usize = 3;
+const SEARCH_LIMIT: usize = 8;
+const FALLBACK_CANDIDATES: usize = 3;
+const BREAKER_THRESHOLD: u32 = 3;
+const BREAKER_BASE: Duration = Duration::from_secs(30);
+const BREAKER_MAX: Duration = Duration::from_secs(300);
+
+#[derive(Debug, Clone)]
+pub struct ResolveOptions {
+    /// `None` selects providers automatically.
+    pub provider: Option<ProviderId>,
+    /// Original vocal language.
+    pub language: Option<String>,
+    /// Requested version keyword (`live`, `cover`, ...).
+    pub version: Option<String>,
+    pub mode: MatchMode,
+    /// `false` returns choices instead of picking.
+    pub auto_select: bool,
+}
+
+impl Default for ResolveOptions {
+    fn default() -> Self {
+        Self {
+            provider: None,
+            language: None,
+            version: None,
+            mode: MatchMode::Exact,
+            auto_select: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum Resolution {
+    Track(Box<TrackInfo>),
+    Collection(Box<Collection>),
+    /// The caller must choose; either manual selection or ambiguity.
+    Choices(Vec<TrackInfo>),
+}
+
+/// A playable stream and the item it actually comes from.
+#[derive(Debug, Clone)]
+pub struct AudioResolution {
+    pub source: MediaSource,
+    pub track: TrackInfo,
+    /// The stream comes from a different provider item than requested.
+    pub substituted: bool,
+}
+
+/// Passive health observed from real traffic.
+#[derive(Debug, Clone, Default)]
+pub struct HealthState {
+    pub successes: u64,
+    pub failures: u64,
+    pub consecutive_failures: u32,
+    pub open_until: Option<Instant>,
+    pub last_error: Option<String>,
+}
+
+impl HealthState {
+    pub fn is_available(&self) -> bool {
+        self.open_until.is_none_or(|until| Instant::now() >= until)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ProviderStatus {
+    pub id: ProviderId,
+    pub capabilities: Capabilities,
+    pub health: HealthState,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CacheStats {
+    pub search: u64,
+    pub metadata: u64,
+    pub stream: u64,
+    pub negative: u64,
+}
+
+type ItemKey = (ProviderId, String);
+
+struct Inner {
+    config: Arc<ResonareConfig>,
+    http: Http,
+    providers: Vec<Arc<dyn Provider>>,
+    health: Mutex<HashMap<ProviderId, HealthState>>,
+    search: Bounded<String, Arc<Resolution>>,
+    metadata: Bounded<ItemKey, Arc<TrackInfo>>,
+    stream: Bounded<ItemKey, Arc<MediaSource>>,
+    negative: Bounded<String, Error>,
+}
+
+/// Cheap to clone; clones share providers and caches.
+#[derive(Clone)]
+pub struct Resonare {
+    inner: Arc<Inner>,
+}
+
+fn resolution_weight(resolution: &Arc<Resolution>) -> usize {
+    match resolution.as_ref() {
+        Resolution::Track(t) => t.weight(),
+        Resolution::Collection(c) => c.tracks.iter().map(TrackInfo::weight).sum(),
+        Resolution::Choices(c) => c.iter().map(TrackInfo::weight).sum(),
+    }
+}
+
+/// Cached streams must not outlive the provider expiry.
+fn stream_lifetime(source: &Arc<MediaSource>) -> Option<Duration> {
+    source.expires_at.map(|at| {
+        at.duration_since(std::time::SystemTime::now())
+            .unwrap_or_default()
+    })
+}
+
+impl Resonare {
+    pub fn new(config: ResonareConfig) -> Result<Self> {
+        let http = Self::http_for(&config)?;
+        let config = Arc::new(config);
+        let ctx = ProviderContext {
+            http: http.clone(),
+            config: config.clone(),
+        };
+        let mut ids = config.providers.clone();
+        ids.sort_unstable();
+        ids.dedup();
+        let providers = ids
+            .into_iter()
+            .map(|id| providers::build(id, &ctx))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self::assemble(config, http, providers))
+    }
+
+    /// Builds a resolver from caller-supplied providers.
+    pub fn with_providers(
+        config: ResonareConfig,
+        providers: Vec<Arc<dyn Provider>>,
+    ) -> Result<Self> {
+        let http = Self::http_for(&config)?;
+        Ok(Self::assemble(Arc::new(config), http, providers))
+    }
+
+    fn http_for(config: &ResonareConfig) -> Result<Http> {
+        Http::new(
+            config.request_timeout(),
+            config.max_concurrent_requests,
+            config.max_response_bytes,
+            config.allow_private_networks,
+        )
+    }
+
+    fn assemble(
+        config: Arc<ResonareConfig>,
+        http: Http,
+        mut providers: Vec<Arc<dyn Provider>>,
+    ) -> Self {
+        // Link parsing order: YouTube Music before YouTube, Direct last.
+        providers.sort_by_key(|p| match p.id() {
+            ProviderId::YouTubeMusic => 0,
+            ProviderId::Direct => 2,
+            _ => 1,
+        });
+        let cache = config.cache;
+        Self {
+            inner: Arc::new(Inner {
+                search: Bounded::new(cache.search, resolution_weight),
+                metadata: Bounded::new(cache.metadata, |t| t.weight()),
+                stream: Bounded::with_lifetime(
+                    cache.stream,
+                    |s| s.url.len() + size_of::<MediaSource>(),
+                    stream_lifetime,
+                ),
+                negative: Bounded::new(cache.negative, |_| size_of::<Error>() + 64),
+                config,
+                http,
+                providers,
+                health: Mutex::default(),
+            }),
+        }
+    }
+
+    pub fn config(&self) -> &ResonareConfig {
+        &self.inner.config
+    }
+
+    pub fn http(&self) -> &Http {
+        &self.inner.http
+    }
+
+    pub fn provider(&self, id: ProviderId) -> Result<&Arc<dyn Provider>> {
+        self.inner
+            .providers
+            .iter()
+            .find(|p| p.id() == id)
+            .ok_or(Error::Disabled(id))
+    }
+
+    fn health_map(&self) -> MutexGuard<'_, HashMap<ProviderId, HealthState>> {
+        self.inner
+            .health
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn status(&self) -> Vec<ProviderStatus> {
+        let health = self.health_map();
+        self.inner
+            .providers
+            .iter()
+            .map(|p| ProviderStatus {
+                id: p.id(),
+                capabilities: p.capabilities(),
+                health: health.get(&p.id()).cloned().unwrap_or_default(),
+            })
+            .collect()
+    }
+
+    fn observe<T>(&self, id: ProviderId, result: &Result<T>) {
+        let mut health = self.health_map();
+        let state = health.entry(id).or_default();
+        match result {
+            Err(error) if error.is_provider_fault() => {
+                state.failures += 1;
+                state.consecutive_failures += 1;
+                state.last_error = Some(error.to_string());
+                if state.consecutive_failures >= BREAKER_THRESHOLD {
+                    let doublings = (state.consecutive_failures - BREAKER_THRESHOLD).min(4);
+                    let pause = match error {
+                        Error::RateLimited {
+                            retry_after: Some(after),
+                            ..
+                        } => *after,
+                        _ => BREAKER_BASE * (1 << doublings),
+                    };
+                    state.open_until = Some(Instant::now() + pause.min(BREAKER_MAX));
+                }
+            }
+            _ => {
+                state.successes += 1;
+                state.consecutive_failures = 0;
+                state.open_until = None;
+            }
+        }
+    }
+
+    fn is_available(&self, id: ProviderId) -> bool {
+        self.health_map()
+            .get(&id)
+            .is_none_or(HealthState::is_available)
+    }
+
+    /// Runs a real capability check and records the outcome.
+    pub async fn health_check(&self, id: ProviderId) -> Result<()> {
+        let provider = self.provider(id)?;
+        let result = tokio::time::timeout(self.inner.config.request_timeout() * 2, provider.health())
+            .await
+            .unwrap_or(Err(Error::Timeout));
+        self.observe(id, &result);
+        result
+    }
+
+    /// Finds the provider and entity a link refers to.
+    pub async fn identify(&self, url: &str) -> Result<(Arc<dyn Provider>, Link)> {
+        let url = self.inner.http.check_url(url.trim())?;
+        if let Some(found) = self.parse_link(&url) {
+            return Ok(found);
+        }
+        for provider in &self.inner.providers {
+            if let Some(expanded) = provider.expand_url(&url).await? {
+                crate::net::validate_url(&expanded, self.inner.config.allow_private_networks)?;
+                if let Some(found) = self.parse_link(&expanded) {
+                    return Ok(found);
+                }
+            }
+        }
+        Err(Error::Unsupported("no enabled provider handles this link".into()))
+    }
+
+    fn parse_link(&self, url: &Url) -> Option<(Arc<dyn Provider>, Link)> {
+        self.inner
+            .providers
+            .iter()
+            .find_map(|p| p.parse_url(url).map(|link| (p.clone(), link)))
+    }
+
+    /// Resolves a link or a search query. Audio is not resolved here.
+    pub async fn resolve(&self, input: &str, options: &ResolveOptions) -> Result<Resolution> {
+        let input = input.trim().trim_start_matches('<').trim_end_matches('>');
+        if input.is_empty() || input.len() > 2000 {
+            return Err(Error::Unsupported("empty or oversized input".into()));
+        }
+        let key = format!(
+            "{}|{}|{}|{}|{:?}|{}",
+            options.provider.map_or("auto", ProviderId::key),
+            options.language.as_deref().unwrap_or(""),
+            options.version.as_deref().unwrap_or(""),
+            options.auto_select,
+            options.mode,
+            input
+        );
+        if let Some(error) = self.inner.negative.get(&key).await {
+            return Err(error);
+        }
+        let is_link = input.starts_with("http://") || input.starts_with("https://");
+        let result = self
+            .inner
+            .search
+            .get_or_try(key.clone(), async {
+                if is_link {
+                    self.resolve_link(input).await.map(Arc::new)
+                } else {
+                    self.resolve_query(input, options).await.map(Arc::new)
+                }
+            })
+            .await;
+        match result {
+            Ok(resolution) => Ok(resolution.as_ref().clone()),
+            Err(error) => {
+                if error.is_cacheable_negative() {
+                    self.inner.negative.insert(key, error.clone()).await;
+                }
+                Err(error)
+            }
+        }
+    }
+
+    async fn resolve_link(&self, input: &str) -> Result<Resolution> {
+        let (provider, link) = self.identify(input).await?;
+        let id = provider.id();
+        match link.kind {
+            EntityKind::Track | EntityKind::Video => {
+                let track = self.track(id, &link.id).await?;
+                Ok(Resolution::Track(Box::new(track)))
+            }
+            _ => {
+                let limit = self.inner.config.max_collection_tracks;
+                let result = provider.collection(&link, limit).await;
+                self.observe(id, &result);
+                let mut collection = result?;
+                if collection.tracks.len() > limit {
+                    collection.tracks.truncate(limit);
+                    collection.truncated = true;
+                }
+                if collection.tracks.is_empty() {
+                    return Err(Error::NotFound(format!("{id}: empty collection")));
+                }
+                Ok(Resolution::Collection(Box::new(collection)))
+            }
+        }
+    }
+
+    pub async fn track(&self, id: ProviderId, item: &str) -> Result<TrackInfo> {
+        let provider = self.provider(id)?;
+        let track = self
+            .inner
+            .metadata
+            .get_or_try((id, item.to_owned()), async {
+                let result = provider.track(item).await;
+                self.observe(id, &result);
+                result.map(Arc::new)
+            })
+            .await?;
+        Ok(track.as_ref().clone())
+    }
+
+    /// Search providers in the order to try them.
+    fn search_providers(&self, options: &ResolveOptions, kind: EntityKind) -> Result<Vec<Arc<dyn Provider>>> {
+        let supports = |c: Capabilities| match kind {
+            EntityKind::Track | EntityKind::Video => c.search,
+            EntityKind::Album => c.search_albums,
+            EntityKind::Artist => c.search_artists,
+            EntityKind::Playlist => c.search_playlists,
+        };
+        if let Some(id) = options.provider {
+            let provider = self.provider(id)?;
+            if !supports(provider.capabilities()) {
+                return Err(Error::Unsupported(format!("{id} search")));
+            }
+            return Ok(vec![provider.clone()]);
+        }
+        let mut list: Vec<_> = self
+            .inner
+            .config
+            .search_order
+            .iter()
+            .filter_map(|id| self.provider(*id).ok())
+            .filter(|p| supports(p.capabilities()))
+            .cloned()
+            .collect();
+        // Healthy providers first, configured order otherwise preserved.
+        list.sort_by_key(|p| !self.is_available(p.id()));
+        if list.is_empty() {
+            return Err(Error::Unsupported("no search provider enabled".into()));
+        }
+        Ok(list)
+    }
+
+    async fn search_one(
+        &self,
+        provider: &Arc<dyn Provider>,
+        request: &SearchRequest,
+    ) -> Result<Vec<SearchHit>> {
+        let result = tokio::time::timeout(
+            self.inner.config.search_timeout(),
+            provider.search(request),
+        )
+        .await
+        .unwrap_or(Err(Error::Timeout));
+        self.observe(provider.id(), &result);
+        if let Err(error) = &result {
+            tracing::debug!(provider = provider.id().key(), %error, "search failed");
+        }
+        result
+    }
+
+    /// Raw search results of any entity kind, for discovery.
+    pub async fn search(
+        &self,
+        query: &str,
+        kind: EntityKind,
+        options: &ResolveOptions,
+    ) -> Result<Vec<SearchHit>> {
+        let request = SearchRequest {
+            query: query.to_owned(),
+            kind,
+            limit: SEARCH_LIMIT,
+            language: options.language.clone(),
+        };
+        if kind == EntityKind::Track {
+            let mut options = options.clone();
+            options.auto_select = false;
+            let found = self.ranked_tracks(query, &options).await?;
+            return Ok(found.into_iter().map(|(t, _)| SearchHit::track(t)).collect());
+        }
+        let providers = self.search_providers(options, kind)?;
+        let mut hits = Vec::new();
+        let mut first_error = None;
+        let results = join_all(
+            providers
+                .iter()
+                .take(SEARCH_FAN_OUT)
+                .map(|p| self.search_one(p, &request)),
+        )
+        .await;
+        for result in results {
+            match result {
+                Ok(found) => hits.extend(found),
+                Err(error) => first_error = first_error.or(Some(error)),
+            }
+        }
+        match first_error {
+            Some(error) if hits.is_empty() => Err(error),
+            _ => Ok(hits),
+        }
+    }
+
+    /// Scored, deduplicated track candidates for a text query.
+    async fn ranked_tracks(
+        &self,
+        text: &str,
+        options: &ResolveOptions,
+    ) -> Result<Vec<(TrackInfo, f64)>> {
+        let query = Query::new(text, options.version.as_deref(), options.language.as_deref());
+        let mut search_text = text.to_owned();
+        if let Some(version) = &options.version
+            && !text.to_lowercase().contains(version.as_str())
+        {
+            search_text = format!("{text} {version}");
+        }
+        let request = SearchRequest {
+            query: search_text,
+            kind: EntityKind::Track,
+            limit: SEARCH_LIMIT,
+            language: options.language.clone(),
+        };
+        let providers = self.search_providers(options, EntityKind::Track)?;
+
+        let mut scored: Vec<(TrackInfo, f64)> = Vec::new();
+        let mut first_error = None;
+        for (round, batch) in providers.chunks(SEARCH_FAN_OUT).enumerate() {
+            let results = join_all(batch.iter().map(|p| self.search_one(p, &request))).await;
+            for (offset, result) in results.into_iter().enumerate() {
+                // Earlier configured providers win near ties.
+                let priority = round * SEARCH_FAN_OUT + offset;
+                match result {
+                    Ok(hits) => scored.extend(
+                        hits.into_iter()
+                            .filter_map(SearchHit::into_track)
+                            .enumerate()
+                            .filter_map(|(rank, track)| {
+                                let score = matching::score_query(&query, &track, rank)?;
+                                Some((track, score - 0.004 * priority as f64))
+                            }),
+                    ),
+                    Err(error) => first_error = first_error.or(Some(error)),
+                }
+            }
+            if scored.iter().any(|(_, score)| *score >= 0.75) {
+                break;
+            }
+        }
+        if scored.is_empty() {
+            return Err(first_error.unwrap_or_else(|| Error::NotFound("no results".into())));
+        }
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+        // Collapse verified duplicates so choices are distinct recordings.
+        let mut unique: Vec<(TrackInfo, f64)> = Vec::new();
+        for (track, score) in scored {
+            if !unique
+                .iter()
+                .any(|(kept, _)| matching::verify(kept, &track).verdict == Verdict::Same)
+            {
+                unique.push((track, score));
+            }
+        }
+        unique.truncate(10);
+        Ok(unique)
+    }
+
+    async fn resolve_query(&self, text: &str, options: &ResolveOptions) -> Result<Resolution> {
+        let ranked = self.ranked_tracks(text, options).await?;
+        let ambiguous = ranked.len() > 1
+            && matching::is_ambiguous(
+                (&ranked[0].0, ranked[0].1),
+                (&ranked[1].0, ranked[1].1),
+            );
+        // A weak best answer is not selected silently outside best mode.
+        let weak = options.mode != MatchMode::Best && ranked[0].1 < 0.55;
+        if !options.auto_select || weak || (ambiguous && options.mode != MatchMode::Best) {
+            return Ok(Resolution::Choices(
+                ranked.into_iter().map(|(t, _)| t).collect(),
+            ));
+        }
+        let (track, _) = ranked.into_iter().next().ok_or(Error::NoVerifiedMatch)?;
+        self.inner
+            .metadata
+            .insert((track.provider, track.id.clone()), Arc::new(track.clone()))
+            .await;
+        Ok(Resolution::Track(Box::new(track)))
+    }
+
+    async fn audio_from(&self, track: &TrackInfo) -> Result<MediaSource> {
+        let id = track.provider;
+        let provider = self.provider(id)?;
+        if !provider.capabilities().audio {
+            return Err(Error::Unsupported(format!("{id} does not provide audio")));
+        }
+        let key = (id, track.id.clone());
+        let margin = Duration::from_secs(self.inner.config.cache.stream_expiry_margin_seconds);
+        if let Some(cached) = self.inner.stream.get(&key).await {
+            if !cached.expires_within(margin) {
+                return Ok(cached.as_ref().clone());
+            }
+            self.inner.stream.invalidate(&key).await;
+        }
+        let source = self
+            .inner
+            .stream
+            .get_or_try(key, async {
+                let result = provider.resolve_audio(track).await;
+                self.observe(id, &result);
+                let source = result?;
+                if source.preview {
+                    return Err(Error::denied(id, "only a preview is available"));
+                }
+                self.inner.http.check_url(&source.url)?;
+                Ok(Arc::new(source))
+            })
+            .await?;
+        Ok(source.as_ref().clone())
+    }
+
+    /// Drops a stream that failed during playback.
+    pub async fn invalidate_audio(&self, track: &TrackInfo) {
+        self.inner
+            .stream
+            .invalidate(&(track.provider, track.id.clone()))
+            .await;
+    }
+
+    /// Resolves a stream for `track`, falling back to a verified equivalent
+    /// recording unless `mode` is strict. `exclude` skips providers whose
+    /// delivery already failed for this item.
+    pub async fn resolve_audio(
+        &self,
+        track: &TrackInfo,
+        mode: MatchMode,
+        exclude: &[ProviderId],
+    ) -> Result<AudioResolution> {
+        let original = if exclude.contains(&track.provider) {
+            Error::unavailable(track.provider, "delivery previously failed")
+        } else {
+            match self.audio_from(track).await {
+                Ok(source) => {
+                    return Ok(AudioResolution {
+                        source,
+                        track: track.clone(),
+                        substituted: false,
+                    });
+                }
+                Err(error) => error,
+            }
+        };
+        if mode == MatchMode::Strict {
+            return Err(original);
+        }
+
+        let text = format!("{} {}", track.artists.first().map_or("", String::as_str), track.title);
+        let request = SearchRequest {
+            query: text.trim().to_owned(),
+            kind: EntityKind::Track,
+            limit: SEARCH_LIMIT,
+            language: track.language.clone(),
+        };
+        let order = self.inner.config.audio_order.clone();
+        for id in order {
+            if id == track.provider || exclude.contains(&id) || !self.is_available(id) {
+                continue;
+            }
+            let Ok(provider) = self.provider(id) else {
+                continue;
+            };
+            let capabilities = provider.capabilities();
+            if !capabilities.search || !capabilities.audio {
+                continue;
+            }
+            let Ok(hits) = self.search_one(provider, &request).await else {
+                continue;
+            };
+            let mut candidates: Vec<(TrackInfo, matching::Assessment)> = hits
+                .into_iter()
+                .filter_map(SearchHit::into_track)
+                .map(|c| {
+                    let assessment = matching::verify(track, &c);
+                    (c, assessment)
+                })
+                .filter(|(_, a)| match a.verdict {
+                    Verdict::Same => true,
+                    Verdict::Uncertain => mode == MatchMode::Best,
+                    Verdict::Different => false,
+                })
+                .collect();
+            candidates.sort_by(|a, b| {
+                let rank = |v: Verdict| u8::from(v != Verdict::Same);
+                rank(a.1.verdict)
+                    .cmp(&rank(b.1.verdict))
+                    .then(b.0.official.cmp(&a.0.official))
+                    .then(b.1.score.total_cmp(&a.1.score))
+            });
+            for (candidate, _) in candidates.into_iter().take(FALLBACK_CANDIDATES) {
+                match self.audio_from(&candidate).await {
+                    Ok(source) => {
+                        return Ok(AudioResolution {
+                            source,
+                            track: candidate,
+                            substituted: true,
+                        });
+                    }
+                    Err(error) => {
+                        tracing::debug!(provider = id.key(), %error, "fallback candidate failed");
+                    }
+                }
+            }
+        }
+        // Keep the informative cause when the original could have played.
+        Err(match original {
+            Error::Unsupported(_) => Error::NoVerifiedMatch,
+            other => other,
+        })
+    }
+
+    /// Provider-native continuation of a seed track.
+    pub async fn related(&self, seed: &TrackInfo, limit: usize) -> Result<Vec<TrackInfo>> {
+        let provider = self.provider(seed.provider)?;
+        if !provider.capabilities().related {
+            return Err(Error::Unsupported(format!("{} related", seed.provider)));
+        }
+        let result = provider.related(seed, limit).await;
+        self.observe(seed.provider, &result);
+        result
+    }
+
+    pub async fn cache_stats(&self) -> CacheStats {
+        CacheStats {
+            search: self.inner.search.len().await,
+            metadata: self.inner.metadata.len().await,
+            stream: self.inner.stream.len().await,
+            negative: self.inner.negative.len().await,
+        }
+    }
+
+    pub fn clear_caches(&self) {
+        self.inner.search.clear();
+        self.inner.metadata.clear();
+        self.inner.stream.clear();
+        self.inner.negative.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests;
