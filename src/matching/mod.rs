@@ -171,14 +171,20 @@ pub fn verify(reference: &TrackInfo, candidate: &TrackInfo) -> Assessment {
     let near = duration.is_some_and(|(diff, expected)| diff <= (expected * 0.03).max(6.0));
     let score = (0.55 * title
         + 0.30 * f64::from(u8::from(artist_ok))
-        + 0.15 * if tight { 1.0 } else if near { 0.7 } else { 0.0 })
+        + 0.15
+            * if tight {
+                1.0
+            } else if near {
+                0.7
+            } else {
+                0.0
+            })
     .min(0.99);
 
     if !artist_ok {
         // Same name and length by another performer is typically a cover.
-        let verdict = if artists.is_empty() || candidate.artists.is_empty() {
-            Uncertain
-        } else if title >= 0.95 && tight {
+        let unnamed = artists.is_empty() || candidate.artists.is_empty();
+        let verdict = if unnamed || (title >= 0.95 && tight) {
             Uncertain
         } else {
             Different

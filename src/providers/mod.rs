@@ -37,6 +37,64 @@ pub mod spotify;
 #[cfg(feature = "youtube")]
 pub mod youtube;
 
+/// Asks each market in turn until one has results. Failures that another
+/// market cannot fix end the walk; otherwise an error is reported only when no
+/// market answered.
+#[cfg(any(feature = "apple", feature = "spotify"))]
+pub(crate) async fn first_market<T, F>(
+    markets: &[String],
+    mut ask: impl FnMut(String) -> F,
+) -> Result<Vec<T>>
+where
+    F: Future<Output = Result<Vec<T>>>,
+{
+    let mut failure = None;
+    let mut answered = false;
+    for market in markets {
+        match ask(market.clone()).await {
+            Ok(found) if !found.is_empty() => return Ok(found),
+            Ok(_) => answered = true,
+            Err(e @ (Error::RateLimited { .. } | Error::Auth { .. } | Error::Timeout)) => {
+                return Err(e);
+            }
+            Err(e) => failure = Some(e),
+        }
+    }
+    match failure {
+        Some(e) if !answered => Err(e),
+        _ => Ok(Vec::new()),
+    }
+}
+
+#[cfg(all(test, any(feature = "apple", feature = "spotify")))]
+mod tests {
+    use super::*;
+
+    async fn walk(replies: &[Result<Vec<u8>>]) -> (Result<Vec<u8>>, usize) {
+        let markets: Vec<String> = (0..replies.len()).map(|i| i.to_string()).collect();
+        let mut asked = 0;
+        let result = first_market(&markets, |market| {
+            asked += 1;
+            let index: usize = market.parse().unwrap();
+            std::future::ready(replies[index].clone())
+        })
+        .await;
+        (result, asked)
+    }
+
+    #[tokio::test]
+    async fn falls_through_empty_and_failing_markets() {
+        let missing = || Err(Error::NotFound("x".into()));
+        let (found, asked) = walk(&[Ok(vec![]), missing(), Ok(vec![3]), Ok(vec![4])]).await;
+        assert_eq!((found.unwrap(), asked), (vec![3], 3));
+        let (found, _) = walk(&[missing(), Ok(vec![])]).await;
+        assert_eq!(found.unwrap(), Vec::<u8>::new());
+        assert!(walk(&[missing(), missing()]).await.0.is_err());
+        let (result, asked) = walk(&[Err(Error::Timeout), Ok(vec![1])]).await;
+        assert!(result.is_err() && asked == 1);
+    }
+}
+
 /// Dependencies shared by providers.
 #[derive(Debug, Clone)]
 pub struct ProviderContext {
@@ -45,6 +103,7 @@ pub struct ProviderContext {
 }
 
 /// Builds one provider. Construction performs no I/O.
+#[allow(unused_imports, unreachable_code)]
 pub fn build(id: ProviderId, ctx: &ProviderContext) -> Result<Arc<dyn Provider>> {
     use ProviderId as P;
     let _ = ctx;
