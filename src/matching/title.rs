@@ -331,7 +331,7 @@ pub fn parse(title: &str) -> ParsedTitle {
 
     // Suffix segments: "Title - Live at X", "Artist | Title | Official MV".
     let segments: Vec<&str> = outside
-        .split([('|'), '｜', '/', '–', '—'])
+        .split([('|'), '｜', '/', '–', '\u{2014}'])
         .flat_map(|s| s.split(" - "))
         .map(str::trim)
         .filter(|s| !s.is_empty())
