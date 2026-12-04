@@ -117,6 +117,13 @@ async fn metadata_only_track_falls_back_to_verified_recording_only() {
         "{missing:?}"
     );
 
+    // A host that gave up on this item may exclude its metadata-only source;
+    // the reason shown must still be the real one.
+    let again = r
+        .resolve_audio(&unknown, MatchMode::Exact, &[Spotify])
+        .await;
+    assert!(matches!(again, Err(Error::NoVerifiedMatch)), "{again:?}");
+
     // Excluding the only audio provider never substitutes something else.
     let excluded = r.resolve_audio(&wanted, MatchMode::Exact, &[YouTube]).await;
     assert!(excluded.is_err());

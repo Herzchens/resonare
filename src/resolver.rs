@@ -616,7 +616,11 @@ impl Resonare {
         mode: MatchMode,
         exclude: &[ProviderId],
     ) -> Result<AudioResolution> {
-        let original = if exclude.contains(&track.provider) {
+        // A metadata-only provider never delivered, so excluding it means nothing.
+        let delivers = self
+            .provider(track.provider)
+            .is_ok_and(|p| p.capabilities().audio);
+        let original = if delivers && exclude.contains(&track.provider) {
             Error::unavailable(track.provider, "delivery previously failed")
         } else {
             match self.audio_from(track).await {
