@@ -54,10 +54,10 @@ pub struct CacheConfig {
 impl Default for CacheConfig {
     fn default() -> Self {
         Self {
-            search: CacheSettings::new(3600, 1024),
-            metadata: CacheSettings::new(86_400, 1024),
-            stream: CacheSettings::new(3600, 1024),
-            negative: CacheSettings::new(1800, 1024),
+            search: CacheSettings::new(300, 512),
+            metadata: CacheSettings::new(300, 512),
+            stream: CacheSettings::new(300, 256),
+            negative: CacheSettings::new(120, 256),
             stream_expiry_margin_seconds: 60,
         }
     }
@@ -90,8 +90,9 @@ pub struct ResonareConfig {
     pub audio_order: Vec<ProviderId>,
     pub credentials: ProviderCredentials,
     pub cache: CacheConfig,
-    /// Catalog market (ISO 3166-1 alpha-2).
-    pub market: String,
+    /// Catalog markets (ISO 3166-1 alpha-2) in preference order. Providers
+    /// with regional catalogs search them in turn; the first is the default.
+    pub markets: Vec<String>,
     pub request_timeout_ms: u64,
     /// Time budget for each provider during a multi-provider search.
     pub search_timeout_ms: u64,
@@ -133,7 +134,7 @@ impl Default for ResonareConfig {
             audio_order: vec![P::YouTubeMusic, P::YouTube, P::SoundCloud],
             credentials: ProviderCredentials::default(),
             cache: CacheConfig::default(),
-            market: "US".into(),
+            markets: ["US", "VN", "CN"].map(String::from).into(),
             request_timeout_ms: 8000,
             search_timeout_ms: 3500,
             max_concurrent_requests: 16,
@@ -155,5 +156,43 @@ impl ResonareConfig {
 
     pub fn is_enabled(&self, provider: ProviderId) -> bool {
         self.providers.contains(&provider)
+    }
+
+    /// Well-formed markets, upper case and without duplicates. Never empty.
+    pub fn market_codes(&self) -> Vec<String> {
+        let mut codes: Vec<String> = Vec::new();
+        for market in &self.markets {
+            let code = market.trim().to_ascii_uppercase();
+            let valid = code.len() == 2 && code.bytes().all(|b| b.is_ascii_alphabetic());
+            if valid && !codes.contains(&code) {
+                codes.push(code);
+            }
+        }
+        if codes.is_empty() {
+            codes.push("US".into());
+        }
+        codes
+    }
+
+    /// The market used where a request can name only one.
+    pub fn primary_market(&self) -> String {
+        self.market_codes().swap_remove(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn markets_are_normalised_and_never_empty() {
+        let mut config = ResonareConfig {
+            markets: ["vn", "VN", " cn ", "zzz", ""].map(String::from).into(),
+            ..ResonareConfig::default()
+        };
+        assert_eq!(config.market_codes(), ["VN", "CN"]);
+        assert_eq!(config.primary_market(), "VN");
+        config.markets.clear();
+        assert_eq!(config.market_codes(), ["US"]);
     }
 }

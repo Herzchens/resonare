@@ -2,7 +2,7 @@
 name = "resonare"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.96"
+rust-version = "1.100.1"
 description = "Multi-provider media resolution library"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/Herzchens/resonare"
@@ -14,7 +14,7 @@ all-providers = [
     "bilibili", "niconico", "audius", "jamendo", "archive", "gdrive", "direct",
 ]
 youtube = ["dep:rquickjs", "dep:sha1"]
-spotify = ["dep:hmac", "dep:sha1"]
+spotify = ["dep:hmac", "dep:sha1", "dep:base64"]
 soundcloud = []
 apple = []
 deezer = []
@@ -27,7 +27,7 @@ jamendo = []
 archive = []
 gdrive = []
 direct = []
-lyrics = []
+lyrics = ["dep:base64", "dep:yaml-rust2"]
 # Opt-in tests that contact real provider services.
 live-tests = []
 
@@ -54,9 +54,11 @@ hmac = { version = "0.13", optional = true }
 sha1 = { version = "0.11", optional = true }
 md-5 = { version = "0.11", optional = true }
 rquickjs = { version = "0.15", optional = true }
+base64 = { version = "0.23", default-features = false, features = ["std"], optional = true }
+yaml-rust2 = { version = "0.13", default-features = false, optional = true }
 
 [dev-dependencies]
-tokio = { version = "1.54", features = ["full"] }
+tokio = { version = "1.54", features = ["full", "test-util"] }
 
 [lints.rust]
 unsafe_code = "forbid"

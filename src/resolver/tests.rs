@@ -100,7 +100,10 @@ async fn metadata_only_track_falls_back_to_verified_recording_only() {
     };
     let wanted = track(Spotify, "s1", "Song", "Artist");
 
-    let audio = r.resolve_audio(&wanted, MatchMode::Exact, &[]).await.unwrap();
+    let audio = r
+        .resolve_audio(&wanted, MatchMode::Exact, &[])
+        .await
+        .unwrap();
     assert!(audio.substituted);
     assert_eq!(audio.track.id, "real");
 
@@ -109,7 +112,10 @@ async fn metadata_only_track_falls_back_to_verified_recording_only() {
 
     let unknown = track(Spotify, "s2", "Another Title", "Artist");
     let missing = r.resolve_audio(&unknown, MatchMode::Exact, &[]).await;
-    assert!(matches!(missing, Err(Error::NoVerifiedMatch)), "{missing:?}");
+    assert!(
+        matches!(missing, Err(Error::NoVerifiedMatch)),
+        "{missing:?}"
+    );
 
     // Excluding the only audio provider never substitutes something else.
     let excluded = r.resolve_audio(&wanted, MatchMode::Exact, &[YouTube]).await;
@@ -138,7 +144,10 @@ async fn failing_provider_opens_the_breaker_and_others_still_answer() {
     let r = resolver(vec![Arc::new(broken), Arc::new(youtube)]);
     for i in 0..3 {
         let found = r
-            .resolve(&format!("artist song{}", " ".repeat(i)), &ResolveOptions::default())
+            .resolve(
+                &format!("artist song{}", " ".repeat(i)),
+                &ResolveOptions::default(),
+            )
             .await;
         assert!(found.is_ok(), "{found:?}");
         // Distinct cache keys so every round reaches the providers.
