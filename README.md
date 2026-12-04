@@ -57,3 +57,7 @@ cargo clippy --all-targets --all-features -- -D warnings
 ```
 
 Tests run against local servers. The `live-tests` feature enables the ones that contact real services.
+
+## License
+
+[GPL-3.0-only](LICENSE).
