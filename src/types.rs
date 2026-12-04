@@ -1,0 +1,342 @@
+use std::fmt;
+use std::str::FromStr;
+use std::time::{Duration, SystemTime};
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProviderId {
+    YouTube,
+    YouTubeMusic,
+    Spotify,
+    SoundCloud,
+    AppleMusic,
+    Deezer,
+    NetEase,
+    QqMusic,
+    Bilibili,
+    NicoNico,
+    Audius,
+    Jamendo,
+    InternetArchive,
+    GoogleDrive,
+    /// Direct audio URLs and chat attachments.
+    Direct,
+}
+
+impl ProviderId {
+    pub const ALL: [ProviderId; 15] = [
+        Self::YouTube,
+        Self::YouTubeMusic,
+        Self::Spotify,
+        Self::SoundCloud,
+        Self::AppleMusic,
+        Self::Deezer,
+        Self::NetEase,
+        Self::QqMusic,
+        Self::Bilibili,
+        Self::NicoNico,
+        Self::Audius,
+        Self::Jamendo,
+        Self::InternetArchive,
+        Self::GoogleDrive,
+        Self::Direct,
+    ];
+
+    /// Stable identifier used in configuration, storage and command arguments.
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::YouTube => "youtube",
+            Self::YouTubeMusic => "youtubemusic",
+            Self::Spotify => "spotify",
+            Self::SoundCloud => "soundcloud",
+            Self::AppleMusic => "applemusic",
+            Self::Deezer => "deezer",
+            Self::NetEase => "netease",
+            Self::QqMusic => "qqmusic",
+            Self::Bilibili => "bilibili",
+            Self::NicoNico => "niconico",
+            Self::Audius => "audius",
+            Self::Jamendo => "jamendo",
+            Self::InternetArchive => "archive",
+            Self::GoogleDrive => "gdrive",
+            Self::Direct => "direct",
+        }
+    }
+
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::YouTube => "YouTube",
+            Self::YouTubeMusic => "YouTube Music",
+            Self::Spotify => "Spotify",
+            Self::SoundCloud => "SoundCloud",
+            Self::AppleMusic => "Apple Music",
+            Self::Deezer => "Deezer",
+            Self::NetEase => "NetEase Cloud Music",
+            Self::QqMusic => "QQ Music",
+            Self::Bilibili => "Bilibili",
+            Self::NicoNico => "NicoNico",
+            Self::Audius => "Audius",
+            Self::Jamendo => "Jamendo",
+            Self::InternetArchive => "Internet Archive",
+            Self::GoogleDrive => "Google Drive",
+            Self::Direct => "Direct link",
+        }
+    }
+}
+
+impl fmt::Display for ProviderId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.display_name())
+    }
+}
+
+impl FromStr for ProviderId {
+    type Err = ();
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let s = s.trim().to_ascii_lowercase().replace([' ', '-', '_'], "");
+        Ok(match s.as_str() {
+            "youtube" | "yt" => Self::YouTube,
+            "youtubemusic" | "ytm" | "ytmusic" => Self::YouTubeMusic,
+            "spotify" | "sp" => Self::Spotify,
+            "soundcloud" | "sc" => Self::SoundCloud,
+            "applemusic" | "apple" | "am" => Self::AppleMusic,
+            "deezer" | "dz" => Self::Deezer,
+            "netease" | "163" | "neteasecloudmusic" => Self::NetEase,
+            "qqmusic" | "qq" => Self::QqMusic,
+            "bilibili" | "bili" => Self::Bilibili,
+            "niconico" | "nico" => Self::NicoNico,
+            "audius" => Self::Audius,
+            "jamendo" => Self::Jamendo,
+            "archive" | "internetarchive" | "ia" => Self::InternetArchive,
+            "gdrive" | "googledrive" => Self::GoogleDrive,
+            "direct" | "url" => Self::Direct,
+            _ => return Err(()),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EntityKind {
+    #[default]
+    Track,
+    Album,
+    Artist,
+    Playlist,
+    Video,
+}
+
+/// Metadata for one playable (or matchable) item on one provider.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackInfo {
+    pub provider: ProviderId,
+    /// Provider-native identifier, sufficient to re-resolve the item.
+    pub id: String,
+    /// Canonical public page URL (never a signed stream URL).
+    pub url: String,
+    pub title: String,
+    /// Alternative or translated titles supplied by the provider.
+    pub aliases: Vec<String>,
+    pub artists: Vec<String>,
+    pub album: Option<String>,
+    pub duration: Option<Duration>,
+    pub isrc: Option<String>,
+    pub artwork: Option<String>,
+    /// BCP-47-like vocal language only when the provider states it.
+    pub language: Option<String>,
+    pub explicit: Option<bool>,
+    /// Provider marks this as an official catalog or artist upload.
+    pub official: bool,
+    pub popularity: Option<u64>,
+    pub live: bool,
+}
+
+impl TrackInfo {
+    pub fn new(
+        provider: ProviderId,
+        id: impl Into<String>,
+        url: impl Into<String>,
+        title: impl Into<String>,
+    ) -> Self {
+        Self {
+            provider,
+            id: id.into(),
+            url: url.into(),
+            title: title.into(),
+            aliases: Vec::new(),
+            artists: Vec::new(),
+            album: None,
+            duration: None,
+            isrc: None,
+            artwork: None,
+            language: None,
+            explicit: None,
+            official: false,
+            popularity: None,
+            live: false,
+        }
+    }
+
+    pub fn artist_line(&self) -> String {
+        self.artists.join(", ")
+    }
+
+    /// Approximate heap footprint used by cache memory budgets.
+    pub(crate) fn weight(&self) -> usize {
+        size_of::<Self>()
+            + self.id.len()
+            + self.url.len()
+            + self.title.len()
+            + self.aliases.iter().map(String::len).sum::<usize>()
+            + self.artists.iter().map(String::len).sum::<usize>()
+            + self.album.as_ref().map_or(0, String::len)
+            + self.artwork.as_ref().map_or(0, String::len)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Collection {
+    pub provider: ProviderId,
+    pub kind: EntityKind,
+    pub id: String,
+    pub url: String,
+    pub title: String,
+    pub author: Option<String>,
+    pub artwork: Option<String>,
+    pub tracks: Vec<TrackInfo>,
+    /// Total reported by the provider, which may exceed `tracks.len()`.
+    pub total: Option<usize>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Delivery {
+    /// Single HTTP resource, range requests where `seekable`.
+    Progressive,
+    /// HLS playlist (media or master).
+    Hls,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Container {
+    WebM,
+    Ogg,
+    Mp4,
+    Mp3,
+    Aac,
+    Flac,
+    Wav,
+    MpegTs,
+    #[default]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Codec {
+    Opus,
+    Aac,
+    Mp3,
+    Vorbis,
+    Flac,
+    Pcm,
+    #[default]
+    Unknown,
+}
+
+/// Everything required to fetch one audio stream.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaSource {
+    pub provider: ProviderId,
+    /// Often signed and short lived; never log or persist it.
+    pub url: String,
+    /// Request headers the delivery host requires (user agent, referer, ...).
+    pub headers: Vec<(String, String)>,
+    pub expires_at: Option<SystemTime>,
+    pub delivery: Delivery,
+    pub container: Container,
+    pub codec: Codec,
+    pub bitrate_bps: Option<u32>,
+    pub sample_rate: Option<u32>,
+    pub content_length: Option<u64>,
+    pub seekable: bool,
+    /// Set when the provider only offers a short preview of the recording.
+    pub preview: bool,
+}
+
+impl MediaSource {
+    pub fn progressive(provider: ProviderId, url: impl Into<String>) -> Self {
+        Self {
+            provider,
+            url: url.into(),
+            headers: Vec::new(),
+            expires_at: None,
+            delivery: Delivery::Progressive,
+            container: Container::Unknown,
+            codec: Codec::Unknown,
+            bitrate_bps: None,
+            sample_rate: None,
+            content_length: None,
+            seekable: true,
+            preview: false,
+        }
+    }
+
+    /// True when the source expires within `margin` from now.
+    pub fn expires_within(&self, margin: Duration) -> bool {
+        self.expires_at
+            .is_some_and(|at| at <= SystemTime::now() + margin)
+    }
+
+    /// Host only, safe for logs.
+    pub fn host(&self) -> String {
+        url::Url::parse(&self.url)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_owned))
+            .unwrap_or_else(|| "invalid".into())
+    }
+}
+
+impl fmt::Debug for MediaSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MediaSource")
+            .field("provider", &self.provider)
+            .field("host", &self.host())
+            .field("delivery", &self.delivery)
+            .field("container", &self.container)
+            .field("codec", &self.codec)
+            .field("bitrate_bps", &self.bitrate_bps)
+            .field("seekable", &self.seekable)
+            .field("preview", &self.preview)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provider_keys_round_trip() {
+        for provider in ProviderId::ALL {
+            assert_eq!(provider.key().parse::<ProviderId>(), Ok(provider));
+        }
+    }
+
+    #[test]
+    fn media_source_debug_hides_signed_url() {
+        let source = MediaSource::progressive(
+            ProviderId::YouTube,
+            "https://cdn.example.com/a?sig=SECRET",
+        );
+        assert!(!format!("{source:?}").contains("SECRET"));
+    }
+}

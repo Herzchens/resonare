@@ -1,0 +1,62 @@
+[package]
+name = "resonare"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+description = "Multi-provider media resolution library"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Herzchens/resonare"
+
+[features]
+default = ["all-providers", "lyrics"]
+all-providers = [
+    "youtube", "spotify", "soundcloud", "apple", "deezer", "netease", "qqmusic",
+    "bilibili", "niconico", "audius", "jamendo", "archive", "gdrive", "direct",
+]
+youtube = ["dep:rquickjs", "dep:sha1"]
+spotify = ["dep:hmac", "dep:sha1"]
+soundcloud = []
+apple = []
+deezer = []
+netease = []
+qqmusic = []
+bilibili = ["dep:md-5"]
+niconico = []
+audius = []
+jamendo = []
+archive = []
+gdrive = []
+direct = []
+lyrics = []
+# Opt-in tests that contact real provider services.
+live-tests = []
+
+[dependencies]
+async-trait = "0.1.92"
+bytes = "1.12"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+moka = { version = "0.12.16", features = ["future"] }
+percent-encoding = "2.3"
+reqwest = { version = "0.13.5", default-features = false, features = [
+    "rustls-no-provider", "json", "gzip", "brotli", "query", "form", "stream", "http2",
+] }
+rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+strsim = "0.11"
+thiserror = "2.0.21"
+tokio = { version = "1.54", features = ["sync", "time", "macros", "rt", "net"] }
+tracing = "0.1.44"
+unicode-normalization = "0.1.26"
+url = "2.5.9"
+
+hmac = { version = "0.13", optional = true }
+sha1 = { version = "0.11", optional = true }
+md-5 = { version = "0.11", optional = true }
+rquickjs = { version = "0.15", optional = true }
+
+[dev-dependencies]
+tokio = { version = "1.54", features = ["full"] }
+
+[lints.rust]
+unsafe_code = "forbid"
