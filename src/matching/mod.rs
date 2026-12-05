@@ -309,5 +309,25 @@ pub fn is_ambiguous(first: (&TrackInfo, f64), second: (&TrackInfo, f64)) -> bool
         && verify(first.0, second.0).verdict == Verdict::Different
 }
 
+/// True when a recording of the same name by someone else, scored about as
+/// high as the leader, is far more popular than it. The provider's order alone
+/// should not settle that.
+pub fn has_popular_namesake(leader: (&TrackInfo, f64), others: &[(TrackInfo, f64)]) -> bool {
+    // Wider than any difference of rank, narrower than a word of the query
+    // that only one of them covers.
+    const REACH: f64 = 0.08;
+    let Some(own) = leader.0.popularity else {
+        return false;
+    };
+    let title = fold(&normalize(&leader.0.title));
+    others.iter().any(|(other, score)| {
+        leader.1 - score < REACH
+            && other.provider == leader.0.provider
+            && other.popularity.is_some_and(|theirs| theirs / 2 >= own)
+            && fold(&normalize(&other.title)) == title
+            && verify(leader.0, other).verdict == Verdict::Different
+    })
+}
+
 #[cfg(test)]
 mod tests;

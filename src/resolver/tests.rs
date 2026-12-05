@@ -185,3 +185,41 @@ async fn manual_selection_returns_choices_and_links_are_routed() {
         Err(Error::Blocked(_))
     ));
 }
+
+/// A provider may rank a little known song of the same name above the famous
+/// one. The text cannot tell them apart, so the caller has to.
+#[tokio::test]
+async fn a_much_more_popular_namesake_further_down_makes_the_query_ambiguous() {
+    let song = |id: &str, artist: &str, seconds, popularity| {
+        let mut t = track(YouTube, id, "Shape of You", artist);
+        t.duration = Some(std::time::Duration::from_secs(seconds));
+        t.popularity = Some(popularity);
+        t
+    };
+    let asked = |results: Vec<TrackInfo>, query: &'static str| async move {
+        let r = resolver(vec![Arc::new(Fake::new(YouTube, true, results))]);
+        r.resolve(query, &ResolveOptions::default()).await.unwrap()
+    };
+    let obscure = song("obscure", "Moonboy", 132, 414_015);
+    let famous = song("famous", "Ed Sheeran", 233, 968_208);
+
+    let found = asked(vec![obscure.clone(), famous.clone()], "shape of you").await;
+    assert!(matches!(found, Resolution::Choices(_)), "{found:?}");
+
+    // Naming the performer settles it.
+    let found = asked(
+        vec![obscure.clone(), famous.clone()],
+        "shape of you ed sheeran",
+    )
+    .await;
+    assert!(
+        matches!(&found, Resolution::Track(t) if t.id == "famous"),
+        "{found:?}"
+    );
+    // So does the provider agreeing with popularity.
+    let found = asked(vec![famous, obscure], "shape of you").await;
+    assert!(
+        matches!(&found, Resolution::Track(t) if t.id == "famous"),
+        "{found:?}"
+    );
+}
