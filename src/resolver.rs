@@ -454,7 +454,7 @@ impl Resonare {
         if kind == EntityKind::Track {
             let mut options = options.clone();
             options.auto_select = false;
-            let found = self.ranked_tracks(query, &options).await?;
+            let (found, _) = self.ranked_tracks(query, &options).await?;
             return Ok(found
                 .into_iter()
                 .map(|(t, _)| SearchHit::track(t))
@@ -482,12 +482,13 @@ impl Resonare {
         }
     }
 
-    /// Scored, deduplicated track candidates for a text query.
+    /// Scored, deduplicated track candidates for a text query, and whether the
+    /// first has a far more popular namesake.
     async fn ranked_tracks(
         &self,
         text: &str,
         options: &ResolveOptions,
-    ) -> Result<Vec<(TrackInfo, f64)>> {
+    ) -> Result<(Vec<(TrackInfo, f64)>, bool)> {
         let query = Query::new(
             text,
             options.version.as_deref(),
@@ -535,6 +536,9 @@ impl Resonare {
             return Err(first_error.unwrap_or_else(|| Error::NotFound("no results".into())));
         }
         scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+        // Before duplicates collapse: the copy that stays may be from a
+        // provider that publishes no popularity.
+        let namesake = matching::has_popular_namesake((&scored[0].0, scored[0].1), &scored[1..]);
         // Collapse verified duplicates so choices are distinct recordings.
         let mut unique: Vec<(TrackInfo, f64)> = Vec::new();
         for (track, score) in scored {
@@ -546,15 +550,17 @@ impl Resonare {
             }
         }
         unique.truncate(10);
-        Ok(unique)
+        Ok((unique, namesake))
     }
 
     async fn resolve_query(&self, text: &str, options: &ResolveOptions) -> Result<Resolution> {
-        let ranked = self.ranked_tracks(text, options).await?;
-        let leader = (&ranked[0].0, ranked[0].1);
-        let ambiguous = (ranked.len() > 1
-            && matching::is_ambiguous(leader, (&ranked[1].0, ranked[1].1)))
-            || matching::has_popular_namesake(leader, &ranked[1..]);
+        let (ranked, namesake) = self.ranked_tracks(text, options).await?;
+        let ambiguous = namesake
+            || (ranked.len() > 1
+                && matching::is_ambiguous(
+                    (&ranked[0].0, ranked[0].1),
+                    (&ranked[1].0, ranked[1].1),
+                ));
         // A weak best answer is not selected silently outside best mode.
         let weak = options.mode != MatchMode::Best && ranked[0].1 < 0.55;
         if !options.auto_select || weak || (ambiguous && options.mode != MatchMode::Best) {
