@@ -206,6 +206,22 @@ async fn a_much_more_popular_namesake_further_down_makes_the_query_ambiguous() {
     let found = asked(vec![obscure.clone(), famous.clone()], "shape of you").await;
     assert!(matches!(found, Resolution::Choices(_)), "{found:?}");
 
+    // Another provider's copy of the famous one does not hide the figures,
+    // although it replaces the first provider's in the list of choices.
+    let mut elsewhere = famous.clone();
+    elsewhere.provider = Spotify;
+    elsewhere.popularity = None;
+    let r = resolver(vec![
+        Arc::new(Fake::new(
+            YouTube,
+            true,
+            vec![obscure.clone(), famous.clone()],
+        )),
+        Arc::new(Fake::new(Spotify, false, vec![elsewhere])),
+    ]);
+    let found = r.resolve("shape of you", &ResolveOptions::default()).await;
+    assert!(matches!(found, Ok(Resolution::Choices(_))), "{found:?}");
+
     // Naming the performer settles it.
     let found = asked(
         vec![obscure.clone(), famous.clone()],
