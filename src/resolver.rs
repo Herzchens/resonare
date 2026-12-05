@@ -551,8 +551,10 @@ impl Resonare {
 
     async fn resolve_query(&self, text: &str, options: &ResolveOptions) -> Result<Resolution> {
         let ranked = self.ranked_tracks(text, options).await?;
-        let ambiguous = ranked.len() > 1
-            && matching::is_ambiguous((&ranked[0].0, ranked[0].1), (&ranked[1].0, ranked[1].1));
+        let leader = (&ranked[0].0, ranked[0].1);
+        let ambiguous = (ranked.len() > 1
+            && matching::is_ambiguous(leader, (&ranked[1].0, ranked[1].1)))
+            || matching::has_popular_namesake(leader, &ranked[1..]);
         // A weak best answer is not selected silently outside best mode.
         let weak = options.mode != MatchMode::Best && ranked[0].1 < 0.55;
         if !options.auto_select || weak || (ambiguous && options.mode != MatchMode::Best) {
