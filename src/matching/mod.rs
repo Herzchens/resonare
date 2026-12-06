@@ -329,5 +329,27 @@ pub fn has_popular_namesake(leader: (&TrackInfo, f64), others: &[(TrackInfo, f64
     })
 }
 
+/// True when the credit of this recording only says who uploaded it: anyone may
+/// publish a copy there, and a cover or a lyric video looks like the song. A
+/// channel the platform marks as official is trusted.
+pub fn is_unattested_upload(query: &str, track: &TrackInfo) -> bool {
+    use crate::types::ProviderId::{
+        Bilibili, GoogleDrive, InternetArchive, NicoNico, SoundCloud, YouTube,
+    };
+    if track.official
+        || !matches!(
+            track.provider,
+            YouTube | SoundCloud | Bilibili | NicoNico | InternetArchive | GoogleDrive
+        )
+    {
+        return false;
+    }
+    let query = fold(&normalize(query));
+    !track.artists.iter().any(|artist| {
+        let artist = fold(&normalize(artist));
+        artist.chars().count() >= 2 && contains_phrase(&query, &artist)
+    })
+}
+
 #[cfg(test)]
 mod tests;
