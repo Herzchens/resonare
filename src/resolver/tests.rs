@@ -269,6 +269,12 @@ async fn an_upload_by_someone_the_query_does_not_name_is_not_picked_silently() {
     let found = asked(SoundCloud, played, "zen zen zense radwimps").await;
     assert!(matches!(found, Resolution::Choices(_)), "{found:?}");
 
+    // An ISRC on SoundCloud only shows that an aggregator delivered the file.
+    let mut isrc = upload.clone();
+    isrc.official = true;
+    let found = asked(SoundCloud, isrc, "zen zen zense radwimps").await;
+    assert!(matches!(found, Resolution::Choices(_)), "{found:?}");
+
     // A catalog publishes recordings under their artists' names.
     let mut catalog = upload;
     catalog.provider = Deezer;
