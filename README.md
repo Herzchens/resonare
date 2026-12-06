@@ -48,6 +48,8 @@ Measured 2026-12-05 from one residential connection in Vietnam, default configur
 
 A sample this small with no confirmed error only bounds the error rate at about 6% (95% confidence). It does not show the 99% target; that needs about 300 queries without an error, and labels checked by someone other than their author.
 
+A second, wider set, `eval/auto_select_wide.tsv` (383 queries: Western pop and rock, K-pop, J-pop, Chinese in characters and in pinyin, classical, film music), was run on 2026-12-06 from the same connection. 369 were picked automatically, 13 offered as a menu, 1 failed. The checker accepted 321 picks; reading the other 48 by hand (their author, so not independent), 24 were the right recording that the checker rejected for a spelling, accent, apostrophe or script difference or because a title contains "beat" or "live", and 21 were wrong: covers, lyric or translation videos and fan uploads, mostly for queries written in pinyin and for classical pieces. That is about 94% right among automatic picks, not 99%. Pinyin queries and classical works are where automatic selection should ask instead of picking.
+
 ## Safety
 
 - Requests only reach public addresses; loopback and private networks are refused, including after redirects and DNS resolution.
