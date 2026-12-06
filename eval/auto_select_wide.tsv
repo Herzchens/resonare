@@ -1,0 +1,384 @@
+# query	expected artist (substring)	expected title (substring)
+thinking out loud ed sheeran	Ed Sheeran	Thinking Out Loud
+photograph ed sheeran	Ed Sheeran	Photograph
+all of me john legend	John Legend	All of Me
+stay with me sam smith	Sam Smith	Stay with Me
+hello adele	Adele	Hello
+set fire to the rain adele	Adele	Set Fire to the Rain
+rolling stones paint it black	Rolling Stones	Paint It Black
+satisfaction rolling stones	Rolling Stones	Satisfaction
+imagine john lennon	John Lennon	Imagine
+let it be the beatles	Beatles	Let It Be
+yesterday the beatles	Beatles	Yesterday
+hey jude the beatles	Beatles	Hey Jude
+come together the beatles	Beatles	Come Together
+stairway to heaven led zeppelin	Led Zeppelin	Stairway to Heaven
+kashmir led zeppelin	Led Zeppelin	Kashmir
+back in black ac/dc	AC/DC	Back in Black
+highway to hell ac/dc	AC/DC	Highway to Hell
+sweet child o mine guns n roses	Guns N' Roses	Sweet Child O' Mine
+november rain guns n roses	Guns N' Roses	November Rain
+enter sandman metallica	Metallica	Enter Sandman
+nothing else matters metallica	Metallica	Nothing Else Matters
+master of puppets metallica	Metallica	Master of Puppets
+paradise coldplay	Coldplay	Paradise
+fix you coldplay	Coldplay	Fix You
+the scientist coldplay	Coldplay	The Scientist
+clocks coldplay	Coldplay	Clocks
+somebody that i used to know gotye	Gotye	Somebody That I Used to Know
+radioactive imagine dragons	Imagine Dragons	Radioactive
+demons imagine dragons	Imagine Dragons	Demons
+thunder imagine dragons	Imagine Dragons	Thunder
+whatever it takes imagine dragons	Imagine Dragons	Whatever It Takes
+happy pharrell williams	Pharrell Williams	Happy
+shake it off taylor swift	Taylor Swift	Shake It Off
+blank space taylor swift	Taylor Swift	Blank Space
+love story taylor swift	Taylor Swift	Love Story
+cruel summer taylor swift	Taylor Swift	Cruel Summer
+bad blood taylor swift	Taylor Swift	Bad Blood
+you belong with me taylor swift	Taylor Swift	You Belong with Me
+umbrella rihanna	Rihanna	Umbrella
+diamonds rihanna	Rihanna	Diamonds
+we found love rihanna	Rihanna	We Found Love
+work rihanna	Rihanna	Work
+roar katy perry	Katy Perry	Roar
+firework katy perry	Katy Perry	Firework
+dark horse katy perry	Katy Perry	Dark Horse
+poker face lady gaga	Lady Gaga	Poker Face
+bad romance lady gaga	Lady Gaga	Bad Romance
+shallow lady gaga	Lady Gaga	Shallow
+just dance lady gaga	Lady Gaga	Just Dance
+single ladies beyonce	Beyonc	Single Ladies
+crazy in love beyonce	Beyonc	Crazy in Love
+formation beyonce	Beyonc	Formation
+california gurls katy perry	Katy Perry	California Gurls
+one more night maroon 5	Maroon 5	One More Night
+payphone maroon 5	Maroon 5	Payphone
+moves like jagger maroon 5	Maroon 5	Moves Like Jagger
+girls like you maroon 5	Maroon 5	Girls Like You
+memories maroon 5	Maroon 5	Memories
+sorry justin bieber	Justin Bieber	Sorry
+love yourself justin bieber	Justin Bieber	Love Yourself
+baby justin bieber	Justin Bieber	Baby
+peaches justin bieber	Justin Bieber	Peaches
+stay the kid laroi justin bieber	Laroi	Stay
+sunflower post malone	Post Malone	Sunflower
+circles post malone	Post Malone	Circles
+rockstar post malone	Post Malone	rockstar
+congratulations post malone	Post Malone	Congratulations
+better now post malone	Post Malone	Better Now
+old town road lil nas x	Lil Nas X	Old Town Road
+montero lil nas x	Lil Nas X	MONTERO
+industry baby lil nas x	Lil Nas X	Industry Baby
+sicko mode travis scott	Travis Scott	SICKO MODE
+goosebumps travis scott	Travis Scott	goosebumps
+god's plan drake	Drake	God's Plan
+hotline bling drake	Drake	Hotline Bling
+one dance drake	Drake	One Dance
+in my feelings drake	Drake	In My Feelings
+humble kendrick lamar	Kendrick Lamar	HUMBLE
+alright kendrick lamar	Kendrick Lamar	Alright
+love the way you lie eminem	Eminem	Love the Way You Lie
+the real slim shady eminem	Eminem	The Real Slim Shady
+without me eminem	Eminem	Without Me
+stan eminem	Eminem	Stan
+mockingbird eminem	Eminem	Mockingbird
+in da club 50 cent	50 Cent	In da Club
+empire state of mind jay z	Jay-Z	Empire State of Mind
+numb encore linkin park	Linkin Park	Numb
+crawling linkin park	Linkin Park	Crawling
+breaking the habit linkin park	Linkin Park	Breaking the Habit
+what i've done linkin park	Linkin Park	What I've Done
+somewhere i belong linkin park	Linkin Park	Somewhere I Belong
+mr brightside the killers	Killers	Mr. Brightside
+somebody told me the killers	Killers	Somebody Told Me
+human the killers	Killers	Human
+seven nation army white stripes	White Stripes	Seven Nation Army
+last nite the strokes	Strokes	Last Nite
+do i wanna know arctic monkeys	Arctic Monkeys	Do I Wanna Know
+r u mine arctic monkeys	Arctic Monkeys	R U Mine
+505 arctic monkeys	Arctic Monkeys	505
+why'd you only call me when you're high arctic monkeys	Arctic Monkeys	Why'd You Only Call Me When You're High
+take me out franz ferdinand	Franz Ferdinand	Take Me Out
+creep radiohead	Radiohead	Creep
+karma police radiohead	Radiohead	Karma Police
+wonderwall oasis	Oasis	Wonderwall
+don't look back in anger oasis	Oasis	Don't Look Back in Anger
+champagne supernova oasis	Oasis	Champagne Supernova
+song 2 blur	Blur	Song 2
+bitter sweet symphony the verve	Verve	Bitter Sweet Symphony
+under the bridge red hot chili peppers	Red Hot Chili Peppers	Under the Bridge
+californication red hot chili peppers	Red Hot Chili Peppers	Californication
+scar tissue red hot chili peppers	Red Hot Chili Peppers	Scar Tissue
+by the way red hot chili peppers	Red Hot Chili Peppers	By the Way
+basket case green day	Green Day	Basket Case
+boulevard of broken dreams green day	Green Day	Boulevard of Broken Dreams
+american idiot green day	Green Day	American Idiot
+good riddance green day	Green Day	Good Riddance
+all the small things blink-182	blink-182	All the Small Things
+what's my age again blink-182	blink-182	What's My Age Again
+sk8er boi avril lavigne	Avril Lavigne	Sk8er Boi
+complicated avril lavigne	Avril Lavigne	Complicated
+since u been gone kelly clarkson	Kelly Clarkson	Since U Been Gone
+stronger kelly clarkson	Kelly Clarkson	Stronger
+toxic britney spears	Britney Spears	Toxic
+oops i did it again britney spears	Britney Spears	Oops!... I Did It Again
+baby one more time britney spears	Britney Spears	Baby One More Time
+vogue madonna	Madonna	Vogue
+like a prayer madonna	Madonna	Like a Prayer
+material girl madonna	Madonna	Material Girl
+thriller michael jackson	Michael Jackson	Thriller
+beat it michael jackson	Michael Jackson	Beat It
+smooth criminal michael jackson	Michael Jackson	Smooth Criminal
+man in the mirror michael jackson	Michael Jackson	Man in the Mirror
+black or white michael jackson	Michael Jackson	Black or White
+purple rain prince	Prince	Purple Rain
+kiss prince	Prince	Kiss
+when doves cry prince	Prince	When Doves Cry
+i will always love you whitney houston	Whitney Houston	I Will Always Love You
+i wanna dance with somebody whitney houston	Whitney Houston	I Wanna Dance with Somebody
+my heart will go on celine dion	Celine Dion	My Heart Will Go On
+the power of love celine dion	Celine Dion	The Power of Love
+nothing compares 2 u sinead o'connor	Sinéad O'Connor	Nothing Compares 2 U
+tears in heaven eric clapton	Eric Clapton	Tears in Heaven
+layla eric clapton	Clapton	Layla
+sultans of swing dire straits	Dire Straits	Sultans of Swing
+money for nothing dire straits	Dire Straits	Money for Nothing
+every breath you take the police	Police	Every Breath You Take
+roxanne the police	Police	Roxanne
+with or without you u2	U2	With or Without You
+one u2	U2	One
+beautiful day u2	U2	Beautiful Day
+sweet dreams eurythmics	Eurythmics	Sweet Dreams
+take on me a-ha	a-ha	Take On Me
+africa toto	Toto	Africa
+don't stop believin journey	Journey	Don't Stop Believin'
+livin on a prayer bon jovi	Bon Jovi	Livin' on a Prayer
+it's my life bon jovi	Bon Jovi	It's My Life
+always bon jovi	Bon Jovi	Always
+dancing queen abba	ABBA	Dancing Queen
+mamma mia abba	ABBA	Mamma Mia
+the winner takes it all abba	ABBA	The Winner Takes It All
+waterloo abba	ABBA	Waterloo
+stayin alive bee gees	Bee Gees	Stayin' Alive
+september earth wind and fire	Earth, Wind & Fire	September
+i will survive gloria gaynor	Gloria Gaynor	I Will Survive
+dont stop me now queen	Queen	Don't Stop Me Now
+we will rock you queen	Queen	We Will Rock You
+we are the champions queen	Queen	We Are the Champions
+under pressure queen david bowie	Queen	Under Pressure
+another one bites the dust queen	Queen	Another One Bites the Dust
+wish you were here pink floyd	Pink Floyd	Wish You Were Here
+another brick in the wall pink floyd	Pink Floyd	Another Brick in the Wall
+comfortably numb pink floyd	Pink Floyd	Comfortably Numb
+time pink floyd	Pink Floyd	Time
+bohemian like you dandy warhols	Dandy Warhols	Bohemian Like You
+hallelujah leonard cohen	Leonard Cohen	Hallelujah
+the sound of silence simon and garfunkel	Simon & Garfunkel	The Sound of Silence
+mrs robinson simon and garfunkel	Simon & Garfunkel	Mrs. Robinson
+bridge over troubled water simon and garfunkel	Simon & Garfunkel	Bridge over Troubled Water
+knockin on heavens door bob dylan	Bob Dylan	Knockin' on Heaven's Door
+like a rolling stone bob dylan	Bob Dylan	Like a Rolling Stone
+blowin in the wind bob dylan	Bob Dylan	Blowin' in the Wind
+country roads john denver	John Denver	Take Me Home, Country Roads
+sweet home alabama lynyrd skynyrd	Lynyrd Skynyrd	Sweet Home Alabama
+free bird lynyrd skynyrd	Lynyrd Skynyrd	Free Bird
+smoke on the water deep purple	Deep Purple	Smoke on the Water
+paranoid black sabbath	Black Sabbath	Paranoid
+iron man black sabbath	Black Sabbath	Iron Man
+crazy train ozzy osbourne	Ozzy Osbourne	Crazy Train
+the trooper iron maiden	Iron Maiden	The Trooper
+run to the hills iron maiden	Iron Maiden	Run to the Hills
+ace of spades motorhead	Motörhead	Ace of Spades
+du hast rammstein	Rammstein	Du Hast
+sonne rammstein	Rammstein	Sonne
+ich will rammstein	Rammstein	Ich Will
+99 luftballons nena	Nena	99 Luftballons
+a sky full of stars coldplay	Coldplay	A Sky Full of Stars
+let her go passenger	Passenger	Let Her Go
+riptide vance joy	Vance Joy	Riptide
+budapest george ezra	George Ezra	Budapest
+shotgun george ezra	George Ezra	Shotgun
+say you won't let go james arthur	James Arthur	Say You Won't Let Go
+impossible james arthur	James Arthur	Impossible
+a thousand years christina perri	Christina Perri	A Thousand Years
+skinny love bon iver	Bon Iver	Skinny Love
+to build a home the cinematic orchestra	Cinematic Orchestra	To Build a Home
+Ho Hey the lumineers	Lumineers	Ho Hey
+little talks of monsters and men	Monsters and Men	Little Talks
+pompeii bastille	Bastille	Pompeii
+safe and sound capital cities	Capital Cities	Safe and Sound
+take me to church hozier	Hozier	Take Me to Church
+cheap thrills sia	Sia	Cheap Thrills
+chandelier sia	Sia	Chandelier
+levels avicii	Avicii	Levels
+the nights avicii	Avicii	The Nights
+hey brother avicii	Avicii	Hey Brother
+animals martin garrix	Martin Garrix	Animals
+clarity zedd	Zedd	Clarity
+lean on major lazer	Major Lazer	Lean On
+closer the chainsmokers	Chainsmokers	Closer
+something just like this the chainsmokers coldplay	Chainsmokers	Something Just Like This
+don't let me down the chainsmokers	Chainsmokers	Don't Let Me Down
+alone alan walker	Alan Walker	Alone
+darkside alan walker	Alan Walker	Darkside
+on my way alan walker	Alan Walker	On My Way
+silence marshmello khalid	Marshmello	Silence
+happier marshmello bastille	Marshmello	Happier
+Strobe deadmau5	deadmau5	Strobe
+sandstorm darude	Darude	Sandstorm
+one kiss calvin harris dua lipa	Calvin Harris	One Kiss
+this is what you came for calvin harris	Calvin Harris	This Is What You Came For
+summer calvin harris	Calvin Harris	Summer
+new rules dua lipa	Dua Lipa	New Rules
+dont start now dua lipa	Dua Lipa	Don't Start Now
+physical dua lipa	Dua Lipa	Physical
+break my heart dua lipa	Dua Lipa	Break My Heart
+good 4 u olivia rodrigo	Olivia Rodrigo	good 4 u
+drivers license olivia rodrigo	Olivia Rodrigo	drivers license
+vampire olivia rodrigo	Olivia Rodrigo	vampire
+watermelon sugar harry styles	Harry Styles	Watermelon Sugar
+adore you harry styles	Harry Styles	Adore You
+golden harry styles	Harry Styles	Golden
+drag me down one direction	One Direction	Drag Me Down
+what makes you beautiful one direction	One Direction	What Makes You Beautiful
+story of my life one direction	One Direction	Story of My Life
+señorita shawn mendes camila cabello	Shawn Mendes	Señorita
+stitches shawn mendes	Shawn Mendes	Stitches
+havana camila cabello	Camila Cabello	Havana
+mi gente j balvin	J Balvin	Mi Gente
+bailando enrique iglesias	Enrique Iglesias	Bailando
+hips don't lie shakira	Shakira	Hips Don't Lie
+waka waka shakira	Shakira	Waka Waka
+la bamba ritchie valens	Ritchie Valens	La Bamba
+macarena los del rio	Los del Río	Macarena
+livin la vida loca ricky martin	Ricky Martin	Livin' la Vida Loca
+fake love bts	BTS	Fake Love
+boy with luv bts	BTS	Boy With Luv
+butter bts	BTS	Butter
+spring day bts	BTS	Spring Day
+blood sweat and tears bts	BTS	Blood Sweat & Tears
+kill this love blackpink	BLACKPINK	Kill This Love
+ddu-du ddu-du blackpink	BLACKPINK	DDU-DU DDU-DU
+pink venom blackpink	BLACKPINK	Pink Venom
+shut down blackpink	BLACKPINK	Shut Down
+love shot exo	EXO	Love Shot
+growl exo	EXO	Growl
+gee girls generation	Girls' Generation	Gee
+bad boy red velvet	Red Velvet	Bad Boy
+feel special twice	TWICE	Feel Special
+cheer up twice	TWICE	Cheer Up
+what is love twice	TWICE	What is Love
+god's menu stray kids	Stray Kids	God's Menu
+super shy newjeans	NewJeans	Super Shy
+hype boy newjeans	NewJeans	Hype Boy
+attention newjeans	NewJeans	Attention
+spicy aespa	aespa	Spicy
+next level aespa	aespa	Next Level
+love dive ive	IVE	LOVE DIVE
+eleven ive	IVE	ELEVEN
+antifragile le sserafim	LE SSERAFIM	ANTIFRAGILE
+fire bts	BTS	Fire
+idol bts	BTS	IDOL
+dna bts	BTS	DNA
+yoru ni kakeru yoasobi	YOASOBI	夜に駆ける
+idol yoasobi	YOASOBI	アイドル
+gurenge lisa	LiSA	紅蓮華
+homura lisa	LiSA	炎
+kaikai kitan eve	Eve	廻廻奇譚
+usseewa ado	Ado	うっせぇわ
+new genesis ado	Ado	新時代
+kick back kenshi yonezu	米津玄師	KICK BACK
+lemon kenshi yonezu	米津玄師	Lemon
+kanden kenshi yonezu	米津玄師	感電
+dried flower yuuri	優里	ドライフラワー
+subtitle official hige dandism	Official髭男dism	Subtitle
+cry baby official hige dandism	Official髭男dism	Cry Baby
+blue bird ikimono gakari	いきものがかり	ブルーバード
+specialz king gnu	King Gnu	SPECIALZ
+hakujitsu king gnu	King Gnu	白日
+zen zen zense radwimps	RADWIMPS	前前前世
+sparkle radwimps	RADWIMPS	スパークル
+thinking about you aimer	Aimer	Dawn
+zankyosanka aimer	Aimer	残響散歌
+unravel tk from ling tosite sigure	TK	unravel
+again yui	YUI	Again
+cruel angel's thesis	高橋洋子	残酷な天使のテーゼ
+only my railgun fripSide	fripSide	only my railgun
+tank cowboy bebop	The Seatbelts	Tank!
+dong feng po jay chou	周杰倫	東風破
+qing tian jay chou	周杰倫	晴天
+dao xiang jay chou	周杰倫	稻香
+qi li xiang jay chou	周杰倫	七里香
+ye qu jay chou	周杰倫	夜曲
+shuo hao de xing fu ne	周杰倫	說好的幸福呢
+tian mi mi teresa teng	鄧麗君	甜蜜蜜
+yue liang dai biao wo de xin	鄧麗君	月亮代表我的心
+he ri jun zai lai	鄧麗君	何日君再來
+hong dou faye wong	王菲	紅豆
+chuan qi faye wong	王菲	傳奇
+guang nian zhi wai gem	G.E.M.	光年之外
+pao mo gem	邓紫棋	泡沫
+cheng du zhao lei	赵雷	成都
+qi feng le	买辣椒也用券	起风了
+da yu	王琦	大鱼
+da yu zhou shen	周深	大鱼
+tong hua	光良	童话
+yong qi liang jing ru	梁静茹	勇气
+wang qing shui andy lau	刘德华	忘情水
+tian kong zhi cheng	久石让	天空之城
+summer joe hisaishi	久石譲	Summer
+one summer's day joe hisaishi	久石譲	One Summer's Day
+merry go round of life joe hisaishi	久石譲	Merry-Go-Round of Life
+river flows in you yiruma	Yiruma	River Flows in You
+kiss the rain yiruma	Yiruma	Kiss the Rain
+fur elise beethoven	Beethoven	Für Elise
+moonlight sonata beethoven	Beethoven	Moonlight
+canon in d pachelbel	Pachelbel	Canon
+clair de lune debussy	Debussy	Clair de lune
+gymnopedie no 1 satie	Satie	Gymnopédie
+four seasons spring vivaldi	Vivaldi	Spring
+la campanella liszt	Liszt	La Campanella
+nocturne op 9 no 2 chopin	Chopin	Nocturne
+the blue danube strauss	Strauss	Blue Danube
+ode to joy beethoven	Beethoven	Ode to Joy
+la la land city of stars	Ryan Gosling	City of Stars
+let it go idina menzel	Idina Menzel	Let It Go
+into the unknown idina menzel	Idina Menzel	Into the Unknown
+circle of life elton john	Elton John	Circle of Life
+can you feel the love tonight elton john	Elton John	Can You Feel the Love Tonight
+tiny dancer elton john	Elton John	Tiny Dancer
+rocket man elton john	Elton John	Rocket Man
+your song elton john	Elton John	Your Song
+i'm still standing elton john	Elton John	I'm Still Standing
+bad day daniel powter	Daniel Powter	Bad Day
+how to save a life the fray	Fray	How to Save a Life
+fireflies owl city	Owl City	Fireflies
+call me maybe carly rae jepsen	Carly Rae Jepsen	Call Me Maybe
+we are young fun	fun.	We Are Young
+some nights fun	fun.	Some Nights
+apologize onerepublic	OneRepublic	Apologize
+i lived onerepublic	OneRepublic	I Lived
+love me like you do ellie goulding	Ellie Goulding	Love Me Like You Do
+lights ellie goulding	Ellie Goulding	Lights
+burn ellie goulding	Ellie Goulding	Burn
+unstoppable sia	Sia	Unstoppable
+Lovely billie eilish khalid	Billie Eilish	lovely
+ocean eyes billie eilish	Billie Eilish	Ocean Eyes
+when the party's over billie eilish	Billie Eilish	when the party's over
+everything i wanted billie eilish	Billie Eilish	everything i wanted
+what was i made for billie eilish	Billie Eilish	What Was I Made For
+no time to die billie eilish	Billie Eilish	No Time To Die
+Skyfall adele	Adele	Skyfall
+easy on me adele	Adele	Easy On Me
+someone you loved lewis capaldi	Lewis Capaldi	Someone You Loved
+before you go lewis capaldi	Lewis Capaldi	Before You Go
+sweater weather the neighbourhood	Neighbourhood	Sweater Weather
+heat waves glass animals	Glass Animals	Heat Waves
+at my worst pink sweat	Pink Sweat	At My Worst
+die for you the weeknd	Weeknd	Die For You
+starboy the weeknd	Weeknd	Starboy
+save your tears the weeknd	Weeknd	Save Your Tears
+can't feel my face the weeknd	Weeknd	Can't Feel My Face
+the hills the weeknd	Weeknd	The Hills
+call out my name the weeknd	Weeknd	Call Out My Name
