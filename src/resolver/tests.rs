@@ -239,3 +239,39 @@ async fn a_much_more_popular_namesake_further_down_makes_the_query_ambiguous() {
         "{found:?}"
     );
 }
+
+/// Anyone can upload a copy of a song to a platform without a catalog. Unless
+/// the query names the uploader, the copy cannot be told from the original, so
+/// the caller is asked.
+#[tokio::test]
+async fn an_upload_by_someone_the_query_does_not_name_is_not_picked_silently() {
+    use ProviderId::{Deezer, SoundCloud};
+    let upload = track(SoundCloud, "u", "Radwimps - Zen Zen Zense", "Animusic");
+    let asked = |provider, upload: TrackInfo, query: &'static str| async move {
+        let r = resolver(vec![Arc::new(Fake::new(provider, true, vec![upload]))]);
+        r.resolve(query, &ResolveOptions::default()).await.unwrap()
+    };
+    let found = asked(SoundCloud, upload.clone(), "zen zen zense radwimps").await;
+    assert!(matches!(found, Resolution::Choices(_)), "{found:?}");
+
+    // Naming the uploader settles it.
+    let found = asked(
+        SoundCloud,
+        upload.clone(),
+        "zen zen zense radwimps animusic",
+    )
+    .await;
+    assert!(matches!(found, Resolution::Track(_)), "{found:?}");
+
+    // Plays of a fan's upload do not make it the original.
+    let mut played = upload.clone();
+    played.popularity = Some(5_000_000);
+    let found = asked(SoundCloud, played, "zen zen zense radwimps").await;
+    assert!(matches!(found, Resolution::Choices(_)), "{found:?}");
+
+    // A catalog publishes recordings under their artists' names.
+    let mut catalog = upload;
+    catalog.provider = Deezer;
+    let found = asked(Deezer, catalog, "zen zen zense radwimps").await;
+    assert!(matches!(found, Resolution::Track(_)), "{found:?}");
+}
