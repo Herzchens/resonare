@@ -7,7 +7,7 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use serde::de::DeserializeOwned;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 use crate::limit::Limiter;
 use crate::metrics::{RequestCounts, Traffic};
@@ -145,6 +145,11 @@ pub fn guarded_client_builder(allow_private: bool) -> reqwest::ClientBuilder {
     builder
 }
 
+/// All response bodies together, whatever the number of requests.
+const BODY_BUDGET_KIB: usize = 32 * 1024;
+/// How long a body waits for room in that budget.
+const BODY_WAIT: Duration = Duration::from_secs(2);
+
 /// A small, cloneable HTTP facade shared by all providers.
 #[derive(Debug, Clone)]
 pub struct Http {
@@ -152,6 +157,8 @@ pub struct Http {
     permits: Arc<Semaphore>,
     traffic: Arc<Traffic>,
     limiter: Arc<Limiter>,
+    /// KiB of response bodies that may be held at once, by all requests.
+    bytes: Arc<Semaphore>,
     max_body: usize,
     timeout: Duration,
     allow_private: bool,
@@ -169,6 +176,7 @@ impl Http {
             permits: Arc::new(Semaphore::new(max_concurrent.max(1))),
             traffic: Arc::default(),
             limiter: Arc::default(),
+            bytes: Arc::new(Semaphore::new(BODY_BUDGET_KIB.max(max_body.div_ceil(1024)))),
             max_body,
             timeout,
             allow_private,
@@ -221,7 +229,7 @@ impl Http {
         &self,
         provider: ProviderId,
         request: reqwest::RequestBuilder,
-    ) -> Result<(reqwest::Response, tokio::sync::SemaphorePermit<'_>)> {
+    ) -> Result<(reqwest::Response, SemaphorePermit<'_>)> {
         let request = request.timeout(self.timeout).build()?;
         validate_url(request.url(), self.allow_private)?;
         // Before the concurrency permit, so a paced provider holds none.
@@ -237,6 +245,13 @@ impl Http {
             .acquire()
             .await
             .map_err(|_| Error::unavailable(provider, "client closed"))?;
+        // A request ahead of this one may have been told to back off.
+        if let Some(left) = self.limiter.held(provider) {
+            return Err(Error::RateLimited {
+                provider,
+                retry_after: Some(left),
+            });
+        }
         let counters = self.traffic.slot(provider);
         counters.requests.add();
         let response = self
@@ -279,23 +294,64 @@ impl Http {
 
     /// Reads a body, failing as soon as it exceeds the configured maximum.
     pub async fn read_body(&self, response: reqwest::Response) -> Result<Vec<u8>> {
-        let too_big = || Error::LimitExceeded(format!("response larger than {}", self.max_body));
+        let (body, _held) = self.read_within(response, self.max_body).await?;
+        Ok(body)
+    }
+
+    /// A file of at most `limit` bytes, under the same admission as every
+    /// provider request.
+    pub async fn download(
+        &self,
+        provider: ProviderId,
+        request: reqwest::RequestBuilder,
+        limit: usize,
+    ) -> Result<Vec<u8>> {
+        let (response, _permit) = self.dispatch(provider, request).await?;
+        let (body, _held) = self.read_within(response, limit).await?;
+        Ok(body)
+    }
+
+    /// The body, and its share of the byte budget for as long as it is held.
+    async fn read_within(
+        &self,
+        response: reqwest::Response,
+        limit: usize,
+    ) -> Result<(Vec<u8>, Option<SemaphorePermit<'_>>)> {
+        let too_big = || Error::LimitExceeded(format!("response larger than {limit}"));
         if response
             .content_length()
-            .is_some_and(|len| len > self.max_body as u64)
+            .is_some_and(|len| len > limit as u64)
         {
             return Err(too_big());
         }
         let mut body = Vec::new();
+        let mut held: Option<SemaphorePermit<'_>> = None;
         let mut stream = response.bytes_stream();
         while let Some(chunk) = stream.next().await {
             let chunk = chunk?;
-            if body.len() + chunk.len() > self.max_body {
+            if chunk.len() > limit - body.len() {
                 return Err(too_big());
+            }
+            let total = (body.len() + chunk.len()).div_ceil(1024);
+            let have = held.as_ref().map_or(0, SemaphorePermit::num_permits);
+            if let Some(more) = u32::try_from(total - have).ok().filter(|more| *more > 0) {
+                // Bounded, so that partial bodies cannot wait on each other
+                // for ever.
+                let permit = tokio::time::timeout(BODY_WAIT, self.bytes.acquire_many(more))
+                    .await
+                    .ok()
+                    .and_then(std::result::Result::ok)
+                    .ok_or_else(|| {
+                        Error::LimitExceeded("too many large responses at once".into())
+                    })?;
+                match &mut held {
+                    Some(held) => held.merge(permit),
+                    None => held = Some(permit),
+                }
             }
             body.extend_from_slice(&chunk);
         }
-        Ok(body)
+        Ok((body, held))
     }
 
     pub async fn text(
@@ -305,7 +361,7 @@ impl Http {
     ) -> Result<String> {
         // The permit bounds the bodies in memory, not only the requests.
         let (response, _permit) = self.dispatch(provider, request).await?;
-        let body = self.read_body(response).await?;
+        let (body, _held) = self.read_within(response, self.max_body).await?;
         Ok(String::from_utf8_lossy(&body).into_owned())
     }
 
@@ -315,7 +371,7 @@ impl Http {
         request: reqwest::RequestBuilder,
     ) -> Result<T> {
         let (response, _permit) = self.dispatch(provider, request).await?;
-        let body = self.read_body(response).await?;
+        let (body, _held) = self.read_within(response, self.max_body).await?;
         serde_json::from_slice(&body)
             .map_err(|e| Error::parse(provider, format!("invalid JSON: {e}")))
     }
@@ -337,6 +393,59 @@ mod tests {
 
     fn blocked(url: &str) -> bool {
         validate_url(&Url::parse(url).unwrap(), false).is_err()
+    }
+
+    #[tokio::test]
+    async fn bodies_share_one_byte_budget() {
+        use std::io::{Read as _, Write as _};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for mut socket in listener.incoming().flatten() {
+                std::thread::spawn(move || {
+                    let _ = socket.read(&mut [0; 2048]);
+                    let _ = socket.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n",
+                    );
+                    let _ = socket.write_all(&[b'a'; 4096]);
+                });
+            }
+        });
+        let http = Http::new(Duration::from_secs(5), 4, 8192, true).unwrap();
+        // All but 2 KiB of the budget is taken by other bodies.
+        let others = u32::try_from(http.bytes.available_permits() - 2).unwrap();
+        let others = http.bytes.acquire_many(others).await.unwrap();
+        let get = || http.download(ProviderId::Direct, http.get(url.as_str()), 8192);
+        assert!(matches!(get().await, Err(Error::LimitExceeded(_))));
+        drop(others);
+        assert_eq!(get().await.unwrap().len(), 4096);
+    }
+
+    #[tokio::test]
+    async fn a_hold_placed_while_queued_for_a_place_is_obeyed() {
+        use std::io::{Read as _, Write as _};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for mut socket in listener.incoming().flatten() {
+                let _ = socket.read(&mut [0; 2048]);
+                std::thread::sleep(Duration::from_millis(400));
+                let _ = socket.write_all(
+                    b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 30\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
+        let http = Http::new(Duration::from_secs(5), 1, 16, true).unwrap();
+        let get = || {
+            let (http, url) = (http.clone(), url.clone());
+            tokio::spawn(async move { http.text(ProviderId::Direct, http.get(url)).await })
+        };
+        let (first, second) = (get(), get());
+        assert!(first.await.unwrap().is_err());
+        assert!(second.await.unwrap().is_err());
+        assert_eq!(http.request_counts(ProviderId::Direct).requests, 1);
     }
 
     #[tokio::test]
