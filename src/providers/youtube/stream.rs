@@ -1,10 +1,11 @@
 //! Audio resolution: client rotation, format selection and delivery proof.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use reqwest::StatusCode;
 use reqwest::header::{CONTENT_RANGE, RANGE, USER_AGENT};
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::time::Instant;
 use url::Url;
 
@@ -128,27 +129,32 @@ async fn attempt(
     profile: &Profile,
     id: &str,
 ) -> Result<MediaSource, Failure> {
-    let mut context = json!({ "html5Preference": "HTML5_PREF_WANTS" });
-    if profile.needs_player {
-        context["signatureTimestamp"] = json!(shared.player(provider).await?.sts);
-    }
-    let visitor = shared.visitor(provider).await;
-    let response = shared
-        .call(
-            provider,
-            profile,
-            "player",
-            json!({
-                "videoId": id,
-                "contentCheckOk": true,
-                "racyCheckOk": true,
-                "playbackContext": { "contentPlaybackContext": context },
-            }),
-            visitor.as_deref(),
-            true,
-        )
-        .await?;
-    let answered = Instant::now();
+    // The description of a link was read from this client's reply moments ago.
+    let kept = match profile.name == VISIONOS.name {
+        true => shared.take_reply(id).await,
+        false => None,
+    };
+    let (response, answered) = match kept {
+        Some(kept) => kept,
+        None => {
+            let sts = match profile.needs_player {
+                true => Some(shared.player(provider).await?.sts),
+                false => None,
+            };
+            let visitor = shared.visitor(provider).await;
+            let response = shared
+                .call(
+                    provider,
+                    profile,
+                    "player",
+                    player::request(id, sts),
+                    visitor.as_deref(),
+                    true,
+                )
+                .await?;
+            (Arc::new(response), Instant::now())
+        }
+    };
     if !player::is_for(&response, id) {
         return Err(Failure::Delivery("a different video was returned".into()));
     }

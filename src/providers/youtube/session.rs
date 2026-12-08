@@ -2,6 +2,7 @@
 //! visitor data, the current player script and the JavaScript engine.
 
 use std::sync::{Arc, Mutex, PoisonError, Weak};
+use tokio::time::Instant;
 
 use reqwest::header::USER_AGENT;
 use serde_json::{Value, json};
@@ -30,6 +31,8 @@ pub(super) struct Shared {
     visitor: Bounded<(), String>,
     player_id: Bounded<(), String>,
     players: Bounded<String, Arc<PlayerScript>>,
+    /// `player` replies read for a description and not yet used for a stream.
+    replies: Bounded<String, (Arc<Value>, Instant)>,
     solved_n: Bounded<(String, String), String>,
     js: JsEngine,
 }
@@ -76,6 +79,8 @@ impl Shared {
             visitor: Bounded::new(CacheSettings::new(VISITOR_TTL, 1), String::len),
             player_id: Bounded::new(CacheSettings::new(PLAYER_ID_TTL, 1), String::len),
             players: Bounded::new(CacheSettings::new(PLAYER_TTL, 2), |p| p.weight()),
+            // A reply is some hundred kilobytes and wanted within seconds.
+            replies: Bounded::new(CacheSettings::new(60, 4), |_| 1),
             solved_n: Bounded::new(CacheSettings::new(6 * 3600, 1024), String::len),
             js: JsEngine::default(),
         }
@@ -122,6 +127,19 @@ impl Shared {
             .await
             .map_err(|error| tracing::debug!(%error, "visitor data unavailable"))
             .ok()
+    }
+
+    pub async fn keep_reply(&self, id: &str, reply: Value) {
+        let kept = (Arc::new(reply), Instant::now());
+        self.replies.insert(id.to_owned(), kept).await;
+    }
+
+    /// Used once: a second resolution means the first address failed.
+    pub async fn take_reply(&self, id: &str) -> Option<(Arc<Value>, Instant)> {
+        let key = id.to_owned();
+        let reply = self.replies.get(&key).await?;
+        self.replies.invalidate(&key).await;
+        Some(reply)
     }
 
     pub async fn forget_visitor(&self) {
@@ -257,6 +275,18 @@ fn player_id(body: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_kept_player_reply_is_used_once() {
+        let shared = Shared::new(&ProviderContext {
+            http: Http::new(std::time::Duration::from_secs(1), 1, 16, false).unwrap(),
+            config: Arc::new(crate::config::ResonareConfig::default()),
+        });
+        shared.keep_reply("a", serde_json::json!({"x": 1})).await;
+        assert!(shared.take_reply("b").await.is_none());
+        assert_eq!(shared.take_reply("a").await.unwrap().0["x"], 1);
+        assert!(shared.take_reply("a").await.is_none());
+    }
 
     #[test]
     fn finds_player_version() {

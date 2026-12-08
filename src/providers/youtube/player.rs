@@ -2,7 +2,7 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use url::Url;
 
 use super::parse::{self, str_at};
@@ -344,6 +344,21 @@ pub(super) fn last_segment(playlist: &str, base: &Url) -> Option<Url> {
         .map(str::trim)
         .rfind(|line| !line.is_empty() && !line.starts_with('#'))?;
     base.join(uri).ok()
+}
+
+/// The `player` request body. `signature_timestamp` is for clients whose stream
+/// addresses need the player script.
+pub(super) fn request(id: &str, signature_timestamp: Option<u32>) -> Value {
+    let mut context = json!({ "html5Preference": "HTML5_PREF_WANTS" });
+    if let Some(sts) = signature_timestamp {
+        context["signatureTimestamp"] = json!(sts);
+    }
+    json!({
+        "videoId": id,
+        "contentCheckOk": true,
+        "racyCheckOk": true,
+        "playbackContext": { "contentPlaybackContext": context },
+    })
 }
 
 #[cfg(test)]

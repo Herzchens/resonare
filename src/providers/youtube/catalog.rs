@@ -164,12 +164,13 @@ async fn player_metadata(shared: &Shared, provider: ProviderId, id: &str) -> Res
             provider,
             &VISIONOS,
             "player",
-            json!({ "videoId": id, "contentCheckOk": true, "racyCheckOk": true }),
+            player::request(id, None),
             visitor.as_deref(),
             false,
         )
         .await?;
     if let Some(track) = player::track(provider, id, &response) {
+        shared.keep_reply(id, response).await;
         return Ok(track);
     }
     let playability = Playability::of(&response);
