@@ -8,6 +8,8 @@ use futures_util::StreamExt;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use serde::de::DeserializeOwned;
 use tokio::sync::Semaphore;
+
+use crate::metrics::{RequestCounts, Traffic};
 use url::{Host, Url};
 
 use crate::error::{Error, Result};
@@ -147,6 +149,7 @@ pub fn guarded_client_builder(allow_private: bool) -> reqwest::ClientBuilder {
 pub struct Http {
     client: reqwest::Client,
     permits: Arc<Semaphore>,
+    traffic: Arc<Traffic>,
     max_body: usize,
     timeout: Duration,
     allow_private: bool,
@@ -162,10 +165,16 @@ impl Http {
         Ok(Self {
             client: guarded_client_builder(allow_private).build()?,
             permits: Arc::new(Semaphore::new(max_concurrent.max(1))),
+            traffic: Arc::default(),
             max_body,
             timeout,
             allow_private,
         })
+    }
+
+    /// Requests this client and its clones have sent for a provider.
+    pub fn request_counts(&self, provider: ProviderId) -> RequestCounts {
+        self.traffic.snapshot(provider)
     }
 
     /// Underlying client for building requests.
@@ -205,10 +214,20 @@ impl Http {
             .acquire()
             .await
             .map_err(|_| Error::unavailable(provider, "client closed"))?;
-        let response = self.client.execute(request).await?;
+        let counters = self.traffic.slot(provider);
+        counters.requests.add();
+        let response = self
+            .client
+            .execute(request)
+            .await
+            .inspect_err(|_| counters.unreachable.add())?;
         let status = response.status();
         if status.is_success() {
             return Ok(response);
+        }
+        counters.rejected.add();
+        if status.as_u16() == 429 {
+            counters.throttled.add();
         }
         Err(match status.as_u16() {
             401 => Error::auth(provider, "HTTP 401"),

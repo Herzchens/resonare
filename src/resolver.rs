@@ -12,6 +12,7 @@ use crate::cache::Bounded;
 use crate::config::ResonareConfig;
 use crate::error::{Error, Result};
 use crate::matching::{self, MatchMode, Query, Verdict};
+use crate::metrics::{Lookups, Metrics};
 use crate::net::Http;
 use crate::provider::{Capabilities, Link, Provider, SearchHit, SearchRequest};
 use crate::providers::{self, ProviderContext};
@@ -109,6 +110,9 @@ struct Inner {
     metadata: Bounded<ItemKey, Arc<TrackInfo>>,
     stream: Bounded<ItemKey, Arc<MediaSource>>,
     negative: Bounded<String, Error>,
+    searched: Lookups,
+    described: Lookups,
+    streamed: Lookups,
 }
 
 /// Cheap to clone; clones share providers and caches.
@@ -195,6 +199,9 @@ impl Resonare {
                 http,
                 providers,
                 health: Mutex::default(),
+                searched: Lookups::default(),
+                described: Lookups::default(),
+                streamed: Lookups::default(),
             }),
         }
     }
@@ -325,10 +332,12 @@ impl Resonare {
             return Err(error);
         }
         let is_link = input.starts_with("http://") || input.starts_with("https://");
+        self.inner.searched.total.add();
         let result = self
             .inner
             .search
             .get_or_try(key.clone(), async {
+                self.inner.searched.loaded.add();
                 if is_link {
                     self.resolve_link(input).await.map(Arc::new)
                 } else {
@@ -374,10 +383,12 @@ impl Resonare {
 
     pub async fn track(&self, id: ProviderId, item: &str) -> Result<TrackInfo> {
         let provider = self.provider(id)?;
+        self.inner.described.total.add();
         let track = self
             .inner
             .metadata
             .get_or_try((id, item.to_owned()), async {
+                self.inner.described.loaded.add();
                 let result = provider.track(item).await;
                 self.observe(id, &result);
                 result.map(Arc::new)
@@ -599,6 +610,7 @@ impl Resonare {
             return Err(Error::Unsupported(format!("{id} does not provide audio")));
         }
         let key = (id, track.id.clone());
+        self.inner.streamed.total.add();
         let margin = Duration::from_secs(self.inner.config.cache.stream_expiry_margin_seconds);
         if let Some(cached) = self.inner.stream.get(&key).await {
             if !cached.expires_within(margin) {
@@ -610,6 +622,7 @@ impl Resonare {
             .inner
             .stream
             .get_or_try(key, async {
+                self.inner.streamed.loaded.add();
                 let result = provider.resolve_audio(track).await;
                 self.observe(id, &result);
                 let source = result?;
@@ -739,6 +752,21 @@ impl Resonare {
         let result = provider.related(seed, limit).await;
         self.observe(seed.provider, &result);
         result
+    }
+
+    /// Requests sent and cache work done since the resolver was built.
+    pub fn metrics(&self) -> Metrics {
+        let inner = &self.inner;
+        Metrics {
+            providers: ProviderId::ALL
+                .into_iter()
+                .map(|id| (id, inner.http.request_counts(id)))
+                .filter(|(_, counts)| counts.requests > 0)
+                .collect(),
+            search: inner.searched.snapshot(),
+            metadata: inner.described.snapshot(),
+            stream: inner.streamed.snapshot(),
+        }
     }
 
     pub async fn cache_stats(&self) -> CacheStats {
