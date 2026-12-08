@@ -104,10 +104,8 @@ where
         }
     }
 
-    // Async and for diagnostics; an `is_empty` would have no caller.
-    #[allow(clippy::len_without_is_empty)]
     /// Entry count after pending maintenance.
-    pub async fn len(&self) -> u64 {
+    pub async fn entry_total(&self) -> u64 {
         match &self.inner {
             Some(cache) => {
                 cache.run_pending_tasks().await;
@@ -177,6 +175,6 @@ mod tests {
         for i in 0..50 {
             cache.insert(i, i).await;
         }
-        assert!(cache.len().await <= 4);
+        assert!(cache.entry_total().await <= 4);
     }
 }

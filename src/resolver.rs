@@ -743,10 +743,10 @@ impl Resonare {
 
     pub async fn cache_stats(&self) -> CacheStats {
         CacheStats {
-            search: self.inner.search.len().await,
-            metadata: self.inner.metadata.len().await,
-            stream: self.inner.stream.len().await,
-            negative: self.inner.negative.len().await,
+            search: self.inner.search.entry_total().await,
+            metadata: self.inner.metadata.entry_total().await,
+            stream: self.inner.stream.entry_total().await,
+            negative: self.inner.negative.entry_total().await,
         }
     }
 
