@@ -9,6 +9,7 @@ struct Fake {
     audio: bool,
     results: Vec<TrackInfo>,
     fail_search: bool,
+    fail_audio: bool,
     audio_calls: AtomicUsize,
 }
 
@@ -19,6 +20,7 @@ impl Fake {
             audio,
             results,
             fail_search: false,
+            fail_audio: false,
             audio_calls: AtomicUsize::new(0),
         }
     }
@@ -55,6 +57,9 @@ impl Provider for Fake {
     }
     async fn resolve_audio(&self, track: &TrackInfo) -> Result<MediaSource> {
         self.audio_calls.fetch_add(1, Ordering::SeqCst);
+        if self.fail_audio {
+            return Err(Error::Timeout);
+        }
         Ok(MediaSource::progressive(
             self.id,
             format!("https://cdn.example.com/{}", track.id),
@@ -280,4 +285,28 @@ async fn an_upload_by_someone_the_query_does_not_name_is_not_picked_silently() {
     catalog.provider = Deezer;
     let found = asked(Deezer, catalog, "zen zen zense radwimps").await;
     assert!(matches!(found, Resolution::Track(_)), "{found:?}");
+}
+
+#[tokio::test]
+async fn empty_searches_do_not_open_a_breaker_and_audio_faults_do_not_stop_search() {
+    let empty = Fake::new(Spotify, false, Vec::new());
+    let mut mute = Fake::new(YouTube, true, vec![track(YouTube, "a", "Song", "Artist")]);
+    mute.fail_audio = true;
+    let r = resolver(vec![Arc::new(empty), Arc::new(mute)]);
+    let song = track(YouTube, "a", "Song", "Artist");
+    for _ in 0..4 {
+        r.search("artist song", EntityKind::Track, &ResolveOptions::default())
+            .await
+            .unwrap();
+        assert!(
+            r.resolve_audio(&song, MatchMode::Strict, &[])
+                .await
+                .is_err()
+        );
+    }
+    let state = |id| r.status().into_iter().find(|s| s.id == id).unwrap().health;
+    assert_eq!(state(Spotify).failures, 0);
+    assert!(state(Spotify).is_available());
+    assert!(!r.is_available(YouTube, Operation::Audio));
+    assert!(r.is_available(YouTube, Operation::Search));
 }

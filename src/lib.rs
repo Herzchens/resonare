@@ -22,5 +22,5 @@ pub use config::ResonareConfig;
 pub use error::{Error, Result};
 pub use matching::{MatchMode, Verdict};
 pub use provider::{Capabilities, Provider};
-pub use resolver::{Resolution, ResolveOptions, Resonare};
+pub use resolver::{Operation, Resolution, ResolveOptions, Resonare};
 pub use types::*;
