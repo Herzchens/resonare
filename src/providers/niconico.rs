@@ -454,7 +454,7 @@ impl Provider for NicoNico {
         .query(&[("actionTrackId", &rights.track_id)])
         .header("X-Access-Right-Key", &rights.access_key)
         .json(&json!({"outputs": [[video, audio]]}));
-        let response = self.http.send(ID, request).await?;
+        let (response, _permit) = self.http.dispatch(ID, request).await?;
         let cookie = response
             .headers()
             .get_all(SET_COOKIE)

@@ -711,7 +711,7 @@ impl Spotify {
 
     async fn fetch_client_token(&self, client_id: &str) -> Result<ClientToken> {
         let request = self.http.get(HOME).header(USER_AGENT, BROWSER);
-        let response = self.http.send(ID, request).await?;
+        let (response, _permit) = self.http.dispatch(ID, request).await?;
         let device_id = response
             .headers()
             .get_all(SET_COOKIE)
@@ -1046,7 +1046,7 @@ impl Provider for Spotify {
             return Ok(None);
         }
         let request = self.http.get(url.as_str()).header(USER_AGENT, BROWSER);
-        let response = self.http.send(ID, request).await?;
+        let (response, _permit) = self.http.dispatch(ID, request).await?;
         if parse_link(response.url()).is_some() {
             return Ok(Some(response.url().clone()));
         }
