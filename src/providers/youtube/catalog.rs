@@ -110,16 +110,20 @@ pub(super) async fn search(
     if query.is_empty() || request.limit == 0 {
         return Ok(Vec::new());
     }
-    for filter in filters {
+    // Some addresses get an empty page from every filtered music search while
+    // the unfiltered one still answers, so that is asked last.
+    let unfiltered = music && matches!(request.kind, EntityKind::Track | EntityKind::Video);
+    let attempts = filters
+        .iter()
+        .map(|filter| Some(*filter))
+        .chain(unfiltered.then_some(None));
+    for filter in attempts {
+        let body = match filter {
+            Some(filter) => json!({ "query": query, "params": filter }),
+            None => json!({ "query": query }),
+        };
         let response = shared
-            .call(
-                provider,
-                profile(music),
-                "search",
-                json!({ "query": query, "params": filter }),
-                None,
-                false,
-            )
+            .call(provider, profile(music), "search", body, None, false)
             .await?;
         let hits = select(provider, &response, request.kind, request.limit);
         if !hits.is_empty() {
