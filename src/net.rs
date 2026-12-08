@@ -210,6 +210,18 @@ impl Http {
         provider: ProviderId,
         request: reqwest::RequestBuilder,
     ) -> Result<reqwest::Response> {
+        self.dispatch(provider, request)
+            .await
+            .map(|(response, _)| response)
+    }
+
+    /// [`send`](Self::send), keeping the request's place in the concurrency
+    /// limit for as long as the caller holds it.
+    async fn dispatch(
+        &self,
+        provider: ProviderId,
+        request: reqwest::RequestBuilder,
+    ) -> Result<(reqwest::Response, tokio::sync::SemaphorePermit<'_>)> {
         let request = request.timeout(self.timeout).build()?;
         validate_url(request.url(), self.allow_private)?;
         // Before the concurrency permit, so a paced provider holds none.
@@ -220,7 +232,7 @@ impl Http {
                 provider,
                 retry_after: Some(left),
             })?;
-        let _permit = self
+        let permit = self
             .permits
             .acquire()
             .await
@@ -234,7 +246,7 @@ impl Http {
             .inspect_err(|_| counters.unreachable.add())?;
         let status = response.status();
         if status.is_success() {
-            return Ok(response);
+            return Ok((response, permit));
         }
         counters.rejected.add();
         if status.as_u16() == 429 {
@@ -291,7 +303,8 @@ impl Http {
         provider: ProviderId,
         request: reqwest::RequestBuilder,
     ) -> Result<String> {
-        let response = self.send(provider, request).await?;
+        // The permit bounds the bodies in memory, not only the requests.
+        let (response, _permit) = self.dispatch(provider, request).await?;
         let body = self.read_body(response).await?;
         Ok(String::from_utf8_lossy(&body).into_owned())
     }
@@ -301,7 +314,7 @@ impl Http {
         provider: ProviderId,
         request: reqwest::RequestBuilder,
     ) -> Result<T> {
-        let response = self.send(provider, request).await?;
+        let (response, _permit) = self.dispatch(provider, request).await?;
         let body = self.read_body(response).await?;
         serde_json::from_slice(&body)
             .map_err(|e| Error::parse(provider, format!("invalid JSON: {e}")))
@@ -324,6 +337,44 @@ mod tests {
 
     fn blocked(url: &str) -> bool {
         validate_url(&Url::parse(url).unwrap(), false).is_err()
+    }
+
+    #[tokio::test]
+    async fn a_request_keeps_its_place_until_the_body_is_read() {
+        use std::io::{Read as _, Write as _};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let seen = Arc::new(AtomicUsize::new(0));
+        let count = seen.clone();
+        std::thread::spawn(move || {
+            for mut socket in listener.incoming().flatten() {
+                count.fetch_add(1, Ordering::SeqCst);
+                std::thread::spawn(move || {
+                    let _ = socket.read(&mut [0; 2048]);
+                    let _ = socket.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n",
+                    );
+                    std::thread::sleep(Duration::from_millis(600));
+                    let _ = socket.write_all(b"ok");
+                });
+            }
+        });
+        let http = Http::new(Duration::from_secs(5), 1, 16, true).unwrap();
+        let get = || {
+            let (http, url) = (http.clone(), url.clone());
+            tokio::spawn(async move { http.text(ProviderId::Direct, http.get(url)).await })
+        };
+        let (first, second) = (get(), get());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            seen.load(Ordering::SeqCst),
+            1,
+            "the second request must wait"
+        );
+        assert_eq!(first.await.unwrap().unwrap(), "ok");
+        assert_eq!(second.await.unwrap().unwrap(), "ok");
     }
 
     #[test]
