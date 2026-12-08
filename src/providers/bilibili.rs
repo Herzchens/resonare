@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use md5::{Digest, Md5};
-use reqwest::header::{COOKIE, HeaderValue, REFERER, USER_AGENT};
+use reqwest::header::{COOKIE, HeaderValue, RANGE, REFERER, USER_AGENT};
 use serde_json::Value;
 use url::Url;
 
@@ -37,8 +37,11 @@ const MIXIN: [usize; 32] = [
 pub struct Bilibili {
     http: Http,
     config: Arc<ResonareConfig>,
+    api: String,
     wbi_key: Bounded<(), String>,
     visitor: Bounded<(), String>,
+    /// `view` replies: a link is described and then played from the same one.
+    views: Bounded<String, Arc<Value>>,
 }
 
 impl Bilibili {
@@ -46,8 +49,10 @@ impl Bilibili {
         Self {
             http: ctx.http.clone(),
             config: ctx.config.clone(),
+            api: API.to_owned(),
             wbi_key: Bounded::new(CacheSettings::new(3600, 1), String::len),
             visitor: Bounded::new(CacheSettings::new(86_400, 1), String::len),
+            views: Bounded::new(CacheSettings::new(120, 32), |_| 1),
         }
     }
 
@@ -59,7 +64,17 @@ impl Bilibili {
             .filter(|c| !c.trim().is_empty())
     }
 
-    async fn send(&self, url: &str, cookie: Option<&str>) -> Result<Value> {
+    /// A request as any visitor makes it: the account cookie, or else the
+    /// anonymous device id on API calls, which are refused without one.
+    async fn send(&self, url: &str) -> Result<Value> {
+        let visitor = match self.user_cookie().is_none() && url.starts_with(&self.api) {
+            true => Some(self.visitor_cookie().await?),
+            false => None,
+        };
+        self.send_with(url, visitor.as_deref()).await
+    }
+
+    async fn send_with(&self, url: &str, cookie: Option<&str>) -> Result<Value> {
         let mut request = self
             .http
             .get(url)
@@ -77,10 +92,9 @@ impl Bilibili {
             .await
             .map_err(|error| match error {
                 // 412 is the site's risk control.
-                Error::Unavailable { reason, .. } if reason == "HTTP 412" => Error::RateLimited {
-                    provider: ID,
-                    retry_after: None,
-                },
+                Error::Unavailable { reason, .. } if reason == "HTTP 412" => {
+                    Error::unavailable(ID, "refused by the site's risk control (HTTP 412)")
+                }
                 other => other,
             })
     }
@@ -90,7 +104,7 @@ impl Bilibili {
         let url = Url::parse_with_params(base, query)
             .map_err(|_| Error::parse(ID, "invalid request URL"))?;
         let url = if query.is_empty() { base } else { url.as_str() };
-        data(self.send(url, None).await?)
+        data(self.send(url).await?)
     }
 
     async fn wbi_key(&self) -> Result<String> {
@@ -98,7 +112,7 @@ impl Bilibili {
             .get_or_try((), async {
                 // `nav` answers "not logged in" but still carries the keys.
                 let value = self
-                    .send(&format!("{API}/x/web-interface/nav"), None)
+                    .send(&format!("{}/x/web-interface/nav", self.api))
                     .await?;
                 let images = &value["data"]["wbi_img"];
                 let stem = |field: &str| {
@@ -122,7 +136,7 @@ impl Bilibili {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         let query = sign(params, &key, now);
-        let result = data(self.send(&format!("{API}{path}?{query}"), None).await?);
+        let result = data(self.send(&format!("{}{path}?{query}", self.api)).await?);
         if matches!(result, Err(Error::AccessDenied { .. })) {
             // Keys rotate daily; refetch on the next call.
             self.wbi_key.invalidate(&()).await;
@@ -130,7 +144,15 @@ impl Bilibili {
         result
     }
 
-    async fn video(&self, bvid: &str) -> Result<Value> {
+    async fn video(&self, bvid: &str) -> Result<Arc<Value>> {
+        self.views
+            .get_or_try(bvid.to_owned(), async {
+                self.fetch_video(bvid).await.map(Arc::new)
+            })
+            .await
+    }
+
+    async fn fetch_video(&self, bvid: &str) -> Result<Value> {
         let field = if bvid.starts_with("BV") {
             "bvid"
         } else {
@@ -150,9 +172,8 @@ impl Bilibili {
     async fn visitor_cookie(&self) -> Result<String> {
         self.visitor
             .get_or_try((), async {
-                let data = self
-                    .api(&format!("{API}/x/frontend/finger/spi"), &[])
-                    .await?;
+                let url = format!("{}/x/frontend/finger/spi", self.api);
+                let data = data(self.send_with(&url, None).await?)?;
                 data["b_3"]
                     .as_str()
                     .map(|b3| format!("buvid3={b3}"))
@@ -176,7 +197,38 @@ impl Bilibili {
                 &[("bvid", &bvid), ("cid", &cid), ("fnval", "16")],
             )
             .await?;
-        media_from_playurl(&play, part["duration"].as_u64().map(Duration::from_secs))
+        let source = media_from_playurl(&play, part["duration"].as_u64().map(Duration::from_secs))?;
+        self.streamable(source, mirrors(&play)).await
+    }
+
+    /// The first address that serves an open-ended range, which is how a
+    /// player reads. Some mirrors answer bounded ranges only and refuse that.
+    async fn streamable(&self, source: MediaSource, others: Vec<String>) -> Result<MediaSource> {
+        if others.is_empty() {
+            return Ok(source);
+        }
+        let mut refused = None;
+        for url in std::iter::once(source.url.clone()).chain(others).take(3) {
+            let mut request = self.http.get(&url).header(RANGE, "bytes=0-");
+            for (name, value) in &source.headers {
+                request = request.header(name, value);
+            }
+            match self.http.send(ID, request).await {
+                Ok(_) => {
+                    let mut chosen = stream(&url);
+                    chosen.bitrate_bps = source.bitrate_bps;
+                    return Ok(chosen);
+                }
+                Err(error) => refused = Some(error),
+            }
+        }
+        Err(Error::unavailable(
+            ID,
+            format!(
+                "no mirror delivers the stream: {}",
+                refused.map_or_else(String::new, |e| e.to_string())
+            ),
+        ))
     }
 
     async fn zone_audio(&self, sid: &str) -> Result<MediaSource> {
@@ -415,6 +467,24 @@ fn media_from_playurl(play: &Value, full: Option<Duration>) -> Result<MediaSourc
     }
 }
 
+/// The backup addresses of the audio stream `media_from_playurl` chose.
+fn mirrors(play: &Value) -> Vec<String> {
+    let best = play["dash"]["audio"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .max_by_key(|a| a["bandwidth"].as_u64());
+    best.and_then(|a| {
+        a["backupUrl"]
+            .as_array()
+            .or_else(|| a["backup_url"].as_array())
+    })
+    .into_iter()
+    .flatten()
+    .filter_map(|u| u.as_str().map(str::to_owned))
+    .collect()
+}
+
 fn media_from_zone(data: &Value) -> Result<MediaSource> {
     // Type -1 is the trial clip of a paid song.
     if data["type"] == -1 {
@@ -549,9 +619,8 @@ impl Provider for Bilibili {
                 request.kind
             )));
         }
-        let visitor = self.visitor_cookie().await?;
         let url = Url::parse_with_params(
-            &format!("{API}/x/web-interface/search/type"),
+            &format!("{}/x/web-interface/search/type", self.api),
             &[
                 ("search_type", "video"),
                 ("keyword", &request.query),
@@ -559,7 +628,7 @@ impl Provider for Bilibili {
             ],
         )
         .map_err(|_| Error::parse(ID, "invalid request URL"))?;
-        let found = data(self.send(url.as_str(), Some(&visitor)).await?)?;
+        let found = data(self.send(url.as_str()).await?)?;
         Ok(found["result"]
             .as_array()
             .into_iter()
@@ -648,7 +717,7 @@ impl Provider for Bilibili {
                     let number = page.to_string();
                     let mut list = self
                         .api(
-                            &format!("{API}/x/v3/fav/resource/list"),
+                            &format!("{}/x/v3/fav/resource/list", self.api),
                             &[
                                 ("media_id", media),
                                 ("pn", &number),
@@ -693,7 +762,7 @@ impl Provider for Bilibili {
                     let number = page.to_string();
                     let mut list = self
                         .api(
-                            &format!("{API}/x/polymer/web-space/seasons_archives_list"),
+                            &format!("{}/x/polymer/web-space/seasons_archives_list", self.api),
                             &[
                                 ("mid", mid),
                                 ("season_id", season),
@@ -760,7 +829,7 @@ impl Provider for Bilibili {
         let value = id.strip_prefix("av").unwrap_or(id);
         let list = self
             .api(
-                &format!("{API}/x/web-interface/archive/related"),
+                &format!("{}/x/web-interface/archive/related", self.api),
                 &[(field, value)],
             )
             .await?;
@@ -782,6 +851,110 @@ impl Provider for Bilibili {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    type Seen = Arc<std::sync::Mutex<Vec<(String, String)>>>;
+
+    /// A stand-in for the API and its mirrors. Records each path with the
+    /// cookie and range sent.
+    fn site(status_of_view: &'static str) -> (String, Seen) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (seen, own) = (Seen::default(), base.clone());
+        let seen_by_server = seen.clone();
+        std::thread::spawn(move || {
+            for mut socket in listener.incoming().flatten() {
+                let mut buffer = [0; 4096];
+                let read = socket.read(&mut buffer).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buffer[..read]).to_string();
+                let path = request.split_whitespace().nth(1).unwrap_or_default();
+                let path = path.split('?').next().unwrap_or_default().to_owned();
+                let header = |name: &str| {
+                    request
+                        .lines()
+                        .find_map(|l| l.to_ascii_lowercase().strip_prefix(name).map(str::to_owned))
+                        .unwrap_or_default()
+                };
+                let sent = format!("{}{}", header("cookie: "), header("range: "));
+                seen_by_server.lock().unwrap().push((path.clone(), sent));
+                let (status, body) = match path.as_str() {
+                    "/x/frontend/finger/spi" => {
+                        ("200 OK", json!({"code":0,"data":{"b_3":"visitor"}}))
+                    }
+                    "/x/web-interface/nav" => (
+                        "200 OK",
+                        json!({"code":-101,"data":{"wbi_img":{
+                            "img_url":"https://i/7cd084941338484aae1ad9425b84077c.png",
+                            "sub_url":"https://i/4932caff0ff746eab6f01bf08b70ac45.png"}}}),
+                    ),
+                    "/x/web-interface/wbi/view" => (
+                        status_of_view,
+                        json!({"code":0,"data":{"bvid":"BV1Yt411u7UD","title":"t",
+                            "duration":10,"pages":[{"cid":1,"duration":10}]}}),
+                    ),
+                    "/x/player/wbi/playurl" => (
+                        "200 OK",
+                        json!({"code":0,"data":{"timelength":10000,"dash":{"audio":[{
+                            "bandwidth":128000,"baseUrl":format!("{own}/bounded-only"),
+                            "backupUrl":[format!("{own}/open")]}]}}}),
+                    ),
+                    "/open" => ("206 Partial Content", json!({})),
+                    _ => ("403 Forbidden", json!({})),
+                };
+                let body = body.to_string();
+                let _ = write!(
+                    socket,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        (base, seen)
+    }
+
+    fn at(base: &str) -> Bilibili {
+        let mut provider = Bilibili::new(&ProviderContext {
+            http: Http::new(Duration::from_secs(5), 2, 1 << 16, true).unwrap(),
+            config: Arc::new(ResonareConfig::default()),
+        });
+        provider.api = base.to_owned();
+        provider
+    }
+
+    #[tokio::test]
+    async fn a_link_is_described_and_played_from_one_view_as_a_visitor() {
+        let (base, seen) = site("200 OK");
+        let provider = at(&base);
+        let track = provider.track("BV1Yt411u7UD").await.unwrap();
+        let source = provider.resolve_audio(&track).await.unwrap();
+        // The first mirror refuses an open range, so the second is used.
+        assert!(source.url.ends_with("/open"), "{}", source.url);
+        assert_eq!(source.bitrate_bps, Some(128_000));
+        let seen = seen.lock().unwrap();
+        let count = |path: &str| seen.iter().filter(|(p, _)| p == path).count();
+        assert_eq!(count("/x/web-interface/wbi/view"), 1);
+        assert_eq!(count("/x/frontend/finger/spi"), 1);
+        for (path, sent) in seen.iter() {
+            if path.starts_with("/x/") && path != "/x/frontend/finger/spi" {
+                assert!(sent.contains("buvid3=visitor"), "{path}: {sent}");
+            }
+            if path == "/open" || path == "/bounded-only" {
+                assert_eq!(sent, "bytes=0-", "{path}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn risk_control_is_named_and_not_cached() {
+        let (base, seen) = site("412 Precondition Failed");
+        let provider = at(&base);
+        for _ in 0..2 {
+            let error = provider.track("BV1Yt411u7UD").await.unwrap_err();
+            assert!(error.to_string().contains("risk control"), "{error}");
+        }
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.iter().filter(|(p, _)| p.ends_with("/view")).count(), 2);
+    }
 
     fn link(url: &str) -> Option<Link> {
         parse_link(&Url::parse(url).unwrap())
