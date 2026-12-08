@@ -10,6 +10,7 @@ pub mod error;
 #[cfg(feature = "lyrics")]
 pub mod lyrics;
 pub mod matching;
+pub mod metrics;
 pub mod net;
 pub mod provider;
 pub mod providers;
