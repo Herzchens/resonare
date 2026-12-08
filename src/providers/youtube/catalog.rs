@@ -85,43 +85,43 @@ fn select(
         .collect()
 }
 
+/// The filtered searches to try, in order, until one finds something.
+///
+/// A filtered music search can answer "No results" for a query that has some,
+/// independently per request (measured from a server host, where about every
+/// other one did; the same request repeated then succeeds). So the preferred
+/// filter is asked twice before a weaker one.
+fn attempts(music: bool, kind: EntityKind) -> Option<&'static [&'static str]> {
+    Some(match (music, kind) {
+        (false, EntityKind::Track | EntityKind::Video) => &[WEB_VIDEOS],
+        (false, EntityKind::Playlist) => &[WEB_PLAYLISTS],
+        // Songs are catalogue audio; videos cover what has no song entry.
+        (true, EntityKind::Track) => &[MUSIC_SONGS, MUSIC_SONGS, MUSIC_VIDEOS],
+        (true, EntityKind::Video) => &[MUSIC_VIDEOS, MUSIC_VIDEOS],
+        (true, EntityKind::Album) => &[MUSIC_ALBUMS, MUSIC_ALBUMS],
+        (true, EntityKind::Playlist) => &[MUSIC_PLAYLISTS, MUSIC_PLAYLISTS],
+        _ => return None,
+    })
+}
+
 pub(super) async fn search(
     shared: &Shared,
     provider: ProviderId,
     request: &SearchRequest,
 ) -> Result<Vec<SearchHit>> {
     let music = is_music(provider);
-    let filters: &[&str] = match (music, request.kind) {
-        (false, EntityKind::Track | EntityKind::Video) => &[WEB_VIDEOS],
-        (false, EntityKind::Playlist) => &[WEB_PLAYLISTS],
-        // Songs are catalogue audio; videos cover what has no song entry.
-        (true, EntityKind::Track) => &[MUSIC_SONGS, MUSIC_VIDEOS],
-        (true, EntityKind::Video) => &[MUSIC_VIDEOS],
-        (true, EntityKind::Album) => &[MUSIC_ALBUMS],
-        (true, EntityKind::Playlist) => &[MUSIC_PLAYLISTS],
-        _ => {
-            return Err(Error::Unsupported(format!(
-                "{provider} {:?} search",
-                request.kind
-            )));
-        }
+    let Some(filters) = attempts(music, request.kind) else {
+        return Err(Error::Unsupported(format!(
+            "{provider} {:?} search",
+            request.kind
+        )));
     };
     let query = clean_query(&request.query);
     if query.is_empty() || request.limit == 0 {
         return Ok(Vec::new());
     }
-    // Some addresses get an empty page from every filtered music search while
-    // the unfiltered one still answers, so that is asked last.
-    let unfiltered = music && matches!(request.kind, EntityKind::Track | EntityKind::Video);
-    let attempts = filters
-        .iter()
-        .map(|filter| Some(*filter))
-        .chain(unfiltered.then_some(None));
-    for filter in attempts {
-        let body = match filter {
-            Some(filter) => json!({ "query": query, "params": filter }),
-            None => json!({ "query": query }),
-        };
+    for filter in filters {
+        let body = json!({ "query": query, "params": filter });
         let response = shared
             .call(provider, profile(music), "search", body, None, false)
             .await?;
