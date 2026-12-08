@@ -217,7 +217,7 @@ impl Http {
 
     /// [`send`](Self::send), keeping the request's place in the concurrency
     /// limit for as long as the caller holds it.
-    async fn dispatch(
+    pub(crate) async fn dispatch(
         &self,
         provider: ProviderId,
         request: reqwest::RequestBuilder,
