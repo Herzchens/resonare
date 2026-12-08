@@ -109,15 +109,12 @@ impl Resolve for PublicResolver {
     }
 }
 
-/// Install the ring TLS provider unless the host already installed one.
+/// Install the aws-lc-rs TLS provider, which offers post-quantum key exchange,
+/// unless the host already installed one.
 pub fn ensure_crypto_provider() {
     if rustls::crypto::CryptoProvider::get_default().is_none() {
-        // `ring` is deliberate: the Discord stack of hosts already links it,
-        // and a second crypto library is not worth the post-quantum suites.
-        #[allow(deprecated)]
-        let provider = rustls::crypto::ring::default_provider();
         // A concurrent install is fine; either way a provider exists.
-        let _ = provider.install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     }
 }
 
@@ -275,6 +272,16 @@ impl Http {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_provider_offers_post_quantum_key_exchange() {
+        let groups = rustls::crypto::aws_lc_rs::default_provider().kx_groups;
+        assert!(
+            groups
+                .iter()
+                .any(|g| g.name() == rustls::NamedGroup::X25519MLKEM768)
+        );
+    }
+
     use super::*;
 
     fn blocked(url: &str) -> bool {
