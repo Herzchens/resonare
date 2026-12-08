@@ -9,6 +9,7 @@ use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use serde::de::DeserializeOwned;
 use tokio::sync::Semaphore;
 
+use crate::limit::Limiter;
 use crate::metrics::{RequestCounts, Traffic};
 use url::{Host, Url};
 
@@ -150,6 +151,7 @@ pub struct Http {
     client: reqwest::Client,
     permits: Arc<Semaphore>,
     traffic: Arc<Traffic>,
+    limiter: Arc<Limiter>,
     max_body: usize,
     timeout: Duration,
     allow_private: bool,
@@ -166,6 +168,7 @@ impl Http {
             client: guarded_client_builder(allow_private).build()?,
             permits: Arc::new(Semaphore::new(max_concurrent.max(1))),
             traffic: Arc::default(),
+            limiter: Arc::default(),
             max_body,
             timeout,
             allow_private,
@@ -209,6 +212,14 @@ impl Http {
     ) -> Result<reqwest::Response> {
         let request = request.timeout(self.timeout).build()?;
         validate_url(request.url(), self.allow_private)?;
+        // Before the concurrency permit, so a paced provider holds none.
+        self.limiter
+            .turn(provider)
+            .await
+            .map_err(|left| Error::RateLimited {
+                provider,
+                retry_after: Some(left),
+            })?;
         let _permit = self
             .permits
             .acquire()
@@ -229,7 +240,7 @@ impl Http {
         if status.as_u16() == 429 {
             counters.throttled.add();
         }
-        Err(match status.as_u16() {
+        let error = match status.as_u16() {
             401 => Error::auth(provider, "HTTP 401"),
             403 => Error::denied(provider, "HTTP 403"),
             404 | 410 => Error::NotFound(format!("{provider}: HTTP {}", status.as_u16())),
@@ -243,7 +254,15 @@ impl Http {
                     .map(Duration::from_secs),
             },
             code => Error::unavailable(provider, format!("HTTP {code}")),
-        })
+        };
+        if let Error::RateLimited {
+            retry_after: Some(after),
+            ..
+        } = &error
+        {
+            self.limiter.hold(provider, *after);
+        }
+        Err(error)
     }
 
     /// Reads a body, failing as soon as it exceeds the configured maximum.
