@@ -87,8 +87,17 @@ impl Limiter {
         Ok(())
     }
 
+    /// Time left on a hold, if one is in place.
+    pub fn held(&self, id: ProviderId) -> Option<Duration> {
+        self.pace(id).hold_left(Instant::now())
+    }
+
     pub fn hold(&self, id: ProviderId, requested: Duration) {
-        self.pace(id).held_until = Some(Instant::now() + requested.min(LONGEST_HOLD));
+        let mut pace = self.pace(id);
+        // `None` is the least: a longer hold already in place stays.
+        pace.held_until = pace
+            .held_until
+            .max(Some(Instant::now() + requested.min(LONGEST_HOLD)));
     }
 }
 
@@ -98,6 +107,14 @@ mod tests {
 
     const A: ProviderId = ProviderId::YouTube;
     const B: ProviderId = ProviderId::Bilibili;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_shorter_hold_does_not_cut_a_longer_one() {
+        let limiter = Limiter::default();
+        limiter.hold(A, Duration::from_secs(60));
+        limiter.hold(A, Duration::from_secs(1));
+        assert!(limiter.turn(A).await.unwrap_err() > Duration::from_secs(50));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn an_abandoned_wait_gives_its_turn_back() {
