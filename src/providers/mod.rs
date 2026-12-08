@@ -103,43 +103,37 @@ pub struct ProviderContext {
 }
 
 /// Builds one provider. Construction performs no I/O.
-#[allow(unused_imports, unreachable_code)]
 pub fn build(id: ProviderId, ctx: &ProviderContext) -> Result<Arc<dyn Provider>> {
-    use ProviderId as P;
+    // Unused when every provider is compiled out.
     let _ = ctx;
-    Ok(match id {
-        #[cfg(feature = "youtube")]
-        P::YouTube => Arc::new(youtube::YouTube::new(ctx)),
-        #[cfg(feature = "youtube")]
-        P::YouTubeMusic => Arc::new(youtube::YouTubeMusic::new(ctx)),
-        #[cfg(feature = "spotify")]
-        P::Spotify => Arc::new(spotify::Spotify::new(ctx)),
-        #[cfg(feature = "soundcloud")]
-        P::SoundCloud => Arc::new(soundcloud::SoundCloud::new(ctx)),
-        #[cfg(feature = "apple")]
-        P::AppleMusic => Arc::new(apple::AppleMusic::new(ctx)),
-        #[cfg(feature = "deezer")]
-        P::Deezer => Arc::new(deezer::Deezer::new(ctx)),
-        #[cfg(feature = "netease")]
-        P::NetEase => Arc::new(netease::NetEase::new(ctx)),
-        #[cfg(feature = "qqmusic")]
-        P::QqMusic => Arc::new(qqmusic::QqMusic::new(ctx)),
-        #[cfg(feature = "bilibili")]
-        P::Bilibili => Arc::new(bilibili::Bilibili::new(ctx)),
-        #[cfg(feature = "niconico")]
-        P::NicoNico => Arc::new(niconico::NicoNico::new(ctx)),
-        #[cfg(feature = "audius")]
-        P::Audius => Arc::new(audius::Audius::new(ctx)),
-        #[cfg(feature = "jamendo")]
-        P::Jamendo => Arc::new(jamendo::Jamendo::new(ctx)),
-        #[cfg(feature = "archive")]
-        P::InternetArchive => Arc::new(archive::InternetArchive::new(ctx)),
-        #[cfg(feature = "gdrive")]
-        P::GoogleDrive => Arc::new(gdrive::GoogleDrive::new(ctx)),
-        #[cfg(feature = "direct")]
-        P::Direct => Arc::new(direct::Direct::new(ctx)),
-        // Reached only for providers whose feature is compiled out.
-        #[allow(unreachable_patterns)]
-        other => return Err(Error::Disabled(other)),
-    })
+    // One arm per provider, so that no feature set leaves a dead catch-all.
+    macro_rules! provider {
+        ($feature:literal, $make:expr) => {{
+            #[cfg(feature = $feature)]
+            {
+                Ok(Arc::new($make) as Arc<dyn Provider>)
+            }
+            #[cfg(not(feature = $feature))]
+            {
+                Err(Error::Disabled(id))
+            }
+        }};
+    }
+    match id {
+        ProviderId::YouTube => provider!("youtube", youtube::YouTube::new(ctx)),
+        ProviderId::YouTubeMusic => provider!("youtube", youtube::YouTubeMusic::new(ctx)),
+        ProviderId::Spotify => provider!("spotify", spotify::Spotify::new(ctx)),
+        ProviderId::SoundCloud => provider!("soundcloud", soundcloud::SoundCloud::new(ctx)),
+        ProviderId::AppleMusic => provider!("apple", apple::AppleMusic::new(ctx)),
+        ProviderId::Deezer => provider!("deezer", deezer::Deezer::new(ctx)),
+        ProviderId::NetEase => provider!("netease", netease::NetEase::new(ctx)),
+        ProviderId::QqMusic => provider!("qqmusic", qqmusic::QqMusic::new(ctx)),
+        ProviderId::Bilibili => provider!("bilibili", bilibili::Bilibili::new(ctx)),
+        ProviderId::NicoNico => provider!("niconico", niconico::NicoNico::new(ctx)),
+        ProviderId::Audius => provider!("audius", audius::Audius::new(ctx)),
+        ProviderId::Jamendo => provider!("jamendo", jamendo::Jamendo::new(ctx)),
+        ProviderId::InternetArchive => provider!("archive", archive::InternetArchive::new(ctx)),
+        ProviderId::GoogleDrive => provider!("gdrive", gdrive::GoogleDrive::new(ctx)),
+        ProviderId::Direct => provider!("direct", direct::Direct::new(ctx)),
+    }
 }
