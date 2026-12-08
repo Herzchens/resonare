@@ -7,6 +7,7 @@
 pub mod cache;
 pub mod config;
 pub mod error;
+mod limit;
 #[cfg(feature = "lyrics")]
 pub mod lyrics;
 pub mod matching;
