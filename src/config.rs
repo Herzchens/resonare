@@ -37,7 +37,16 @@ impl CacheSettings {
             memory_budget_bytes: 0,
         }
     }
+
+    pub const fn within(self, memory_budget_bytes: u64) -> Self {
+        Self {
+            memory_budget_bytes,
+            ..self
+        }
+    }
 }
+
+const MIB: u64 = 1024 * 1024;
 
 /// Cache defaults preserve the values of Serenya 1.x.
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -54,10 +63,12 @@ pub struct CacheConfig {
 impl Default for CacheConfig {
     fn default() -> Self {
         Self {
-            search: CacheSettings::new(300, 512),
-            metadata: CacheSettings::new(300, 512),
-            stream: CacheSettings::new(300, 256),
-            negative: CacheSettings::new(120, 256),
+            // Entry counts alone do not bound memory: one cached collection
+            // can hold hundreds of tracks.
+            search: CacheSettings::new(300, 512).within(4 * MIB),
+            metadata: CacheSettings::new(300, 512).within(2 * MIB),
+            stream: CacheSettings::new(300, 256).within(MIB),
+            negative: CacheSettings::new(120, 256).within(MIB / 8),
             stream_expiry_margin_seconds: 60,
         }
     }
@@ -183,6 +194,15 @@ impl ResonareConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_default_cache_has_a_byte_budget() {
+        let cache = CacheConfig::default();
+        let all = [cache.search, cache.metadata, cache.stream, cache.negative];
+        assert!(all.iter().all(|c| c.memory_budget_bytes > 0));
+        let total: u64 = all.iter().map(|c| c.memory_budget_bytes).sum();
+        assert!(total <= 8 * 1024 * 1024);
+    }
 
     #[test]
     fn markets_are_normalised_and_never_empty() {

@@ -187,14 +187,22 @@ impl TrackInfo {
 
     /// Approximate heap footprint used by cache memory budgets.
     pub(crate) fn weight(&self) -> usize {
+        let listed = |list: &[String]| {
+            list.iter()
+                .map(|s| size_of::<String>() + s.capacity())
+                .sum::<usize>()
+        };
+        let optional = |s: &Option<String>| s.as_ref().map_or(0, String::capacity);
         size_of::<Self>()
-            + self.id.len()
-            + self.url.len()
-            + self.title.len()
-            + self.aliases.iter().map(String::len).sum::<usize>()
-            + self.artists.iter().map(String::len).sum::<usize>()
-            + self.album.as_ref().map_or(0, String::len)
-            + self.artwork.as_ref().map_or(0, String::len)
+            + self.id.capacity()
+            + self.url.capacity()
+            + self.title.capacity()
+            + listed(&self.aliases)
+            + listed(&self.artists)
+            + optional(&self.album)
+            + optional(&self.isrc)
+            + optional(&self.artwork)
+            + optional(&self.language)
     }
 }
 
