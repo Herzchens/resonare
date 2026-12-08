@@ -211,7 +211,12 @@ impl Resonare {
                 metadata: Bounded::new(cache.metadata, |t| t.weight()),
                 stream: Bounded::with_lifetime(
                     cache.stream,
-                    |s| s.url.len() + size_of::<MediaSource>(),
+                    |s| {
+                        let headers = s.headers.iter().map(|(name, value)| {
+                            size_of::<(String, String)>() + name.len() + value.len()
+                        });
+                        size_of::<MediaSource>() + s.url.len() + headers.sum::<usize>()
+                    },
                     stream_lifetime,
                 ),
                 negative: Bounded::new(cache.negative, |_| size_of::<Error>() + 64),
