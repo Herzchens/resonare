@@ -68,6 +68,14 @@ pub struct AudioResolution {
     pub substituted: bool,
 }
 
+/// What a breaker guards: a provider that cannot search may still play.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Operation {
+    Search,
+    Catalog,
+    Audio,
+}
+
 /// Passive health observed from real traffic.
 #[derive(Debug, Clone, Default)]
 pub struct HealthState {
@@ -81,6 +89,18 @@ pub struct HealthState {
 impl HealthState {
     pub fn is_available(&self) -> bool {
         self.open_until.is_none_or(|until| Instant::now() >= until)
+    }
+
+    /// The worst of two operations, for the provider as a whole.
+    fn merge(mut self, other: &Self) -> Self {
+        self.successes += other.successes;
+        self.failures += other.failures;
+        if other.consecutive_failures >= self.consecutive_failures {
+            self.consecutive_failures = other.consecutive_failures;
+            self.last_error = other.last_error.clone().or(self.last_error);
+        }
+        self.open_until = self.open_until.max(other.open_until);
+        self
     }
 }
 
@@ -105,7 +125,7 @@ struct Inner {
     config: Arc<ResonareConfig>,
     http: Http,
     providers: Vec<Arc<dyn Provider>>,
-    health: Mutex<HashMap<ProviderId, HealthState>>,
+    health: Mutex<HashMap<(ProviderId, Operation), HealthState>>,
     search: Bounded<String, Arc<Resolution>>,
     metadata: Bounded<ItemKey, Arc<TrackInfo>>,
     stream: Bounded<ItemKey, Arc<MediaSource>>,
@@ -222,7 +242,7 @@ impl Resonare {
             .ok_or(Error::Disabled(id))
     }
 
-    fn health_map(&self) -> MutexGuard<'_, HashMap<ProviderId, HealthState>> {
+    fn health_map(&self) -> MutexGuard<'_, HashMap<(ProviderId, Operation), HealthState>> {
         self.inner
             .health
             .lock()
@@ -237,14 +257,17 @@ impl Resonare {
             .map(|p| ProviderStatus {
                 id: p.id(),
                 capabilities: p.capabilities(),
-                health: health.get(&p.id()).cloned().unwrap_or_default(),
+                health: health
+                    .iter()
+                    .filter(|((id, _), _)| *id == p.id())
+                    .fold(HealthState::default(), |all, (_, one)| all.merge(one)),
             })
             .collect()
     }
 
-    fn observe<T>(&self, id: ProviderId, result: &Result<T>) {
+    fn observe<T>(&self, id: ProviderId, operation: Operation, result: &Result<T>) {
         let mut health = self.health_map();
-        let state = health.entry(id).or_default();
+        let state = health.entry((id, operation)).or_default();
         match result {
             Err(error) if error.is_provider_fault() => {
                 state.failures += 1;
@@ -270,9 +293,9 @@ impl Resonare {
         }
     }
 
-    fn is_available(&self, id: ProviderId) -> bool {
+    fn is_available(&self, id: ProviderId, operation: Operation) -> bool {
         self.health_map()
-            .get(&id)
+            .get(&(id, operation))
             .is_none_or(HealthState::is_available)
     }
 
@@ -283,7 +306,14 @@ impl Resonare {
             tokio::time::timeout(self.inner.config.request_timeout() * 2, provider.health())
                 .await
                 .unwrap_or(Err(Error::Timeout));
-        self.observe(id, &result);
+        // The check asks for what is known to exist, so its failure confirms
+        // a fault, and its success clears every breaker.
+        if result.is_ok() {
+            for operation in [Operation::Catalog, Operation::Audio] {
+                self.observe(id, operation, &result);
+            }
+        }
+        self.observe(id, Operation::Search, &result);
         result
     }
 
@@ -367,7 +397,7 @@ impl Resonare {
             _ => {
                 let limit = self.inner.config.max_collection_tracks;
                 let result = provider.collection(&link, limit).await;
-                self.observe(id, &result);
+                self.observe(id, Operation::Catalog, &result);
                 let mut collection = result?;
                 if collection.tracks.len() > limit {
                     collection.tracks.truncate(limit);
@@ -390,7 +420,7 @@ impl Resonare {
             .get_or_try((id, item.to_owned()), async {
                 self.inner.described.loaded.add();
                 let result = provider.track(item).await;
-                self.observe(id, &result);
+                self.observe(id, Operation::Catalog, &result);
                 result.map(Arc::new)
             })
             .await?;
@@ -426,7 +456,7 @@ impl Resonare {
             .cloned()
             .collect();
         // Healthy providers first, configured order otherwise preserved.
-        list.sort_by_key(|p| !self.is_available(p.id()));
+        list.sort_by_key(|p| !self.is_available(p.id(), Operation::Search));
         if list.is_empty() {
             return Err(Error::Unsupported("no search provider enabled".into()));
         }
@@ -442,7 +472,11 @@ impl Resonare {
             tokio::time::timeout(self.inner.config.search_timeout(), provider.search(request))
                 .await
                 .unwrap_or(Err(Error::Timeout));
-        self.observe(provider.id(), &result);
+        // Nothing found is an answer to most queries and a failure of few, so
+        // on its own it neither opens nor closes the breaker.
+        if !matches!(&result, Ok(hits) if hits.is_empty()) {
+            self.observe(provider.id(), Operation::Search, &result);
+        }
         if let Err(error) = &result {
             tracing::debug!(provider = provider.id().key(), %error, "search failed");
         }
@@ -624,7 +658,7 @@ impl Resonare {
             .get_or_try(key, async {
                 self.inner.streamed.loaded.add();
                 let result = provider.resolve_audio(track).await;
-                self.observe(id, &result);
+                self.observe(id, Operation::Audio, &result);
                 let source = result?;
                 if source.preview {
                     return Err(Error::denied(id, "only a preview is available"));
@@ -688,7 +722,11 @@ impl Resonare {
         };
         let order = self.inner.config.audio_order.clone();
         for id in order {
-            if id == track.provider || exclude.contains(&id) || !self.is_available(id) {
+            if id == track.provider
+                || exclude.contains(&id)
+                || !self.is_available(id, Operation::Search)
+                || !self.is_available(id, Operation::Audio)
+            {
                 continue;
             }
             let Ok(provider) = self.provider(id) else {
@@ -750,7 +788,7 @@ impl Resonare {
             return Err(Error::Unsupported(format!("{} related", seed.provider)));
         }
         let result = provider.related(seed, limit).await;
-        self.observe(seed.provider, &result);
+        self.observe(seed.provider, Operation::Catalog, &result);
         result
     }
 
