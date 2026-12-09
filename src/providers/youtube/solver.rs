@@ -17,13 +17,15 @@ use rquickjs::context::EvalOptions;
 use rquickjs::{CatchResultExt, Context, Function, Runtime};
 use tokio::sync::oneshot;
 
-const MEMORY_LIMIT: usize = 256 * 1024 * 1024;
+/// A loaded player uses about 15 MiB; this stops a runaway script.
+const MEMORY_LIMIT: usize = 64 * 1024 * 1024;
 const STACK_LIMIT: usize = 8 * 1024 * 1024;
 const THREAD_STACK: usize = 16 * 1024 * 1024;
 const LOAD_BUDGET: Duration = Duration::from_secs(20);
 const CALL_BUDGET: Duration = Duration::from_secs(5);
-/// The evaluated player is dropped after this long without work.
-const IDLE_RELEASE: Duration = Duration::from_secs(600);
+/// The evaluated player is dropped after this long without work. Building it
+/// again takes well under a second.
+const IDLE_RELEASE: Duration = Duration::from_secs(60);
 const QUEUE_DEPTH: usize = 32;
 const EXPORT: &str = "__resonare_url";
 
