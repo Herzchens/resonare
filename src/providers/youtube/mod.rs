@@ -5,6 +5,7 @@ mod client;
 mod parse;
 mod player;
 mod session;
+mod slice;
 mod solver;
 mod stream;
 mod urls;
