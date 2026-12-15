@@ -209,11 +209,11 @@ impl Shared {
         if missing.n.is_none() && missing.signature.is_none() {
             return Ok(solved);
         }
-        let fresh = self
-            .js
-            .solve(script.clone(), missing)
-            .await
-            .map_err(|reason| Error::parse(provider, reason))?;
+        let whole = async {
+            self.players.invalidate(&script.id).await;
+            self.player(provider).await
+        };
+        let fresh = self.solve_missing(provider, script, missing, whole).await?;
         if let (Some(key), Some(n)) = (n_key, &fresh.n) {
             self.solved_n.insert(key, n.clone()).await;
             solved.n = fresh.n;
@@ -223,6 +223,23 @@ impl Shared {
             solved.signature = fresh.signature;
         }
         Ok(solved)
+    }
+
+    /// Solves on the JavaScript thread. When the cut player lacks a body the
+    /// challenge needs, the whole player, fetched again, solves it and is cut
+    /// anew.
+    async fn solve_missing(
+        &self,
+        provider: ProviderId,
+        script: &Arc<PlayerScript>,
+        missing: Challenge,
+        whole: impl Future<Output = Result<Arc<PlayerScript>>>,
+    ) -> Result<Solved> {
+        match self.js.solve(script.clone(), missing.clone()).await {
+            Err(reason) if solver::missed(&reason) => self.js.solve(whole.await?, missing).await,
+            other => other,
+        }
+        .map_err(|reason| Error::parse(provider, reason))
     }
 
     /// Applies the player challenges of one format address.
@@ -345,6 +362,41 @@ mod tests {
         assert_eq!(solved.signature.as_deref(), Some("zyx"));
         assert_eq!(solved.n.as_deref(), Some("54321_x"));
         assert_eq!(shared.js.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_challenge_the_cut_player_lacks_is_solved_by_the_whole_one() {
+        let shared = Shared::new(&ProviderContext {
+            http: Http::new(std::time::Duration::from_secs(1), 1, 16, false).unwrap(),
+            config: Arc::new(crate::config::ResonareConfig::default()),
+        });
+        let branching = solver::tests::PLAYER.replace(
+            "Ur.prototype.nf=function(){",
+            "var Zz=function(m){m.n='z'+m.n};Ur.prototype.nf=function(){if(/^z/.test(this.m.n))Zz(this.m);",
+        );
+        let script = Arc::new(solver::prepare("cut", &branching).unwrap());
+        let n = |n: &str| Challenge {
+            signature: None,
+            n: Some(n.into()),
+        };
+        for value in ["12345", "678"] {
+            shared
+                .solve(ProviderId::YouTube, &script, n(value))
+                .await
+                .unwrap();
+        }
+        assert!(script.is_cut());
+        let fetched = std::sync::atomic::AtomicBool::new(false);
+        let whole = async {
+            fetched.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(Arc::new(solver::prepare("cut", &branching).unwrap()))
+        };
+        let solved = shared
+            .solve_missing(ProviderId::YouTube, &script, n("zz"), whole)
+            .await
+            .unwrap();
+        assert_eq!(solved.n.as_deref(), Some("zzz_x"));
+        assert!(fetched.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     #[test]

@@ -5,19 +5,23 @@
 //! `f(url, signatureParam, signature)` that returns a URL object; the object
 //! transforms `n` lazily. It is located textually and exported, then the whole
 //! player is evaluated once per player version. The calling convention follows
-//! the Unlicense solver of <https://github.com/yt-dlp/ejs>.
+//! the Unlicense solver of <https://github.com/yt-dlp/ejs>. After its first
+//! challenge a player is cut down to the functions that ran (see `slice`).
 
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use rquickjs::context::EvalOptions;
 use rquickjs::{CatchResultExt, Context, Function, Runtime};
 use tokio::sync::oneshot;
 
-/// A loaded player uses about 15 MiB; this stops a runaway script.
+use super::slice;
+
+/// A whole player uses about 15 MiB of heap and a cut one about 2 MiB; this
+/// stops a runaway script.
 const MEMORY_LIMIT: usize = 64 * 1024 * 1024;
 const STACK_LIMIT: usize = 8 * 1024 * 1024;
 const THREAD_STACK: usize = 16 * 1024 * 1024;
@@ -32,7 +36,11 @@ const IDLE_RELEASE: Duration = Duration::from_millis(100);
 const QUEUE_DEPTH: usize = 32;
 const EXPORT: &str = "__resonare_url";
 
-/// Browser globals the player touches while loading.
+/// Browser globals the player touches while loading, and what the counted and
+/// cut copies call. A missing body is noted as well as thrown, since the
+/// player may catch the error and carry on to a wrong answer. A function that
+/// is asked for its source gives that of the whole player, and counts as one
+/// that ran, so that the cut copy has the same to give.
 const STUBS: &str = r#"
 globalThis.XMLHttpRequest = { prototype: {} };
 globalThis.location = {
@@ -45,7 +53,40 @@ globalThis.document = Object.create(null);
 globalThis.navigator = Object.create(null);
 globalThis.self = globalThis;
 globalThis.window = globalThis;
+globalThis.__resonare_ran = [];
+globalThis.\u0266 = function (k) { __resonare_ran[k] = 1; };
+globalThis.__resonare_missed = false;
+globalThis.\u0271 = function () {
+    __resonare_missed = true;
+    throw new Error("__resonare_missed");
+};
+Function.prototype.toString = new Proxy(Function.prototype.toString, {
+    apply: function (original, self) {
+        var source = Reflect.apply(original, self, []);
+        if (source.indexOf("\u0271()") >= 0) \u0271();
+        return source.replace(/\u0266\((\d+)\);/g, function (call, k) {
+            __resonare_ran[k] = 1;
+            return "";
+        });
+    }
+});
 "#;
+
+/// The indexes of the bodies that ran, comma separated.
+const RAN: &str = "(function(){var o=[];for(var i=0;i<__resonare_ran.length;i++)if(__resonare_ran[i])o.push(i);return o.join(',')})()";
+
+/// Extra challenges solved while counting, so that the cut player covers more
+/// than the paths of one input.
+const PROBES: [(&str, &str); 2] = [
+    (
+        "AOq0QJ8wRgIhAKmVJbNAfh0GYxXUdmJDf6E3V5H2JMtsWCw3QmFsKsGWAiEAw-Xd6aGHtMqyZD_oZQf3DqqQrPgHkQKw5GZp3H7VtDQ=",
+        "ZdZIqFPQK-Ty8wId",
+    ),
+    (
+        "Xk3_9q-Lw2mBzT7vYcRaJ0sNdEu4FhGi8oPx1KyWbVnC5jQ6tHlDgSfMr2UeAOI=",
+        "q8Wn-3vR_t0YbLmk",
+    ),
+];
 
 const SOLVE: &str = r#"
 globalThis.__resonare_solve = function (sig, n) {
@@ -72,13 +113,46 @@ pub(super) struct PlayerScript {
     pub id: String,
     /// `signatureTimestamp` the player API must be told about.
     pub sts: u32,
-    code: String,
+    code: Mutex<Code>,
+    weight: usize,
+}
+
+#[derive(Debug, Clone)]
+enum Code {
+    /// The whole player, to be counted and cut on its first challenge.
+    Whole(Arc<str>),
+    /// The whole player, which could not be cut.
+    Uncut(Arc<str>),
+    /// Only the bodies that ran; the others throw `__resonare_missed`.
+    Cut(Arc<str>),
 }
 
 impl PlayerScript {
     pub fn weight(&self) -> usize {
-        self.code.len()
+        self.weight
     }
+
+    fn code(&self) -> Code {
+        self.code
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn set_code(&self, code: Code) {
+        *self.code.lock().unwrap_or_else(PoisonError::into_inner) = code;
+    }
+
+    #[cfg(test)]
+    pub fn is_cut(&self) -> bool {
+        matches!(self.code(), Code::Cut(_))
+    }
+}
+
+/// Whether a challenge failed because it needed a body the cut player lacks.
+/// The whole player, fetched again, solves it.
+pub(super) fn missed(reason: &str) -> bool {
+    reason.contains("__resonare_missed")
 }
 
 #[derive(Debug, Clone, Default)]
@@ -190,12 +264,14 @@ pub(super) fn prepare(id: &str, source: &str) -> Result<PlayerScript, &'static s
     Ok(PlayerScript {
         id: id.to_owned(),
         sts,
-        code,
+        weight: code.len(),
+        code: Mutex::new(Code::Whole(code.into())),
     })
 }
 
 struct Loaded {
-    id: String,
+    /// The very script this came from: one fetched again has the same ID.
+    script: Weak<PlayerScript>,
     context: Context,
     runtime: Runtime,
     deadline: Rc<Cell<Instant>>,
@@ -207,7 +283,7 @@ fn sloppy() -> EvalOptions {
     options
 }
 
-fn load(script: &PlayerScript) -> Result<Loaded, String> {
+fn load(script: &Arc<PlayerScript>, code: impl Into<Vec<u8>>) -> Result<Loaded, String> {
     let runtime = Runtime::new().map_err(|e| format!("runtime: {e}"))?;
     runtime.set_memory_limit(MEMORY_LIMIT);
     runtime.set_max_stack_size(STACK_LIMIT);
@@ -222,7 +298,7 @@ fn load(script: &PlayerScript) -> Result<Loaded, String> {
         // Top-level player code may fail on missing browser features after the
         // export is already in place, so only the export is required.
         let loaded = ctx
-            .eval_with_options::<(), _>(script.code.as_str(), sloppy())
+            .eval_with_options::<(), _>(code, sloppy())
             .catch(&ctx)
             .map_err(|e| e.to_string());
         ctx.eval_with_options::<(), _>(SOLVE, sloppy())
@@ -241,7 +317,7 @@ fn load(script: &PlayerScript) -> Result<Loaded, String> {
         }
     })?;
     Ok(Loaded {
-        id: script.id.clone(),
+        script: Arc::downgrade(script),
         context,
         runtime,
         deadline,
@@ -251,15 +327,20 @@ fn load(script: &PlayerScript) -> Result<Loaded, String> {
 fn solve(loaded: &Loaded, challenge: &Challenge) -> Result<Solved, String> {
     loaded.deadline.set(Instant::now() + CALL_BUDGET);
     let json = loaded.context.with(|ctx| {
+        let missed = || ctx.globals().get("__resonare_missed").unwrap_or(true);
         let function: Function = ctx
             .globals()
             .get("__resonare_solve")
             .catch(&ctx)
             .map_err(|e| e.to_string())?;
-        function
+        let answer = function
             .call::<_, String>((challenge.signature.clone(), challenge.n.clone()))
             .catch(&ctx)
-            .map_err(|e| format!("challenge: {e}"))
+            .map_err(|e| format!("challenge: {e}"));
+        if missed() {
+            return Err("challenge: __resonare_missed".to_owned());
+        }
+        answer
     })?;
     let (signature, n): (Option<String>, Option<String>) =
         serde_json::from_str(&json).map_err(|e| format!("solver output: {e}"))?;
@@ -296,17 +377,45 @@ fn worker(jobs: Receiver<Job>) {
         if job.reply.is_closed() {
             continue;
         }
-        if loaded.as_ref().is_none_or(|l| l.id != job.script.id) {
+        let current = |l: &Loaded| std::ptr::eq(l.script.as_ptr(), Arc::as_ptr(&job.script));
+        if !loaded.as_ref().is_some_and(current) {
             // Release the previous player before building the next one.
             loaded = None;
         }
+        let mut counting = None;
         let result = match &loaded {
             Some(current) => solve(current, &job.challenge),
-            None => load(&job.script).and_then(|fresh| {
-                let result = solve(&fresh, &job.challenge);
-                loaded = Some(fresh);
-                result
-            }),
+            None => {
+                // The counted copy goes to QuickJS by value: a copy of a
+                // player is about 3 MiB, at the peak of the first challenge.
+                let mut counted = None;
+                let code = match job.script.code() {
+                    Code::Whole(code) => match slice::function_bodies(&code)
+                        .and_then(|bodies| Some((slice::instrument(&code, &bodies)?, bodies)))
+                    {
+                        Some((copy, bodies)) => {
+                            counted = Some(copy);
+                            counting = Some((code.clone(), bodies));
+                            code
+                        }
+                        None => {
+                            job.script.set_code(Code::Uncut(code.clone()));
+                            code
+                        }
+                    },
+                    Code::Uncut(code) | Code::Cut(code) => code,
+                };
+                let source = match counted {
+                    Some(counted) => counted.into_bytes(),
+                    None => code.as_bytes().to_vec(),
+                };
+                drop(code);
+                load(&job.script, source).and_then(|fresh| {
+                    let result = solve(&fresh, &job.challenge);
+                    loaded = Some(fresh);
+                    result
+                })
+            }
         };
         // A failed runtime may be out of memory or interrupted mid-update.
         if result.is_err() {
@@ -314,9 +423,74 @@ fn worker(jobs: Receiver<Job>) {
         } else if let Some(current) = &loaded {
             current.runtime.run_gc();
         }
+        let solved = result.clone().ok();
         // The receiver may have been dropped, which needs no handling.
         let _ = job.reply.send(result);
+        // Cutting waits until the caller has its answer.
+        if let (Some((whole, bodies)), Some(solved)) = (counting, solved)
+            && let Some(counted) = loaded.take()
+        {
+            loaded = cut_player(
+                &job.script,
+                counted,
+                &whole,
+                &bodies,
+                &job.challenge,
+                &solved,
+            );
+        }
     }
+}
+
+/// Replaces the script of a player that has been counted with its cut copy,
+/// once the copy solves the challenge exactly as the whole player did. The
+/// copy is kept loaded; on any doubt the whole player stays.
+fn cut_player(
+    script: &Arc<PlayerScript>,
+    counted: Loaded,
+    whole: &Arc<str>,
+    bodies: &[(usize, usize)],
+    challenge: &Challenge,
+    solved: &Solved,
+) -> Option<Loaded> {
+    for (signature, n) in PROBES {
+        let probe = Challenge {
+            signature: Some(signature.to_owned()),
+            n: Some(n.to_owned()),
+        };
+        // A probe the player refuses still marks the bodies it ran.
+        let _ = solve(&counted, &probe);
+    }
+    let ran = counted.context.with(|ctx| ctx.eval::<String, _>(RAN).ok());
+    drop(counted);
+    let Some(ran) = ran else {
+        script.set_code(Code::Uncut(whole.clone()));
+        return None;
+    };
+    let mut marks = vec![false; bodies.len()];
+    for index in ran.split(',').filter_map(|i| i.parse::<usize>().ok()) {
+        if let Some(mark) = marks.get_mut(index) {
+            *mark = true;
+        }
+    }
+    let code: Arc<str> = slice::cut(whole, bodies, &marks).into();
+    let checked = load(script, code.as_bytes())
+        .ok()
+        .filter(|checked| solve(checked, challenge).ok().as_ref() == Some(solved));
+    let Some(checked) = checked else {
+        tracing::debug!(player = %script.id, "the cut player differs; keeping it whole");
+        script.set_code(Code::Uncut(whole.clone()));
+        return None;
+    };
+    checked.runtime.run_gc();
+    tracing::debug!(
+        player = %script.id,
+        whole = whole.len(),
+        cut = code.len(),
+        "player cut to the functions its challenges ran"
+    );
+    script.set_code(Code::Cut(code));
+    Some(checked)
 }
 
 /// One JavaScript thread holding at most one evaluated player, started on the
@@ -424,8 +598,11 @@ pub(super) mod tests {
     fn prepares_a_player() {
         let script = prepare("abc", PLAYER).unwrap();
         assert_eq!(script.sts, 20788);
-        assert!(script.code.contains("'use strict';g.__resonare_url="));
-        assert!(script.code.contains("return Qa.apply"));
+        let Code::Whole(code) = script.code() else {
+            panic!("a new player is whole")
+        };
+        assert!(code.contains("'use strict';g.__resonare_url="));
+        assert!(code.contains("return Qa.apply"));
     }
 
     #[test]
@@ -492,6 +669,75 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
+    async fn a_player_is_cut_after_its_first_challenge_and_throws_on_a_missing_path() {
+        // `n` starting with "z" takes a path no counted challenge ran.
+        let branching = PLAYER.replace(
+            "Ur.prototype.nf=function(){",
+            "var Zz=function(m){m.n='z'+m.n};Ur.prototype.nf=function(){if(/^z/.test(this.m.n))Zz(this.m);",
+        );
+        let engine = JsEngine::default();
+        let script = Arc::new(prepare("cut", &branching).unwrap());
+        let challenge = |n: &str| Challenge {
+            signature: Some("abc=def".into()),
+            n: Some(n.into()),
+        };
+        let first = engine
+            .solve(script.clone(), challenge("12345"))
+            .await
+            .unwrap();
+        assert_eq!(first.n.as_deref(), Some("54321_x"));
+        // The cut happens after the answer, before the next challenge.
+        engine.solve(script.clone(), challenge("1")).await.unwrap();
+        assert!(script.is_cut());
+
+        // A new thread loads the cut copy, which solves the counted paths.
+        tokio::time::sleep(IDLE_RELEASE * 5).await;
+        let again = engine
+            .solve(script.clone(), challenge("678"))
+            .await
+            .unwrap();
+        assert_eq!(again.signature.as_deref(), Some("fed=cba"));
+        assert_eq!(again.n.as_deref(), Some("876_x"));
+        let missing = engine.solve(script, challenge("zz")).await.unwrap_err();
+        assert!(missed(&missing), "{missing}");
+
+        // The whole player solves it.
+        let whole = Arc::new(prepare("cut", &branching).unwrap());
+        let solved = engine.solve(whole, challenge("zz")).await.unwrap();
+        assert_eq!(solved.n.as_deref(), Some("zzz_x"));
+    }
+
+    #[tokio::test]
+    async fn a_player_whose_cut_copy_differs_stays_whole() {
+        // No two answers of this one agree.
+        let player = player_with("", "this.m.n+=Math.random();");
+        let engine = JsEngine::default();
+        let script = Arc::new(prepare("random", &player).unwrap());
+        for _ in 0..2 {
+            let solved = engine.solve(script.clone(), challenge(None, "ab")).await;
+            solved.unwrap();
+        }
+        assert!(!script.is_cut());
+    }
+
+    #[tokio::test]
+    async fn a_function_whose_source_is_read_is_not_cut() {
+        // `clone` never runs; its source is read once while the player loads.
+        let player = PLAYER.replace(
+            "missingBrowserGlobal.init();",
+            "var text=String(Ur.prototype.clone);",
+        );
+        let player = player.replace("+'_x'", "+text.length");
+        let engine = JsEngine::default();
+        let script = Arc::new(prepare("inspect", &player).unwrap());
+        for _ in 0..2 {
+            let solved = engine.solve(script.clone(), challenge(None, "ab")).await;
+            assert_eq!(solved.unwrap().n.as_deref(), Some("ba23"));
+        }
+        assert!(script.is_cut());
+    }
+
+    #[tokio::test]
     async fn runaway_scripts_are_interrupted_and_the_engine_recovers() {
         let looping = PLAYER.replace("missingBrowserGlobal.init();", "");
         let looping = looping.replace("this.m.n=this.m.n", "for(;;){};this.m.n=this.m.n");
@@ -523,5 +769,86 @@ pub(super) mod tests {
         let _ = engine.solve(script, challenge.clone()).await;
         let good = Arc::new(prepare("good", PLAYER).unwrap());
         assert!(engine.solve(good, challenge).await.is_ok());
+    }
+
+    fn challenge(signature: Option<&str>, n: &str) -> Challenge {
+        Challenge {
+            signature: signature.map(Into::into),
+            n: Some(n.into()),
+        }
+    }
+
+    /// `first` runs at the start of the function that transforms `n`.
+    fn player_with(helpers: &str, first: &str) -> String {
+        PLAYER.replace(
+            "Ur.prototype.nf=function(){",
+            &format!("{helpers}Ur.prototype.nf=function(){{{first}"),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_missing_path_the_player_catches_is_still_missing() {
+        let catching = player_with(
+            "var Zz=function(m){m.n='z'+m.n};",
+            "if(/^z/.test(this.m.n)){try{Zz(this.m)}catch(e){this.m.n='bad'}};",
+        );
+        let engine = JsEngine::default();
+        let script = Arc::new(prepare("caught", &catching).unwrap());
+        for n in ["12345", "1"] {
+            let challenge = challenge(Some("abc=def"), n);
+            engine.solve(script.clone(), challenge).await.unwrap();
+        }
+        assert!(script.is_cut());
+        let missing = engine.solve(script, challenge(None, "zz")).await;
+        assert!(missed(&missing.unwrap_err()));
+    }
+
+    #[tokio::test]
+    async fn a_loaded_player_is_kept_for_the_next_challenge() {
+        // Counts its own calls, so each answer tells how long it was kept.
+        let player = player_with("var calls=0;", "this.m.n+=++calls;");
+        let engine = JsEngine::default();
+        let script = Arc::new(prepare("calls", &player).unwrap());
+        let mut answers = Vec::new();
+        for _ in 0..4 {
+            let solved = engine.solve(script.clone(), challenge(None, "n")).await;
+            answers.push(solved.unwrap().n.unwrap());
+        }
+        assert_eq!(answers, ["1n_x", "2n_x", "3n_x", "4n_x"]);
+    }
+
+    #[tokio::test]
+    async fn the_whole_player_is_not_answered_for_by_a_loaded_cut_copy() {
+        let branching = player_with(
+            "var Zz=function(m){m.n='z'+m.n};",
+            "if(/^z/.test(this.m.n))Zz(this.m);",
+        );
+        let engine = JsEngine::default();
+        let cut = Arc::new(prepare("same", &branching).unwrap());
+        for n in ["12345", "1"] {
+            let challenge = challenge(Some("abc=def"), n);
+            engine.solve(cut.clone(), challenge).await.unwrap();
+        }
+        assert!(cut.is_cut());
+        // Fetched again for one challenge while another keeps the copy loaded.
+        let whole = Arc::new(prepare("same", &branching).unwrap());
+        let solved = engine.solve(whole, challenge(None, "zz")).await.unwrap();
+        assert_eq!(solved.n.as_deref(), Some("zzz_x"));
+    }
+
+    #[tokio::test]
+    async fn counting_does_not_change_what_the_player_computes() {
+        let strict = "var check=function(){'use strict';return this===undefined};";
+        let source =
+            "var check=function(){return String(Ur.prototype.clone)==='function(){return this}'};";
+        for helper in [strict, source] {
+            let player = player_with(helper, "this.m.n=(check()?'S':'L')+this.m.n;");
+            let engine = JsEngine::default();
+            let script = Arc::new(prepare("same", &player).unwrap());
+            for _ in 0..2 {
+                let solved = engine.solve(script.clone(), challenge(None, "abc")).await;
+                assert_eq!(solved.unwrap().n.as_deref(), Some("cbaS_x"), "{helper}");
+            }
+        }
     }
 }
