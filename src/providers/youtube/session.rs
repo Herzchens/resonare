@@ -34,6 +34,7 @@ pub(super) struct Shared {
     /// `player` replies read for a description and not yet used for a stream.
     replies: Bounded<String, (Arc<Value>, Instant)>,
     solved_n: Bounded<(String, String), String>,
+    solved_signatures: Bounded<(String, String), String>,
     js: JsEngine,
 }
 
@@ -82,6 +83,7 @@ impl Shared {
             // A reply is some hundred kilobytes and wanted within seconds.
             replies: Bounded::new(CacheSettings::new(60, 4), |_| 1),
             solved_n: Bounded::new(CacheSettings::new(6 * 3600, 1024), String::len),
+            solved_signatures: Bounded::new(CacheSettings::new(6 * 3600, 1024), String::len),
             js: JsEngine::default(),
         }
     }
@@ -183,23 +185,42 @@ impl Shared {
         script: &Arc<PlayerScript>,
         challenge: Challenge,
     ) -> Result<Solved> {
-        let key = challenge.n.as_ref().map(|n| (script.id.clone(), n.clone()));
-        if challenge.signature.is_none()
-            && let Some(key) = &key
-            && let Some(n) = self.solved_n.get(key).await
-        {
-            return Ok(Solved {
-                signature: None,
-                n: Some(n),
-            });
+        // Answers are fixed for a player version, so each part is looked up on
+        // its own and only what is missing goes to the JavaScript thread.
+        let n_key = challenge.n.as_ref().map(|n| (script.id.clone(), n.clone()));
+        let signature_key = challenge
+            .signature
+            .as_ref()
+            .map(|s| (script.id.clone(), s.clone()));
+        let mut solved = Solved::default();
+        let mut missing = Challenge::default();
+        if let Some(key) = &n_key {
+            solved.n = self.solved_n.get(key).await;
+            if solved.n.is_none() {
+                missing.n.clone_from(&challenge.n);
+            }
         }
-        let solved = self
+        if let Some(key) = &signature_key {
+            solved.signature = self.solved_signatures.get(key).await;
+            if solved.signature.is_none() {
+                missing.signature.clone_from(&challenge.signature);
+            }
+        }
+        if missing.n.is_none() && missing.signature.is_none() {
+            return Ok(solved);
+        }
+        let fresh = self
             .js
-            .solve(script.clone(), challenge)
+            .solve(script.clone(), missing)
             .await
             .map_err(|reason| Error::parse(provider, reason))?;
-        if let (Some(key), Some(n)) = (key, &solved.n) {
+        if let (Some(key), Some(n)) = (n_key, &fresh.n) {
             self.solved_n.insert(key, n.clone()).await;
+            solved.n = fresh.n;
+        }
+        if let (Some(key), Some(signature)) = (signature_key, &fresh.signature) {
+            self.solved_signatures.insert(key, signature.clone()).await;
+            solved.signature = fresh.signature;
         }
         Ok(solved)
     }
@@ -286,6 +307,44 @@ mod tests {
         assert!(shared.take_reply("b").await.is_none());
         assert_eq!(shared.take_reply("a").await.unwrap().0["x"], 1);
         assert!(shared.take_reply("a").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn solved_challenges_are_not_solved_again() {
+        let shared = Shared::new(&ProviderContext {
+            http: Http::new(std::time::Duration::from_secs(1), 1, 16, false).unwrap(),
+            config: Arc::new(crate::config::ResonareConfig::default()),
+        });
+        let script = Arc::new(solver::prepare("abc", solver::tests::PLAYER).unwrap());
+        let both = || Challenge {
+            signature: Some("abc=def".into()),
+            n: Some("12345".into()),
+        };
+        let first = shared
+            .solve(ProviderId::YouTube, &script, both())
+            .await
+            .unwrap();
+        let again = shared
+            .solve(ProviderId::YouTube, &script, both())
+            .await
+            .unwrap();
+        assert_eq!(first, again);
+        assert_eq!(again.signature.as_deref(), Some("fed=cba"));
+        assert_eq!(again.n.as_deref(), Some("54321_x"));
+        assert_eq!(shared.js.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // A known `n` with a new signature solves only the signature.
+        let mixed = Challenge {
+            signature: Some("xyz".into()),
+            n: Some("12345".into()),
+        };
+        let solved = shared
+            .solve(ProviderId::YouTube, &script, mixed)
+            .await
+            .unwrap();
+        assert_eq!(solved.signature.as_deref(), Some("zyx"));
+        assert_eq!(solved.n.as_deref(), Some("54321_x"));
+        assert_eq!(shared.js.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     #[test]
