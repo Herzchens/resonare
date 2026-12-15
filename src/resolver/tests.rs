@@ -202,6 +202,20 @@ async fn failing_provider_opens_the_breaker_and_others_still_answer() {
 }
 
 #[tokio::test]
+async fn one_bad_server_does_not_close_direct_links_to_the_others() {
+    let mut direct = Fake::new(ProviderId::Direct, true, vec![]);
+    direct.fail_audio = true;
+    let r = resolver(vec![Arc::new(direct)]);
+    for i in 0..5 {
+        let link = track(ProviderId::Direct, &i.to_string(), "Song", "Artist");
+        let played = r.resolve_audio(&link, MatchMode::Strict, &[]).await;
+        assert!(played.is_err());
+    }
+    let direct = r.status().into_iter().next().unwrap();
+    assert!(direct.health.is_available());
+}
+
+#[tokio::test]
 async fn manual_selection_returns_choices_and_links_are_routed() {
     let youtube = Fake::new(YouTube, true, vec![track(YouTube, "a", "Song", "Artist")]);
     let r = resolver(vec![Arc::new(youtube)]);

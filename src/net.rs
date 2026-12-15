@@ -321,6 +321,7 @@ impl Http {
             retry_after: Some(after),
             ..
         } = &error
+            && provider.is_one_service()
         {
             self.limiter.hold(provider, *after);
         }
@@ -481,12 +482,37 @@ mod tests {
         let http = Http::new(Duration::from_secs(5), 1, 16, true).unwrap();
         let get = || {
             let (http, url) = (http.clone(), url.clone());
-            tokio::spawn(async move { http.text(ProviderId::Direct, http.get(url)).await })
+            tokio::spawn(async move { http.text(ProviderId::Bilibili, http.get(url)).await })
         };
         let (first, second) = (get(), get());
         assert!(first.await.unwrap().is_err());
         assert!(second.await.unwrap().is_err());
-        assert_eq!(http.request_counts(ProviderId::Direct).requests, 1);
+        assert_eq!(http.request_counts(ProviderId::Bilibili).requests, 1);
+    }
+
+    #[tokio::test]
+    async fn one_server_asking_for_silence_does_not_silence_direct_links() {
+        use std::io::{Read as _, Write as _};
+
+        let serve = |answer: &'static [u8]| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/", listener.local_addr().unwrap());
+            std::thread::spawn(move || {
+                for mut socket in listener.incoming().flatten() {
+                    let _ = socket.read(&mut [0; 2048]);
+                    let _ = socket.write_all(answer);
+                }
+            });
+            url
+        };
+        let busy = serve(
+            b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 300\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        let other = serve(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+        let http = Http::new(Duration::from_secs(5), 4, 16, true).unwrap();
+        let get = |url: &str| http.text(ProviderId::Direct, http.get(url));
+        assert!(matches!(get(&busy).await, Err(Error::RateLimited { .. })));
+        assert_eq!(get(&other).await.unwrap(), "ok");
     }
 
     #[tokio::test]
