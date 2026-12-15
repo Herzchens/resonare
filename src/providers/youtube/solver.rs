@@ -328,6 +328,9 @@ fn worker(jobs: Receiver<Job>) {
 #[derive(Debug, Default)]
 pub(super) struct JsEngine {
     jobs: OnceLock<Option<SyncSender<Job>>>,
+    /// Challenges sent to the JavaScript thread.
+    #[cfg(test)]
+    pub calls: std::sync::atomic::AtomicUsize,
 }
 
 impl JsEngine {
@@ -351,6 +354,8 @@ impl JsEngine {
         challenge: Challenge,
     ) -> Result<Solved, String> {
         let (reply, answer) = oneshot::channel();
+        #[cfg(test)]
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.sender()
             .ok_or("JavaScript thread could not start")?
             .try_send(Job {
@@ -366,12 +371,12 @@ impl JsEngine {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     /// Same shape as the real player: a URL class that transforms `n` in one
     /// of its prototype methods and a function that appends the signature.
-    const PLAYER: &str = concat!(
+    pub(in super::super) const PLAYER: &str = concat!(
         "var _yt_player={};(function(g){'use strict';var window=this;",
         "var Ur,Qa,cfg={signatureTimestamp:20788};",
         "Ur=function(u){this.m={};var q=u.split('?')[1]||'';",
