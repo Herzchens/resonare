@@ -1,3 +1,7 @@
 target/
 local_*/
 .idea/
+
+# Labeled pairs carry provider metadata; only the builder is committed.
+eval/recording_pairs.tsv
+__pycache__/
