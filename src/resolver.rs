@@ -305,6 +305,19 @@ impl Resonare {
         }
     }
 
+    /// Leaves `id` out of every operation for `pause`, as an open breaker
+    /// would, for a provider known to be failing before traffic shows it.
+    /// After the pause real traffic tries it again.
+    pub fn suspend(&self, id: ProviderId, pause: Duration, reason: &str) {
+        let until = Instant::now() + pause;
+        let mut health = self.health_map();
+        for operation in [Operation::Search, Operation::Catalog, Operation::Audio] {
+            let state = health.entry((id, operation)).or_default();
+            state.open_until = Some(until);
+            state.last_error = Some(reason.to_owned());
+        }
+    }
+
     fn is_available(&self, id: ProviderId, operation: Operation) -> bool {
         self.health_map()
             .get(&(id, operation))

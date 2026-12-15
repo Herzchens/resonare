@@ -499,3 +499,24 @@ async fn the_host_tuning_shapes_the_client_requests_use() {
         .unwrap();
     assert!(seen.join().unwrap().contains("user-agent: tuned-by-host"));
 }
+
+#[tokio::test]
+async fn a_suspended_provider_is_left_out_until_the_pause_ends() {
+    let youtube = Fake::new(YouTube, true, vec![track(YouTube, "a", "Song", "Artist")]);
+    let spotify = Fake::new(Spotify, false, vec![track(Spotify, "b", "Song", "Artist")]);
+    let r = resolver(vec![Arc::new(youtube), Arc::new(spotify)]);
+    r.suspend(YouTube, Duration::from_millis(200), "startup check failed");
+    for operation in [Operation::Search, Operation::Catalog, Operation::Audio] {
+        assert!(!r.is_available(YouTube, operation));
+        assert!(r.is_available(Spotify, operation));
+    }
+    let status = r.status().into_iter().find(|s| s.id == YouTube).unwrap();
+    assert_eq!(
+        status.health.last_error.as_deref(),
+        Some("startup check failed")
+    );
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    for operation in [Operation::Search, Operation::Catalog, Operation::Audio] {
+        assert!(r.is_available(YouTube, operation));
+    }
+}
