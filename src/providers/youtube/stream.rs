@@ -14,7 +14,7 @@ use super::player::{self, AudioFormat, Playability};
 use super::session::Shared;
 use super::solver::Challenge;
 use crate::error::{Error, Result};
-use crate::types::{Codec, Container, Delivery, MediaSource, ProviderId};
+use crate::types::{Codec, Container, Delivery, MediaSource, ProviderId, Rendition};
 
 /// Tried in order. VISIONOS needs no JavaScript; TV covers what it refuses.
 const CLIENTS: [&Profile; 3] = [&VISIONOS, &TV, &ANDROID_VR];
@@ -173,11 +173,64 @@ async fn attempt(
     let mut last = Failure::Delivery("no stream address".into());
     for format in formats.first().into_iter().chain(alternative) {
         match progressive(shared, provider, profile, format, ready_at).await {
-            Ok(source) => return Ok(source),
+            Ok(mut source) => {
+                source.lighter = lighter(shared, provider, format, &formats).await;
+                return Ok(source);
+            }
             Err(failure) => last = failure,
         }
     }
     Err(last)
+}
+
+/// The formats that differ from `chosen` only in being smaller.
+fn smaller<'a>(
+    chosen: &'a AudioFormat,
+    formats: &'a [AudioFormat],
+) -> impl Iterator<Item = (&'a AudioFormat, u32)> {
+    formats.iter().filter_map(move |f| {
+        let bitrate = f.bitrate?;
+        let same = (f.codec, f.container, f.original, f.drc)
+            == (chosen.codec, chosen.container, chosen.original, chosen.drc);
+        (same && bitrate < chosen.bitrate?).then_some((f, bitrate))
+    })
+}
+
+/// Addresses of the smaller formats. One with a signature of its own is left
+/// out: solving it would cost every track more than it could save a few.
+async fn lighter(
+    shared: &Shared,
+    provider: ProviderId,
+    chosen: &AudioFormat,
+    formats: &[AudioFormat],
+) -> Vec<Rendition> {
+    let mut found = Vec::new();
+    for (format, bitrate_bps) in smaller(chosen, formats) {
+        let (Some(url), None) = (&format.url, &format.cipher) else {
+            continue;
+        };
+        // All formats of a reply carry one throttling challenge, which the
+        // chosen format has just had solved.
+        if throttling(url) != chosen.url.as_deref().and_then(throttling) {
+            continue;
+        }
+        if let Ok(url) = shared.unlock(provider, Some(url), None).await {
+            found.push(Rendition {
+                url: url.into(),
+                bitrate_bps,
+                content_length: format.content_length,
+            });
+        }
+    }
+    found
+}
+
+/// The throttling challenge of a stream address.
+fn throttling(url: &str) -> Option<String> {
+    let url = Url::parse(url).ok()?;
+    let mut pairs = url.query_pairs();
+    let (_, value) = pairs.find(|(key, _)| key == "n")?;
+    Some(value.into_owned())
 }
 
 async fn progressive(
@@ -346,6 +399,40 @@ mod tests {
     use super::*;
 
     const PROVIDER: ProviderId = ProviderId::YouTube;
+
+    #[test]
+    fn only_smaller_formats_of_the_same_kind_are_lighter() {
+        let format = |itag, codec, bitrate, original| AudioFormat {
+            itag,
+            container: Container::WebM,
+            codec,
+            bitrate,
+            sample_rate: None,
+            content_length: None,
+            url: None,
+            cipher: None,
+            original,
+            drc: false,
+        };
+        let formats = [
+            format(251, Codec::Opus, Some(130_000), true),
+            format(250, Codec::Opus, Some(70_000), true),
+            format(249, Codec::Opus, Some(50_000), true),
+            format(1, Codec::Opus, None, true),
+            format(2, Codec::Vorbis, Some(60_000), true),
+            // A dub.
+            format(3, Codec::Opus, Some(60_000), false),
+        ];
+        let found: Vec<u64> = smaller(&formats[0], &formats)
+            .map(|(f, _)| f.itag)
+            .collect();
+        assert_eq!(found, [250, 249]);
+        assert_eq!(smaller(&formats[2], &formats).count(), 0);
+        assert_eq!(
+            throttling("https://r1.example.com/videoplayback?a=1&n=xyz").as_deref(),
+            Some("xyz")
+        );
+    }
 
     #[test]
     fn transient_causes_outrank_restrictions() {

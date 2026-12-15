@@ -73,7 +73,11 @@ async fn fetch_head(ctx: &ProviderContext, source: &MediaSource, bytes: u64) -> 
     ctx.http.read_body(response).await.unwrap()
 }
 
-async fn resolve_and_download(ctx: &ProviderContext, provider: &dyn Provider, id: &str) {
+async fn resolve_and_download(
+    ctx: &ProviderContext,
+    provider: &dyn Provider,
+    id: &str,
+) -> MediaSource {
     let track = TrackInfo::new(provider.id(), id, "https://www.youtube.com/", "live test");
     let started = Instant::now();
     let source = provider
@@ -103,6 +107,21 @@ async fn resolve_and_download(ctx: &ProviderContext, provider: &dyn Provider, id
     assert_eq!(body.len() as u64, want);
     // EBML header of a WebM file.
     assert_eq!(&body[..4], &[0x1a, 0x45, 0xdf, 0xa3]);
+    source
+}
+
+/// Downloads both ends of `source`: some addresses serve only the beginning.
+async fn download_ends(ctx: &ProviderContext, source: &MediaSource) {
+    let length = source.content_length.expect("content length");
+    let body = fetch_head(ctx, source, 1000).await;
+    assert_eq!(&body[..4], &[0x1a, 0x45, 0xdf, 0xa3]);
+    let mut request = ctx.http.get(&source.url);
+    for (name, value) in &source.headers {
+        request = request.header(name, value);
+    }
+    let request = request.header(RANGE, format!("bytes={}-{}", length - 1000, length - 1));
+    let response = ctx.http.send(source.provider, request).await.unwrap();
+    assert_eq!(ctx.http.read_body(response).await.unwrap().len(), 1000);
 }
 
 #[tokio::test]
@@ -223,10 +242,18 @@ async fn reads_single_items_and_radio() {
 async fn resolves_audio_and_downloads_bytes() {
     let ctx = context();
     let video = YouTube::new(&ctx);
+    let mut lighter = 0;
     // A short upload, a long-standing music video and a track item.
     for id in ["jNQXAC9IVRw", "dQw4w9WgXcQ", "by4SYYWlhEs"] {
-        resolve_and_download(&ctx, &video, id).await;
+        let source = resolve_and_download(&ctx, &video, id).await;
+        // What a player at 64 kbit/s fetches instead. The client that signs
+        // every address, the fallback when the first one is refused, has none.
+        if let Some(light) = source.within(73_600) {
+            download_ends(&ctx, &light).await;
+            lighter += 1;
+        }
     }
+    assert!(lighter > 0, "no lighter rendition of any item");
 }
 
 /// "Made for kids" items are refused by the JavaScript-free client, so this
