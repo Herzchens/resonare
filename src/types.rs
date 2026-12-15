@@ -65,6 +65,12 @@ impl ProviderId {
         }
     }
 
+    /// Whether one service answers for all of it. Direct links lead to any
+    /// server, and one that fails or is busy says nothing about the next.
+    pub(crate) const fn is_one_service(self) -> bool {
+        !matches!(self, Self::Direct)
+    }
+
     pub const fn display_name(self) -> &'static str {
         match self {
             Self::YouTube => "YouTube",

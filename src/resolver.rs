@@ -285,7 +285,7 @@ impl Resonare {
                 state.failures += 1;
                 state.consecutive_failures += 1;
                 state.last_error = Some(error.to_string());
-                if state.consecutive_failures >= BREAKER_THRESHOLD {
+                if state.consecutive_failures >= BREAKER_THRESHOLD && id.is_one_service() {
                     let doublings = (state.consecutive_failures - BREAKER_THRESHOLD).min(4);
                     let pause = match error {
                         Error::RateLimited {
