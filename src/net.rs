@@ -112,13 +112,34 @@ impl Resolve for PublicResolver {
     }
 }
 
-/// Install the aws-lc-rs TLS provider, which offers post-quantum key exchange,
-/// unless the host already installed one.
+/// Install the TLS provider unless the host already installed one: Graviola
+/// where the CPU has the features it needs, otherwise aws-lc-rs. Both offer
+/// post-quantum key exchange.
 pub fn ensure_crypto_provider() {
     if rustls::crypto::CryptoProvider::get_default().is_none() {
         // A concurrent install is fine; either way a provider exists.
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let _ = crypto_provider(graviola_supported()).install_default();
     }
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn graviola_supported() -> bool {
+    graviola::util::is_cpu_supported()
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn graviola_supported() -> bool {
+    false
+}
+
+fn crypto_provider(graviola: bool) -> rustls::crypto::CryptoProvider {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    if graviola {
+        return rustls_graviola::default_provider();
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let _ = graviola;
+    rustls::crypto::aws_lc_rs::default_provider()
 }
 
 /// Builds a guarded client. Used by Resonare and by hosts that fetch media.
@@ -394,13 +415,19 @@ impl Http {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn the_provider_offers_post_quantum_key_exchange() {
-        let groups = rustls::crypto::aws_lc_rs::default_provider().kx_groups;
-        assert!(
-            groups
-                .iter()
-                .any(|g| g.name() == rustls::NamedGroup::X25519MLKEM768)
-        );
+    fn both_providers_prefer_post_quantum_key_exchange() {
+        for graviola in [true, false] {
+            let groups = crypto_provider(graviola).kx_groups;
+            assert_eq!(groups[0].name(), rustls::NamedGroup::X25519MLKEM768);
+        }
+    }
+
+    #[test]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    fn graviola_is_chosen_only_when_the_cpu_supports_it() {
+        let chosen = |graviola| format!("{:?}", crypto_provider(graviola).secure_random);
+        assert!(chosen(true).contains("RngProvider"), "{}", chosen(true));
+        assert!(!chosen(false).contains("RngProvider"), "{}", chosen(false));
     }
 
     use super::*;

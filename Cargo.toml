@@ -59,6 +59,12 @@ rquickjs = { version = "0.15", optional = true }
 base64 = { version = "0.23", default-features = false, features = ["std"], optional = true }
 yaml-rust2 = { version = "0.13", default-features = false, optional = true }
 
+# Graviola is the preferred TLS provider where the CPU has its required
+# features; aws-lc-rs stays as the fallback.
+[target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dependencies]
+graviola = "0.4.6"
+rustls-graviola = "0.4.6"
+
 [dev-dependencies]
 tokio = { version = "1.54", features = ["full", "test-util"] }
 
