@@ -262,6 +262,24 @@ pub enum Codec {
     Unknown,
 }
 
+/// The same audio as a [`MediaSource`], encoded smaller.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Rendition {
+    /// As short lived and as secret as [`MediaSource::url`].
+    pub url: String,
+    pub bitrate_bps: u32,
+    pub content_length: Option<u64>,
+}
+
+impl fmt::Debug for Rendition {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Rendition")
+            .field("bitrate_bps", &self.bitrate_bps)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Everything required to fetch one audio stream.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -281,6 +299,10 @@ pub struct MediaSource {
     pub seekable: bool,
     /// Set when the provider only offers a short preview of the recording.
     pub preview: bool,
+    /// Smaller renditions in the same codec and container, from the same host
+    /// and with the same headers. Unlike `url` they have not been tried.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lighter: Vec<Rendition>,
 }
 
 impl MediaSource {
@@ -298,7 +320,25 @@ impl MediaSource {
             content_length: None,
             seekable: true,
             preview: false,
+            lighter: Vec::new(),
         }
+    }
+
+    /// The best of the lighter renditions within `max_bps`, as a source of its
+    /// own; `None` when this one fits already or none of them does.
+    pub fn within(&self, max_bps: u32) -> Option<Self> {
+        if self.bitrate_bps? <= max_bps {
+            return None;
+        }
+        let fitting = self.lighter.iter().filter(|r| r.bitrate_bps <= max_bps);
+        let best = fitting.max_by_key(|r| r.bitrate_bps)?;
+        Some(Self {
+            url: best.url.clone(),
+            bitrate_bps: Some(best.bitrate_bps),
+            content_length: best.content_length,
+            lighter: Vec::new(),
+            ..self.clone()
+        })
     }
 
     /// True when the source expires within `margin` from now.
@@ -347,5 +387,33 @@ mod tests {
         let source =
             MediaSource::progressive(ProviderId::YouTube, "https://cdn.example.com/a?sig=SECRET");
         assert!(!format!("{source:?}").contains("SECRET"));
+    }
+
+    #[test]
+    fn the_best_rendition_within_a_limit_is_found() {
+        let mut source = MediaSource::progressive(ProviderId::YouTube, "https://example.com/130");
+        source.bitrate_bps = Some(130_000);
+        source.content_length = Some(130);
+        source.lighter = [70_000, 50_000]
+            .map(|bitrate_bps| Rendition {
+                url: format!("https://example.com/{bitrate_bps}?sig=SECRET"),
+                bitrate_bps,
+                content_length: Some(bitrate_bps.into()),
+            })
+            .into();
+        assert!(!format!("{:?}", source.lighter).contains("SECRET"));
+
+        assert_eq!(source.within(130_000), None);
+        assert_eq!(source.within(40_000), None);
+        for (limit, expected) in [(129_999, 70_000), (70_000, 70_000), (69_999, 50_000)] {
+            let found = source.within(limit).unwrap();
+            assert_eq!(found.bitrate_bps, Some(expected));
+            assert_eq!(found.content_length, Some(expected.into()));
+            assert!(found.url.contains(&expected.to_string()));
+            assert!(found.lighter.is_empty());
+        }
+        // Nothing can be said about a source of unknown bitrate.
+        source.bitrate_bps = None;
+        assert_eq!(source.within(1), None);
     }
 }
