@@ -11,6 +11,26 @@ struct Fake {
     fail_search: bool,
     fail_audio: bool,
     audio_calls: AtomicUsize,
+    search_delay: Duration,
+    audio_delay: Duration,
+    /// Audio resolutions started and not yet finished or dropped.
+    audio_live: Arc<AtomicUsize>,
+}
+
+/// Counts a running call until it finishes or is dropped.
+struct Live(Arc<AtomicUsize>);
+
+impl Live {
+    fn new(count: &Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(Arc::clone(count))
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl Fake {
@@ -22,7 +42,16 @@ impl Fake {
             fail_search: false,
             fail_audio: false,
             audio_calls: AtomicUsize::new(0),
+            search_delay: Duration::ZERO,
+            audio_delay: Duration::ZERO,
+            audio_live: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    fn slow(mut self, search: u64, audio: u64) -> Self {
+        self.search_delay = Duration::from_millis(search);
+        self.audio_delay = Duration::from_millis(audio);
+        self
     }
 }
 
@@ -43,6 +72,7 @@ impl Provider for Fake {
             .then(|| Link::new(EntityKind::Track, url.path().trim_start_matches('/')))
     }
     async fn search(&self, _: &SearchRequest) -> Result<Vec<SearchHit>> {
+        tokio::time::sleep(self.search_delay).await;
         if self.fail_search {
             return Err(Error::Timeout);
         }
@@ -57,6 +87,8 @@ impl Provider for Fake {
     }
     async fn resolve_audio(&self, track: &TrackInfo) -> Result<MediaSource> {
         self.audio_calls.fetch_add(1, Ordering::SeqCst);
+        let _live = Live::new(&self.audio_live);
+        tokio::time::sleep(self.audio_delay).await;
         if self.fail_audio {
             return Err(Error::Timeout);
         }
@@ -309,4 +341,131 @@ async fn empty_searches_do_not_open_a_breaker_and_audio_faults_do_not_stop_searc
     assert!(state(Spotify).is_available());
     assert!(!r.is_available(YouTube, Operation::Audio));
     assert!(r.is_available(YouTube, Operation::Search));
+}
+
+use ProviderId::{SoundCloud, YouTubeMusic};
+
+fn fallback(providers: Vec<Arc<Fake>>, order: Vec<ProviderId>) -> Resonare {
+    let mut all: Vec<Arc<dyn Provider>> = vec![Arc::new(Fake::new(Spotify, false, vec![]))];
+    all.extend(providers.into_iter().map(|p| p as Arc<dyn Provider>));
+    let config = ResonareConfig {
+        search_order: all.iter().map(|p| p.id()).collect(),
+        audio_order: order,
+        ..ResonareConfig::default()
+    };
+    Resonare::with_providers(config, all).unwrap()
+}
+
+fn untimed(provider: ProviderId, id: &str) -> TrackInfo {
+    let mut t = track(provider, id, "Song", "Artist");
+    t.duration = None;
+    t
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_first_verified_playable_lane_wins_and_the_others_are_dropped() {
+    let first = Arc::new(
+        Fake::new(
+            YouTubeMusic,
+            true,
+            vec![track(YouTubeMusic, "m", "Song", "Artist")],
+        )
+        .slow(100, 5_000),
+    );
+    let second = Arc::new(
+        Fake::new(YouTube, true, vec![track(YouTube, "y", "Song", "Artist")]).slow(300, 200),
+    );
+    let r = fallback(
+        vec![first.clone(), second.clone()],
+        vec![YouTubeMusic, YouTube],
+    );
+    let wanted = track(Spotify, "s", "Song", "Artist");
+
+    let start = tokio::time::Instant::now();
+    let audio = r
+        .resolve_audio(&wanted, MatchMode::Exact, &[])
+        .await
+        .unwrap();
+
+    assert_eq!(audio.track.provider, YouTube);
+    assert_eq!(start.elapsed(), Duration::from_millis(500));
+    // The slower lane was cancelled, not left running, and not held against it.
+    assert_eq!(first.audio_live.load(Ordering::SeqCst), 0);
+    assert!(r.is_available(YouTubeMusic, Operation::Audio));
+    assert!(r.is_available(YouTubeMusic, Operation::Search));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_verified_match_beats_an_earlier_uncertain_one() {
+    let unsure = Arc::new(Fake::new(
+        YouTubeMusic,
+        true,
+        vec![untimed(YouTubeMusic, "m")],
+    ));
+    let sure = Arc::new(
+        Fake::new(YouTube, true, vec![track(YouTube, "y", "Song", "Artist")]).slow(400, 400),
+    );
+    let r = fallback(vec![unsure, sure], vec![YouTubeMusic, YouTube]);
+    let wanted = track(Spotify, "s", "Song", "Artist");
+
+    let audio = r
+        .resolve_audio(&wanted, MatchMode::Best, &[])
+        .await
+        .unwrap();
+    assert_eq!(audio.track.id, "y");
+
+    // With nothing verified, the uncertain one is still taken in best mode.
+    let unsure = Arc::new(Fake::new(
+        YouTubeMusic,
+        true,
+        vec![untimed(YouTubeMusic, "m")],
+    ));
+    let none = Arc::new(Fake::new(YouTube, true, vec![]).slow(400, 0));
+    let r = fallback(vec![unsure, none], vec![YouTubeMusic, YouTube]);
+    let audio = r
+        .resolve_audio(&wanted, MatchMode::Best, &[])
+        .await
+        .unwrap();
+    assert_eq!(audio.track.id, "m");
+}
+
+#[tokio::test(start_paused = true)]
+async fn searches_run_together() {
+    let lanes: Vec<Arc<Fake>> = [YouTubeMusic, YouTube, SoundCloud]
+        .into_iter()
+        .map(|id| Arc::new(Fake::new(id, true, vec![]).slow(1_000, 0)))
+        .collect();
+    let mut last = Fake::new(
+        SoundCloud,
+        true,
+        vec![track(SoundCloud, "c", "Song", "Artist")],
+    );
+    last.search_delay = Duration::from_millis(1_000);
+    let lanes = vec![lanes[0].clone(), lanes[1].clone(), Arc::new(last)];
+    let r = fallback(lanes, vec![YouTubeMusic, YouTube, SoundCloud]);
+    let wanted = track(Spotify, "s", "Song", "Artist");
+
+    let start = tokio::time::Instant::now();
+    let audio = r
+        .resolve_audio(&wanted, MatchMode::Exact, &[])
+        .await
+        .unwrap();
+    assert_eq!(audio.track.provider, SoundCloud);
+    assert_eq!(start.elapsed(), Duration::from_millis(1_000));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_hung_fallback_ends_at_its_deadline_and_cancels_everything() {
+    let hung = Arc::new(
+        Fake::new(YouTube, true, vec![track(YouTube, "y", "Song", "Artist")]).slow(0, 10_000_000),
+    );
+    let r = fallback(vec![hung.clone()], vec![YouTube]);
+    let wanted = track(Spotify, "s", "Song", "Artist");
+
+    let start = tokio::time::Instant::now();
+    let result = r.resolve_audio(&wanted, MatchMode::Exact, &[]).await;
+    assert!(result.is_err());
+    assert_eq!(start.elapsed(), FALLBACK_DEADLINE);
+    assert_eq!(hung.audio_live.load(Ordering::SeqCst), 0);
+    assert!(r.is_available(YouTube, Operation::Audio));
 }
