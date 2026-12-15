@@ -18,7 +18,7 @@ pub mod providers;
 pub mod resolver;
 pub mod types;
 
-pub use config::ResonareConfig;
+pub use config::{ClientTuning, ResonareConfig};
 pub use error::{Error, Result};
 pub use matching::{MatchMode, Verdict};
 pub use provider::{Capabilities, Provider};

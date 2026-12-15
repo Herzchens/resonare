@@ -469,3 +469,33 @@ async fn a_hung_fallback_ends_at_its_deadline_and_cancels_everything() {
     assert_eq!(hung.audio_live.load(Ordering::SeqCst), 0);
     assert!(r.is_available(YouTube, Operation::Audio));
 }
+
+#[tokio::test]
+async fn the_host_tuning_shapes_the_client_requests_use() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let seen = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let mut request = [0; 4096];
+        let read = socket.read(&mut request).unwrap();
+        let _ = socket.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
+        String::from_utf8_lossy(&request[..read]).to_lowercase()
+    });
+    let config = ResonareConfig {
+        allow_private_networks: true,
+        client_tuning: Some(ClientTuning::new(|builder| {
+            builder.user_agent("tuned-by-host")
+        })),
+        ..ResonareConfig::default()
+    };
+    let resolver = Resonare::with_providers(config, Vec::new()).unwrap();
+    resolver
+        .http()
+        .client()
+        .get(format!("http://{address}/"))
+        .send()
+        .await
+        .unwrap();
+    assert!(seen.join().unwrap().contains("user-agent: tuned-by-host"));
+}

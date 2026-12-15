@@ -1,3 +1,5 @@
+use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -113,6 +115,35 @@ pub struct ResonareConfig {
     /// Permit loopback and private networks. Only for tests.
     #[serde(skip)]
     pub allow_private_networks: bool,
+    /// Host settings for the HTTP client, applied after the URL guard.
+    #[serde(skip)]
+    pub client_tuning: Option<ClientTuning>,
+}
+
+/// Adjusts the HTTP client builder for settings Resonare leaves alone, such
+/// as buffer sizes. It runs after the redirect policy, DNS resolver and proxy
+/// settings that keep requests on public addresses, and must not replace them.
+#[derive(Clone)]
+pub struct ClientTuning(
+    Arc<dyn Fn(reqwest::ClientBuilder) -> reqwest::ClientBuilder + Send + Sync>,
+);
+
+impl ClientTuning {
+    pub fn new(
+        tune: impl Fn(reqwest::ClientBuilder) -> reqwest::ClientBuilder + Send + Sync + 'static,
+    ) -> Self {
+        Self(Arc::new(tune))
+    }
+
+    pub(crate) fn apply(&self, builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+        (self.0)(builder)
+    }
+}
+
+impl fmt::Debug for ClientTuning {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ClientTuning")
+    }
 }
 
 impl Default for ResonareConfig {
@@ -152,6 +183,7 @@ impl Default for ResonareConfig {
             max_collection_tracks: 500,
             max_response_bytes: 8 * 1024 * 1024,
             allow_private_networks: false,
+            client_tuning: None,
         }
     }
 }

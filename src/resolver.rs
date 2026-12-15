@@ -10,6 +10,8 @@ use futures_util::stream::{FuturesUnordered, StreamExt};
 use url::Url;
 
 use crate::cache::Bounded;
+#[cfg(test)]
+use crate::config::ClientTuning;
 use crate::config::ResonareConfig;
 use crate::error::{Error, Result};
 use crate::matching::{self, MatchMode, Query, Verdict};
@@ -189,11 +191,12 @@ impl Resonare {
     }
 
     fn http_for(config: &ResonareConfig) -> Result<Http> {
-        Http::new(
+        Http::tuned(
             config.request_timeout(),
             config.max_concurrent_requests,
             config.max_response_bytes,
             config.allow_private_networks,
+            config.client_tuning.as_ref(),
         )
     }
 
