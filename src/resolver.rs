@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use futures_util::future::join_all;
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use url::Url;
 
 use crate::cache::Bounded;
@@ -22,6 +23,9 @@ use crate::types::{Collection, EntityKind, MediaSource, ProviderId, TrackInfo};
 const SEARCH_FAN_OUT: usize = 3;
 const SEARCH_LIMIT: usize = 8;
 const FALLBACK_CANDIDATES: usize = 3;
+/// The whole fallback ends by then, losers included. It equals the longest a
+/// single YouTube stream check may take, so no lane is cut before one check.
+const FALLBACK_DEADLINE: Duration = Duration::from_secs(45);
 const BREAKER_THRESHOLD: u32 = 3;
 const BREAKER_BASE: Duration = Duration::from_secs(30);
 const BREAKER_MAX: Duration = Duration::from_secs(300);
@@ -725,65 +729,123 @@ impl Resonare {
             limit: SEARCH_LIMIT,
             language: track.language.clone(),
         };
-        let order = self.inner.config.audio_order.clone();
-        for id in order {
-            if id == track.provider
-                || exclude.contains(&id)
-                || !self.is_available(id, Operation::Search)
-                || !self.is_available(id, Operation::Audio)
-            {
-                continue;
-            }
-            let Ok(provider) = self.provider(id) else {
-                continue;
-            };
-            let capabilities = provider.capabilities();
-            if !capabilities.search || !capabilities.audio {
-                continue;
-            }
-            let Ok(hits) = self.search_one(provider, &request).await else {
-                continue;
-            };
-            let mut candidates: Vec<(TrackInfo, matching::Assessment)> = hits
-                .into_iter()
-                .filter_map(SearchHit::into_track)
-                .map(|c| {
-                    let assessment = matching::verify(track, &c);
-                    (c, assessment)
-                })
-                .filter(|(_, a)| match a.verdict {
-                    Verdict::Same => true,
-                    Verdict::Uncertain => mode == MatchMode::Best,
-                    Verdict::Different => false,
-                })
-                .collect();
-            candidates.sort_by(|a, b| {
-                let rank = |v: Verdict| u8::from(v != Verdict::Same);
-                rank(a.1.verdict)
-                    .cmp(&rank(b.1.verdict))
-                    .then(b.0.official.cmp(&a.0.official))
-                    .then(b.1.score.total_cmp(&a.1.score))
-            });
-            for (candidate, _) in candidates.into_iter().take(FALLBACK_CANDIDATES) {
-                match self.audio_from(&candidate).await {
-                    Ok(source) => {
-                        return Ok(AudioResolution {
-                            source,
-                            track: candidate,
-                            substituted: true,
-                        });
+        let eligible: Vec<(ProviderId, &Arc<dyn Provider>)> = self
+            .inner
+            .config
+            .audio_order
+            .iter()
+            .copied()
+            .filter(|&id| {
+                id != track.provider
+                    && !exclude.contains(&id)
+                    && self.is_available(id, Operation::Search)
+                    && self.is_available(id, Operation::Audio)
+            })
+            .filter_map(|id| self.provider(id).ok().map(|p| (id, p)))
+            .filter(|(_, p)| {
+                let capabilities = p.capabilities();
+                capabilities.search && capabilities.audio
+            })
+            .collect();
+
+        // Every eligible provider searches, checks and validates at once. The
+        // first verified recording that plays wins and the rest are dropped:
+        // their requests close and their permits return, and a cancelled call
+        // never counts against a provider. An uncertain match (best mode only)
+        // waits for the others, so it never beats a verified one, and among
+        // uncertain ones the configured order decides.
+        let mut lanes: FuturesUnordered<_> = eligible
+            .into_iter()
+            .enumerate()
+            .map(|(rank, (id, provider))| {
+                let request = &request;
+                async move {
+                    (
+                        rank,
+                        self.fallback_lane(id, provider, track, mode, request).await,
+                    )
+                }
+            })
+            .collect();
+        let deadline = tokio::time::sleep(FALLBACK_DEADLINE);
+        tokio::pin!(deadline);
+        let mut uncertain: Option<(usize, AudioResolution)> = None;
+        loop {
+            tokio::select! {
+                lane = lanes.next() => match lane {
+                    Some((_, Some((found, Verdict::Same)))) => return Ok(found),
+                    Some((rank, Some((found, _)))) => {
+                        if uncertain.as_ref().is_none_or(|(held, _)| rank < *held) {
+                            uncertain = Some((rank, found));
+                        }
                     }
-                    Err(error) => {
-                        tracing::debug!(provider = id.key(), %error, "fallback candidate failed");
-                    }
+                    Some((_, None)) => {}
+                    None => break,
+                },
+                () = &mut deadline => {
+                    tracing::debug!(track = %track.id, "fallback deadline reached");
+                    break;
                 }
             }
+        }
+        drop(lanes);
+        if let Some((_, found)) = uncertain {
+            return Ok(found);
         }
         // Keep the informative cause when the original could have played.
         Err(match original {
             Error::Unsupported(_) => Error::NoVerifiedMatch,
             other => other,
         })
+    }
+
+    /// One provider's part of a fallback: its verified candidates in order of
+    /// confidence, and the first of them that plays.
+    async fn fallback_lane(
+        &self,
+        id: ProviderId,
+        provider: &Arc<dyn Provider>,
+        track: &TrackInfo,
+        mode: MatchMode,
+        request: &SearchRequest,
+    ) -> Option<(AudioResolution, Verdict)> {
+        let hits = self.search_one(provider, request).await.ok()?;
+        let mut candidates: Vec<(TrackInfo, matching::Assessment)> = hits
+            .into_iter()
+            .filter_map(SearchHit::into_track)
+            .map(|c| {
+                let assessment = matching::verify(track, &c);
+                (c, assessment)
+            })
+            .filter(|(_, a)| match a.verdict {
+                Verdict::Same => true,
+                Verdict::Uncertain => mode == MatchMode::Best,
+                Verdict::Different => false,
+            })
+            .collect();
+        candidates.sort_by(|a, b| {
+            let rank = |v: Verdict| u8::from(v != Verdict::Same);
+            rank(a.1.verdict)
+                .cmp(&rank(b.1.verdict))
+                .then(b.0.official.cmp(&a.0.official))
+                .then(b.1.score.total_cmp(&a.1.score))
+        });
+        for (candidate, assessment) in candidates.into_iter().take(FALLBACK_CANDIDATES) {
+            match self.audio_from(&candidate).await {
+                Ok(source) => {
+                    let found = AudioResolution {
+                        source,
+                        track: candidate,
+                        substituted: true,
+                    };
+                    return Some((found, assessment.verdict));
+                }
+                Err(error) => {
+                    tracing::debug!(provider = id.key(), %error, "fallback candidate failed");
+                }
+            }
+        }
+        None
     }
 
     /// Provider-native continuation of a seed track.
