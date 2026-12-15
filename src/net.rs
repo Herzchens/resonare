@@ -171,8 +171,22 @@ impl Http {
         max_body: usize,
         allow_private: bool,
     ) -> Result<Self> {
+        Self::tuned(timeout, max_concurrent, max_body, allow_private, None)
+    }
+
+    pub(crate) fn tuned(
+        timeout: Duration,
+        max_concurrent: usize,
+        max_body: usize,
+        allow_private: bool,
+        tuning: Option<&crate::config::ClientTuning>,
+    ) -> Result<Self> {
+        let mut builder = guarded_client_builder(allow_private);
+        if let Some(tuning) = tuning {
+            builder = tuning.apply(builder);
+        }
         Ok(Self {
-            client: guarded_client_builder(allow_private).build()?,
+            client: builder.build()?,
             permits: Arc::new(Semaphore::new(max_concurrent.max(1))),
             traffic: Arc::default(),
             limiter: Arc::default(),
