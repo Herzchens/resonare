@@ -9,8 +9,8 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
-use std::sync::{Arc, OnceLock};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use rquickjs::context::EvalOptions;
@@ -25,7 +25,10 @@ const LOAD_BUDGET: Duration = Duration::from_secs(20);
 const CALL_BUDGET: Duration = Duration::from_secs(5);
 /// The evaluated player is dropped after this long without work. Building it
 /// again takes well under a second.
+#[cfg(not(test))]
 const IDLE_RELEASE: Duration = Duration::from_secs(60);
+#[cfg(test)]
+const IDLE_RELEASE: Duration = Duration::from_millis(100);
 const QUEUE_DEPTH: usize = 32;
 const EXPORT: &str = "__resonare_url";
 
@@ -278,23 +281,16 @@ struct Job {
     reply: oneshot::Sender<Result<Solved, String>>,
 }
 
+/// Runs challenges until it has been idle for `IDLE_RELEASE`, then ends. The
+/// thread ends rather than only dropping its player because glibc keeps the
+/// freed heap of a live thread: an evaluated player is about 30 MiB of RSS
+/// that comes back only when its thread exits.
 fn worker(jobs: Receiver<Job>) {
     let mut loaded: Option<Loaded> = None;
     loop {
-        let job = if loaded.is_some() {
-            match jobs.recv_timeout(IDLE_RELEASE) {
-                Ok(job) => job,
-                Err(RecvTimeoutError::Timeout) => {
-                    loaded = None;
-                    continue;
-                }
-                Err(RecvTimeoutError::Disconnected) => return,
-            }
-        } else {
-            match jobs.recv() {
-                Ok(job) => job,
-                Err(_) => return,
-            }
+        let job = match jobs.recv_timeout(IDLE_RELEASE) {
+            Ok(job) => job,
+            Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => return,
         };
         // The caller gave up while the job was queued.
         if job.reply.is_closed() {
@@ -323,29 +319,49 @@ fn worker(jobs: Receiver<Job>) {
     }
 }
 
-/// One dedicated JavaScript thread holding at most one evaluated player.
-/// Nothing is allocated until the first challenge.
+/// One JavaScript thread holding at most one evaluated player, started on the
+/// first challenge and again on the first one after it ended.
 #[derive(Debug, Default)]
 pub(super) struct JsEngine {
-    jobs: OnceLock<Option<SyncSender<Job>>>,
+    jobs: Mutex<Option<Arc<SyncSender<Job>>>>,
     /// Challenges sent to the JavaScript thread.
     #[cfg(test)]
     pub calls: std::sync::atomic::AtomicUsize,
+    /// JavaScript threads started.
+    #[cfg(test)]
+    pub threads: std::sync::atomic::AtomicUsize,
 }
 
 impl JsEngine {
-    fn sender(&self) -> Option<&SyncSender<Job>> {
-        self.jobs
-            .get_or_init(|| {
-                let (tx, rx) = mpsc::sync_channel(QUEUE_DEPTH);
-                std::thread::Builder::new()
-                    .name("resonare-yt-js".into())
-                    .stack_size(THREAD_STACK)
-                    .spawn(move || worker(rx))
-                    .ok()
-                    .map(|_| tx)
-            })
+    fn sender(&self) -> Result<Arc<SyncSender<Job>>, String> {
+        let mut jobs = self.jobs.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(sender) = jobs.as_ref() {
+            return Ok(Arc::clone(sender));
+        }
+        let (tx, rx) = mpsc::sync_channel(QUEUE_DEPTH);
+        std::thread::Builder::new()
+            .name("resonare-yt-js".into())
+            .stack_size(THREAD_STACK)
+            .spawn(move || worker(rx))
+            .map_err(|_| "JavaScript thread could not start".to_owned())?;
+        #[cfg(test)]
+        self.threads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let tx = Arc::new(tx);
+        *jobs = Some(Arc::clone(&tx));
+        Ok(tx)
+    }
+
+    /// The thread behind `sender` has ended; the next challenge starts another.
+    fn ended(&self, sender: &Arc<SyncSender<Job>>) {
+        let mut jobs = self.jobs.lock().unwrap_or_else(PoisonError::into_inner);
+        // Another caller may already have started the next thread.
+        if jobs
             .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, sender))
+        {
+            *jobs = None;
+        }
     }
 
     pub async fn solve(
@@ -353,20 +369,32 @@ impl JsEngine {
         script: Arc<PlayerScript>,
         challenge: Challenge,
     ) -> Result<Solved, String> {
-        let (reply, answer) = oneshot::channel();
         #[cfg(test)]
         self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        self.sender()
-            .ok_or("JavaScript thread could not start")?
-            .try_send(Job {
-                script,
-                challenge,
+        // The thread may end between the check and the send, or with this job
+        // still queued; either way the job never ran, so it goes to a new one.
+        for _ in 0..2 {
+            let sender = self.sender()?;
+            let (reply, answer) = oneshot::channel();
+            let job = Job {
+                script: script.clone(),
+                challenge: challenge.clone(),
                 reply,
-            })
-            .map_err(|_| "JavaScript solver is overloaded")?;
-        answer
-            .await
-            .map_err(|_| "JavaScript solver stopped".to_owned())?
+            };
+            match sender.try_send(job) {
+                Ok(()) => {}
+                Err(TrySendError::Full(_)) => return Err("JavaScript solver is overloaded".into()),
+                Err(TrySendError::Disconnected(_)) => {
+                    self.ended(&sender);
+                    continue;
+                }
+            }
+            match answer.await {
+                Ok(result) => return result,
+                Err(_) => self.ended(&sender),
+            }
+        }
+        Err("JavaScript solver stopped".into())
     }
 }
 
@@ -443,6 +471,24 @@ pub(super) mod tests {
             .unwrap();
         assert_eq!(only_n.signature, None);
         assert_eq!(only_n.n.as_deref(), Some("ba_x"));
+
+        // Idle, the thread ends, and with it the memory of its player; glibc
+        // keeps a thread's freed heap until the thread exits. The next
+        // challenge starts a new one.
+        assert_eq!(engine.threads.load(std::sync::atomic::Ordering::SeqCst), 1);
+        tokio::time::sleep(IDLE_RELEASE * 5).await;
+        let again = engine
+            .solve(
+                Arc::new(prepare("abc", PLAYER).unwrap()),
+                Challenge {
+                    signature: None,
+                    n: Some("ab".into()),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(again.n.as_deref(), Some("ba_x"));
+        assert_eq!(engine.threads.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
