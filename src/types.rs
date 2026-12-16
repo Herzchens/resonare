@@ -19,6 +19,7 @@ pub enum ProviderId {
     NicoNico,
     Audius,
     Jamendo,
+    Bandcamp,
     InternetArchive,
     GoogleDrive,
     /// Direct audio URLs and chat attachments.
@@ -26,7 +27,7 @@ pub enum ProviderId {
 }
 
 impl ProviderId {
-    pub const ALL: [ProviderId; 15] = [
+    pub const ALL: [ProviderId; 16] = [
         Self::YouTube,
         Self::YouTubeMusic,
         Self::Spotify,
@@ -39,6 +40,7 @@ impl ProviderId {
         Self::NicoNico,
         Self::Audius,
         Self::Jamendo,
+        Self::Bandcamp,
         Self::InternetArchive,
         Self::GoogleDrive,
         Self::Direct,
@@ -59,6 +61,7 @@ impl ProviderId {
             Self::NicoNico => "niconico",
             Self::Audius => "audius",
             Self::Jamendo => "jamendo",
+            Self::Bandcamp => "bandcamp",
             Self::InternetArchive => "archive",
             Self::GoogleDrive => "gdrive",
             Self::Direct => "direct",
@@ -85,6 +88,7 @@ impl ProviderId {
             Self::NicoNico => "NicoNico",
             Self::Audius => "Audius",
             Self::Jamendo => "Jamendo",
+            Self::Bandcamp => "Bandcamp",
             Self::InternetArchive => "Internet Archive",
             Self::GoogleDrive => "Google Drive",
             Self::Direct => "Direct link",
@@ -116,6 +120,7 @@ impl FromStr for ProviderId {
             "niconico" | "nico" => Self::NicoNico,
             "audius" => Self::Audius,
             "jamendo" => Self::Jamendo,
+            "bandcamp" | "bc" => Self::Bandcamp,
             "archive" | "internetarchive" | "ia" => Self::InternetArchive,
             "gdrive" | "googledrive" => Self::GoogleDrive,
             "direct" | "url" => Self::Direct,

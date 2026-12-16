@@ -161,6 +161,7 @@ impl Default for ResonareConfig {
                 P::Bilibili,
                 P::NicoNico,
                 P::Audius,
+                P::Bandcamp,
                 P::InternetArchive,
                 P::GoogleDrive,
                 P::Direct,
