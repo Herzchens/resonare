@@ -19,7 +19,9 @@ use crate::providers::ProviderContext;
 use crate::types::{Codec, Collection, Container, EntityKind, MediaSource, ProviderId, TrackInfo};
 
 const ID: ProviderId = ProviderId::NetEase;
-const API: &str = "https://music.163.com/api";
+/// The host of the apps. It answers from near the caller, where the host of the
+/// site may not answer at all.
+const API: &str = "https://interface.music.163.com/api";
 const SITE: &str = "https://music.163.com/";
 const AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0 Safari/537.36";
 const BATCH: usize = 200;
