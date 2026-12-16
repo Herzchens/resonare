@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use super::engine::{Candidate, Payload, SearchQuery, Source};
 use super::parse::{self, ParseError, Parsed};
 use super::{FailureKind, LyricsFormat, LyricsProvider};
+use crate::html::unescape;
 use crate::net::Http;
 use crate::types::{ProviderId, TrackInfo};
 
@@ -68,51 +69,6 @@ fn parse_failure(error: ParseError) -> FailureKind {
         ParseError::TooLarge => FailureKind::TooLarge,
         ParseError::Malformed => FailureKind::Parse(error.reason().into()),
     }
-}
-
-/// Decodes the entities some catalogs leave in titles and lyrics.
-fn unescape(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(at) = rest.find('&') {
-        out.push_str(&rest[..at]);
-        rest = &rest[at..];
-        let decoded = rest
-            .bytes()
-            .take(12)
-            .position(|b| b == b';')
-            .and_then(|end| {
-                let c = match &rest[1..end] {
-                    "amp" => '&',
-                    "lt" => '<',
-                    "gt" => '>',
-                    "quot" => '"',
-                    "apos" => '\'',
-                    "nbsp" => ' ',
-                    number => {
-                        let number = number.strip_prefix('#')?;
-                        let code = match number.strip_prefix(['x', 'X']) {
-                            Some(hex) => u32::from_str_radix(hex, 16).ok()?,
-                            None => number.parse().ok()?,
-                        };
-                        char::from_u32(code)?
-                    }
-                };
-                Some((c, end + 1))
-            });
-        match decoded {
-            Some((c, used)) => {
-                out.push(c);
-                rest = &rest[used..];
-            }
-            None => {
-                out.push('&');
-                rest = &rest[1..];
-            }
-        }
-    }
-    out.push_str(rest);
-    out
 }
 
 fn seconds(value: f64) -> Option<Duration> {
