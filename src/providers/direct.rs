@@ -218,6 +218,22 @@ fn station_file(text: &str) -> Option<&str> {
 
 /// Decides whether a response is audio, from its type, name and first bytes.
 fn classify(content_type: &str, name: &str, head: &[u8]) -> Result<Format> {
+    let mut format = container(content_type, name, head)?;
+    // These hold Opus or something else; only Opus plays without re-encoding.
+    let names = |codec: &[u8]| head.windows(codec.len()).any(|bytes| bytes == codec);
+    if format.codec == Codec::Unknown
+        && match format.container {
+            Container::WebM => names(b"A_OPUS"),
+            Container::Ogg => names(b"OpusHead"),
+            _ => false,
+        }
+    {
+        format.codec = Codec::Opus;
+    }
+    Ok(format)
+}
+
+fn container(content_type: &str, name: &str, head: &[u8]) -> Result<Format> {
     let mime = content_type
         .split(';')
         .next()
@@ -534,6 +550,27 @@ mod tests {
         ] {
             assert!(classify(mime, name, b"MZ").is_err(), "{mime} {name}");
         }
+    }
+
+    #[test]
+    fn names_opus_found_in_a_container() {
+        let webm = b"\x1a\x45\xdf\xa3 .. \x86\x86A_OPUS .. OpusHead";
+        let ogg = b"OggS\0\x02 .. \x13OpusHead\x01\x02";
+        for (mime, name, head) in [
+            ("audio/webm", "a.webm", &webm[..]),
+            ("application/octet-stream", "a.webm", &webm[..]),
+            ("", "download", &webm[..]),
+            ("audio/ogg", "a.ogg", &ogg[..]),
+            ("", "download", &ogg[..]),
+        ] {
+            let codec = classify(mime, name, head).unwrap().codec;
+            assert_eq!(codec, Codec::Opus, "{mime} {name}");
+        }
+        let vorbis = classify("audio/ogg", "a.ogg", b"OggS\0\x02 .. \x01vorbis").unwrap();
+        assert_eq!(vorbis.codec, Codec::Unknown);
+        // Only the container's own header names a codec.
+        let mp3 = classify("audio/mpeg", "a.mp3", b"ID3 OpusHead").unwrap();
+        assert_eq!(mp3.codec, Codec::Mp3);
     }
 
     #[test]
