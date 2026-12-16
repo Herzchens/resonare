@@ -22,12 +22,14 @@ pub enum ProviderId {
     Bandcamp,
     InternetArchive,
     GoogleDrive,
+    /// Broadcasts found in a station directory.
+    Radio,
     /// Direct audio URLs and chat attachments.
     Direct,
 }
 
 impl ProviderId {
-    pub const ALL: [ProviderId; 16] = [
+    pub const ALL: [ProviderId; 17] = [
         Self::YouTube,
         Self::YouTubeMusic,
         Self::Spotify,
@@ -43,6 +45,7 @@ impl ProviderId {
         Self::Bandcamp,
         Self::InternetArchive,
         Self::GoogleDrive,
+        Self::Radio,
         Self::Direct,
     ];
 
@@ -64,14 +67,15 @@ impl ProviderId {
             Self::Bandcamp => "bandcamp",
             Self::InternetArchive => "archive",
             Self::GoogleDrive => "gdrive",
+            Self::Radio => "radio",
             Self::Direct => "direct",
         }
     }
 
-    /// Whether one service answers for all of it. Direct links lead to any
-    /// server, and one that fails or is busy says nothing about the next.
+    /// Whether one service answers for all of it. Direct links and stations
+    /// lead to any server, and one that fails or is busy says nothing about the next.
     pub(crate) const fn is_one_service(self) -> bool {
-        !matches!(self, Self::Direct)
+        !matches!(self, Self::Direct | Self::Radio)
     }
 
     pub const fn display_name(self) -> &'static str {
@@ -91,6 +95,7 @@ impl ProviderId {
             Self::Bandcamp => "Bandcamp",
             Self::InternetArchive => "Internet Archive",
             Self::GoogleDrive => "Google Drive",
+            Self::Radio => "Internet Radio",
             Self::Direct => "Direct link",
         }
     }
@@ -123,6 +128,7 @@ impl FromStr for ProviderId {
             "bandcamp" | "bc" => Self::Bandcamp,
             "archive" | "internetarchive" | "ia" => Self::InternetArchive,
             "gdrive" | "googledrive" => Self::GoogleDrive,
+            "radio" | "internetradio" => Self::Radio,
             "direct" | "url" => Self::Direct,
             _ => return Err(()),
         })
@@ -240,6 +246,10 @@ pub enum Delivery {
     Progressive,
     /// HLS playlist (media or master).
     Hls,
+    /// An HTTP body without an end, always at the present. It may carry song
+    /// titles when asked with `Icy-MetaData: 1`, and is simply asked for again
+    /// when it breaks.
+    Broadcast,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]

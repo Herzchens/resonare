@@ -7,8 +7,7 @@
 pub mod cache;
 pub mod config;
 pub mod error;
-#[cfg(any(feature = "bandcamp", feature = "lyrics"))]
-mod html;
+pub mod html;
 mod limit;
 #[cfg(feature = "lyrics")]
 pub mod lyrics;
