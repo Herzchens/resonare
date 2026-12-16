@@ -14,6 +14,8 @@ pub mod apple;
 pub mod archive;
 #[cfg(feature = "audius")]
 pub mod audius;
+#[cfg(feature = "bandcamp")]
+pub mod bandcamp;
 #[cfg(feature = "bilibili")]
 pub mod bilibili;
 #[cfg(feature = "deezer")]
@@ -132,6 +134,7 @@ pub fn build(id: ProviderId, ctx: &ProviderContext) -> Result<Arc<dyn Provider>>
         ProviderId::NicoNico => provider!("niconico", niconico::NicoNico::new(ctx)),
         ProviderId::Audius => provider!("audius", audius::Audius::new(ctx)),
         ProviderId::Jamendo => provider!("jamendo", jamendo::Jamendo::new(ctx)),
+        ProviderId::Bandcamp => provider!("bandcamp", bandcamp::Bandcamp::new(ctx)),
         ProviderId::InternetArchive => provider!("archive", archive::InternetArchive::new(ctx)),
         ProviderId::GoogleDrive => provider!("gdrive", gdrive::GoogleDrive::new(ctx)),
         ProviderId::Direct => provider!("direct", direct::Direct::new(ctx)),
