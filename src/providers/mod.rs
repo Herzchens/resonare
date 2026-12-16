@@ -38,6 +38,8 @@ pub mod radio;
 pub mod soundcloud;
 #[cfg(feature = "spotify")]
 pub mod spotify;
+#[cfg(feature = "twitch")]
+pub mod twitch;
 #[cfg(feature = "youtube")]
 pub mod youtube;
 
@@ -139,6 +141,7 @@ pub fn build(id: ProviderId, ctx: &ProviderContext) -> Result<Arc<dyn Provider>>
         ProviderId::Bandcamp => provider!("bandcamp", bandcamp::Bandcamp::new(ctx)),
         ProviderId::InternetArchive => provider!("archive", archive::InternetArchive::new(ctx)),
         ProviderId::GoogleDrive => provider!("gdrive", gdrive::GoogleDrive::new(ctx)),
+        ProviderId::Twitch => provider!("twitch", twitch::Twitch::new(ctx)),
         ProviderId::Radio => provider!("radio", radio::Radio::new(ctx)),
         ProviderId::Direct => provider!("direct", direct::Direct::new(ctx)),
     }

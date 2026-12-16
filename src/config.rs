@@ -164,6 +164,7 @@ impl Default for ResonareConfig {
                 P::Bandcamp,
                 P::InternetArchive,
                 P::GoogleDrive,
+                P::Twitch,
                 P::Radio,
                 P::Direct,
             ],
