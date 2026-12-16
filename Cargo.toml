@@ -12,7 +12,7 @@ default = ["all-providers", "lyrics"]
 all-providers = [
     "youtube", "spotify", "soundcloud", "apple", "deezer", "netease", "qqmusic",
     "bilibili", "niconico", "audius", "jamendo", "bandcamp", "archive", "gdrive",
-    "radio", "direct",
+    "twitch", "radio", "direct",
 ]
 youtube = ["dep:rquickjs", "dep:sha1"]
 spotify = ["dep:hmac", "dep:sha1", "dep:base64"]
@@ -29,6 +29,7 @@ bandcamp = []
 archive = []
 gdrive = []
 radio = ["direct"]
+twitch = []
 direct = []
 lyrics = ["dep:base64", "dep:yaml-rust2"]
 # Opt-in tests that contact real provider services.

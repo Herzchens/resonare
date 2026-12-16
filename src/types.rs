@@ -22,6 +22,7 @@ pub enum ProviderId {
     Bandcamp,
     InternetArchive,
     GoogleDrive,
+    Twitch,
     /// Broadcasts found in a station directory.
     Radio,
     /// Direct audio URLs and chat attachments.
@@ -29,7 +30,7 @@ pub enum ProviderId {
 }
 
 impl ProviderId {
-    pub const ALL: [ProviderId; 17] = [
+    pub const ALL: [ProviderId; 18] = [
         Self::YouTube,
         Self::YouTubeMusic,
         Self::Spotify,
@@ -45,6 +46,7 @@ impl ProviderId {
         Self::Bandcamp,
         Self::InternetArchive,
         Self::GoogleDrive,
+        Self::Twitch,
         Self::Radio,
         Self::Direct,
     ];
@@ -67,6 +69,7 @@ impl ProviderId {
             Self::Bandcamp => "bandcamp",
             Self::InternetArchive => "archive",
             Self::GoogleDrive => "gdrive",
+            Self::Twitch => "twitch",
             Self::Radio => "radio",
             Self::Direct => "direct",
         }
@@ -95,6 +98,7 @@ impl ProviderId {
             Self::Bandcamp => "Bandcamp",
             Self::InternetArchive => "Internet Archive",
             Self::GoogleDrive => "Google Drive",
+            Self::Twitch => "Twitch",
             Self::Radio => "Internet Radio",
             Self::Direct => "Direct link",
         }
@@ -128,6 +132,7 @@ impl FromStr for ProviderId {
             "bandcamp" | "bc" => Self::Bandcamp,
             "archive" | "internetarchive" | "ia" => Self::InternetArchive,
             "gdrive" | "googledrive" => Self::GoogleDrive,
+            "twitch" => Self::Twitch,
             "radio" | "internetradio" => Self::Radio,
             "direct" | "url" => Self::Direct,
             _ => return Err(()),
