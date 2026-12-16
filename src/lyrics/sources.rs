@@ -353,7 +353,7 @@ impl Source for NetEase {
     async fn search(&self, query: &SearchQuery) -> Result<Vec<Candidate>, FailureKind> {
         let keywords = query.keywords();
         let request = self
-            .request("https://music.163.com/api/search/get")
+            .request("https://interface.music.163.com/api/search/get")
             .query(&[("s", keywords.as_str()), ("type", "1"), ("limit", "20")]);
         let response: NetEaseSearch = self.0.required(ProviderId::NetEase, request).await?;
         Self::check(response.code)?;
@@ -378,7 +378,7 @@ impl Source for NetEase {
 
     async fn lyrics(&self, candidate: &Candidate) -> Result<Option<Parsed>, FailureKind> {
         let request = self
-            .request("https://music.163.com/api/song/lyric/v1")
+            .request("https://interface.music.163.com/api/song/lyric/v1")
             .query(&[
                 ("id", candidate.track.id.as_str()),
                 ("cp", "false"),
