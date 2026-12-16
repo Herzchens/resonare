@@ -534,3 +534,47 @@ async fn a_suspended_provider_is_left_out_until_the_pause_ends() {
         assert!(r.is_available(YouTube, operation));
     }
 }
+
+/// A broadcast that is off the air has no other recording of itself.
+#[tokio::test]
+async fn a_live_stream_is_not_replaced_by_a_song_of_its_name() {
+    let mut radio = Fake::new(ProviderId::Radio, true, vec![]);
+    radio.fail_audio = true;
+    let youtube = Fake::new(YouTube, true, vec![track(YouTube, "a", "Song", "Artist")]);
+    let r = resolver(vec![Arc::new(radio), Arc::new(youtube)]);
+    let mut station = track(ProviderId::Radio, "s", "Song", "Artist");
+    station.live = true;
+    let played = r.resolve_audio(&station, MatchMode::Best, &[]).await;
+    assert!(matches!(played, Err(Error::Timeout)));
+}
+
+/// Stations are found by genre and country, which their names need not have.
+#[tokio::test]
+async fn stations_keep_the_order_of_their_directory() {
+    let station = |id: &str, title: &str| {
+        let mut station = track(ProviderId::Radio, id, title, "");
+        station.artists.clear();
+        station.duration = None;
+        station.live = true;
+        station
+    };
+    let found = vec![
+        station("1", "FIP"),
+        station("2", "Remix Live FM"),
+        station("3", "Jazz Radio"),
+    ];
+    let r = resolver(vec![Arc::new(Fake::new(ProviderId::Radio, true, found))]);
+    for query in ["genre:jazz country:FR", "jazz"] {
+        let options = ResolveOptions {
+            auto_select: false,
+            ..ResolveOptions::default()
+        };
+        let Ok(Resolution::Choices(choices)) = r.resolve(query, &options).await else {
+            panic!("no choices for {query}");
+        };
+        let ids: Vec<_> = choices.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, ["1", "2", "3"]);
+        let picked = r.resolve(query, &ResolveOptions::default()).await;
+        assert!(matches!(picked, Ok(Resolution::Track(t)) if t.id == "1"));
+    }
+}

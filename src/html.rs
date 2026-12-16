@@ -1,7 +1,7 @@
 //! Text taken out of HTML.
 
 /// Decodes the entities of an attribute, or left in titles and lyrics.
-pub(crate) fn unescape(input: &str) -> String {
+pub fn unescape(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
     while let Some(at) = rest.find('&') {

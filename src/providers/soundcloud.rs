@@ -286,7 +286,7 @@ fn transcoding(v: &Value) -> Option<Transcoding<'_>> {
         (Delivery::Hls, Codec::Opus) => 0,
         (Delivery::Hls, Codec::Aac) => 1,
         (Delivery::Hls, _) => 2,
-        (Delivery::Progressive, _) => 3,
+        (Delivery::Progressive | Delivery::Broadcast, _) => 3,
     };
     Some(Transcoding {
         url: v["url"].as_str()?,

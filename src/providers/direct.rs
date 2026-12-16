@@ -1,14 +1,15 @@
 //! Plain public audio URLs, chat attachments included. The URL is the id.
 //! Every request goes through the guarded client, so private destinations and
-//! redirects into them are refused.
+//! redirects into them are refused. An address that broadcasts, or a station
+//! file that names one, plays as a live stream.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use percent_encoding::percent_decode_str;
 use reqwest::header::{
-    ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, HeaderName,
-    RANGE,
+    ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, HeaderMap,
+    HeaderName, RANGE, SERVER,
 };
 use url::Url;
 
@@ -20,6 +21,12 @@ use crate::types::{Codec, Container, Delivery, EntityKind, MediaSource, Provider
 
 const ID: ProviderId = ProviderId::Direct;
 const MAX_URL: usize = 2000;
+/// Station files followed before giving up.
+const MAX_HOPS: usize = 3;
+/// How much of a response is looked at.
+const HEAD: usize = 4096;
+/// Some servers announce an absurd length for a body without an end.
+const ENDLESS: u64 = 8 << 30;
 /// Hosts left unclaimed so that their provider can expand them first: links are
 /// matched against every `parse_url` before any `expand_url`.
 const SHORT_HOSTS: &[&str] = &[
@@ -159,6 +166,56 @@ fn sniff(head: &[u8]) -> Option<Format> {
     })
 }
 
+/// Whether the response is a broadcast (Icecast, SHOUTcast and the like).
+fn is_broadcast(headers: &HeaderMap) -> bool {
+    let icy = |name: &HeaderName| {
+        let name = name.as_str();
+        name.starts_with("icy-") || name == "ice-audio-info"
+    };
+    headers.keys().any(icy)
+        || headers.get(SERVER).is_some_and(|server| {
+            let server = server.as_bytes().to_ascii_lowercase();
+            server.starts_with(b"icecast") || server.starts_with(b"shoutcast")
+        })
+}
+
+/// Whether these bytes read as text, but for a character cut off at the end.
+fn is_text(head: &[u8]) -> bool {
+    let valid = match str::from_utf8(head) {
+        Ok(_) => head,
+        Err(error) if error.error_len().is_none() => &head[..error.valid_up_to()],
+        Err(_) => return false,
+    };
+    !valid
+        .iter()
+        .any(|byte| byte.is_ascii_control() && !byte.is_ascii_whitespace())
+}
+
+/// The lines of `head` that are complete.
+fn whole_lines(head: &[u8], ended: bool) -> &str {
+    let end = match head.iter().rposition(|byte| *byte == b'\n') {
+        _ if ended => head.len(),
+        Some(last) => last,
+        None => 0,
+    };
+    str::from_utf8(&head[..end]).unwrap_or_default()
+}
+
+/// The first address in a station file (PLS or M3U), or `None` when the text
+/// is something else, such as an HLS playlist.
+fn station_file(text: &str) -> Option<&str> {
+    if text.contains("#EXT-X-") {
+        return None;
+    }
+    text.lines().map(str::trim).find_map(|line| {
+        let address = match line.split_once('=') {
+            Some((key, value)) if key.to_ascii_lowercase().starts_with("file") => value.trim(),
+            _ => line,
+        };
+        (address.starts_with("http://") || address.starts_with("https://")).then_some(address)
+    })
+}
+
 /// Decides whether a response is audio, from its type, name and first bytes.
 fn classify(content_type: &str, name: &str, head: &[u8]) -> Result<Format> {
     let mime = content_type
@@ -251,10 +308,38 @@ fn expiry(url: &Url) -> Option<SystemTime> {
 }
 
 struct Probe {
+    /// Where the audio is, if a station file led there.
+    url: Option<Url>,
     format: Format,
     name: String,
+    /// What the broadcaster calls itself, for a broadcast.
+    station: Option<String>,
     length: Option<u64>,
     seekable: bool,
+}
+
+enum Found {
+    Audio(Box<Probe>),
+    Station(String),
+}
+
+impl Probe {
+    fn into_source(self, asked: &Url) -> MediaSource {
+        let url = self.url.as_ref().unwrap_or(asked);
+        let mut source = MediaSource::progressive(ID, url.as_str());
+        source.container = self.format.container;
+        source.codec = self.format.codec;
+        source.delivery = self.format.delivery;
+        source.seekable = self.seekable;
+        if source.delivery == Delivery::Progressive {
+            source.content_length = self.length;
+            if self.station.is_some() {
+                source.delivery = Delivery::Broadcast;
+                source.seekable = false;
+            }
+        }
+        source
+    }
 }
 
 impl Direct {
@@ -264,9 +349,37 @@ impl Direct {
         }
     }
 
-    /// Reads only the first chunk of a ranged request.
+    /// Looks at `url`, or at what the station file there names.
     async fn probe(&self, url: &Url) -> Result<Probe> {
-        let request = self.http.get(url.as_str()).header(RANGE, "bytes=0-4095");
+        let mut next: Option<Url> = None;
+        for _ in 0..=MAX_HOPS {
+            match self.look(next.as_ref().unwrap_or(url)).await? {
+                Found::Audio(mut probe) => {
+                    probe.url = next;
+                    return Ok(*probe);
+                }
+                Found::Station(address) => next = Some(self.check(&address)?),
+            }
+        }
+        Err(Error::Unsupported(format!("{ID}: too many station files")))
+    }
+
+    /// Resolves an address known to broadcast.
+    #[cfg(feature = "radio")]
+    pub(crate) async fn broadcast(&self, address: &str) -> Result<MediaSource> {
+        let url = self.check(address)?;
+        let mut probe = self.probe(&url).await?;
+        // Whatever length the server makes up.
+        probe.station.get_or_insert_default();
+        let mut source = probe.into_source(&url);
+        source.seekable = false;
+        Ok(source)
+    }
+
+    /// Reads only the start of a response: its first chunk, or all of a text.
+    async fn look(&self, url: &Url) -> Result<Found> {
+        let range = format!("bytes=0-{}", HEAD - 1);
+        let request = self.http.get(url.as_str()).header(RANGE, range);
         let mut response = self.http.send(ID, request).await?;
         let header = |name: HeaderName| {
             response
@@ -286,14 +399,35 @@ impl Direct {
         let name = header(CONTENT_DISPOSITION)
             .and_then(|v| disposition_name(&v))
             .unwrap_or_else(|| file_name(url));
-        let head = response.chunk().await?.unwrap_or_default();
+        let length = length.filter(|length| *length < ENDLESS);
+        let station = (length.is_none() && is_broadcast(response.headers())).then(|| {
+            let name = response.headers().get("icy-name");
+            name.map(|name| String::from_utf8_lossy(name.as_bytes()).trim().to_owned())
+                .unwrap_or_default()
+        });
+        let mut head = response.chunk().await?.unwrap_or_default().to_vec();
+        // A station file may come in pieces; sound is never text.
+        let mut ended = false;
+        while !ended && head.len() < HEAD && is_text(&head) {
+            match response.chunk().await? {
+                Some(more) => head.extend_from_slice(&more),
+                None => ended = true,
+            }
+        }
+        if is_text(&head)
+            && let Some(address) = station_file(whole_lines(&head, ended))
+        {
+            return Ok(Found::Station(address.to_owned()));
+        }
         let format = classify(&content_type, &name, &head)?;
-        Ok(Probe {
+        Ok(Found::Audio(Box::new(Probe {
+            url: None,
             format,
             name,
+            station,
             length,
             seekable: seekable || format.delivery == Delivery::Hls,
-        })
+        })))
     }
 
     fn check(&self, id: &str) -> Result<Url> {
@@ -334,7 +468,13 @@ impl Provider for Direct {
     async fn track(&self, id: &str) -> Result<TrackInfo> {
         let url = self.check(id)?;
         let probe = self.probe(&url).await?;
-        Ok(TrackInfo::new(ID, id, id, title_of(&probe.name, &url)))
+        let title = match &probe.station {
+            Some(station) if !station.is_empty() => station.clone(),
+            _ => title_of(&probe.name, &url),
+        };
+        let mut track = TrackInfo::new(ID, id, id, title);
+        track.live = probe.station.is_some();
+        Ok(track)
     }
 
     async fn resolve_audio(&self, track: &TrackInfo) -> Result<MediaSource> {
@@ -346,14 +486,7 @@ impl Provider for Direct {
             )));
         }
         let probe = self.probe(&url).await?;
-        let mut source = MediaSource::progressive(ID, track.id.clone());
-        source.delivery = probe.format.delivery;
-        source.container = probe.format.container;
-        source.codec = probe.format.codec;
-        source.content_length = probe
-            .length
-            .filter(|_| source.delivery == Delivery::Progressive);
-        source.seekable = probe.seekable;
+        let mut source = probe.into_source(&url);
         source.expires_at = expires_at;
         Ok(source)
     }
@@ -424,6 +557,59 @@ mod tests {
         assert_eq!(by_head(&[0x1a, 0x45, 0xdf, 0xa3, 0x9f]), Container::WebM);
         assert_eq!(by_head(b"\x00\x00\x00\x18ftypisom"), Container::Mp4);
         assert_eq!(by_head(&[0xff, 0xfd, 0x90, 0x00]), Container::Mp3);
+    }
+
+    #[test]
+    fn a_station_file_names_the_stream() {
+        let pls =
+            "[playlist]\nnumberofentries=2\nFile1=https://a.example/1\nFile2=https://b.example/";
+        assert_eq!(station_file(pls), Some("https://a.example/1"));
+        let m3u = "#EXTM3U\r\n#EXTINF:-1,Radio\r\nhttp://a.example:8000/live\r\n";
+        assert_eq!(station_file(m3u), Some("http://a.example:8000/live"));
+        let hls = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nhttps://a.example/x.m3u8";
+        assert_eq!(station_file(hls), None);
+        assert_eq!(station_file("<html>http://a.example"), None);
+    }
+
+    /// Serves `bodies` in turn, each with its headers.
+    async fn serve(bodies: Vec<&'static str>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let address = base.clone();
+        tokio::spawn(async move {
+            for body in bodies {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let _ = stream.read(&mut [0; 2048]).await.unwrap();
+                // Each `~` is a pause, for a response that comes in pieces.
+                for piece in body.replace("BASE", &address).split('~') {
+                    stream.write_all(piece.as_bytes()).await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+        });
+        base
+    }
+
+    #[tokio::test]
+    async fn a_broadcast_is_live_wherever_it_was_found() {
+        const FILE: &str =
+            "HTTP/1.0 200 OK\r\nContent-Type: audio/x-scpls\r\n\r\n[playlist]\nFile1=BASE/live\n";
+        const LIVE: &str =
+            "HTTP/1.0 200 OK\r\nContent-Type: audio/mpeg\r\nicy-name: Some Radio\r\n\r\nxxxx";
+        const PIECES: &str =
+            "HTTP/1.0 200 OK\r\nContent-Type: audio/x-scpls\r\n\r\n[play~list]\nFile1=BASE/li~ve\n";
+        let base = serve(vec![FILE, LIVE, PIECES, LIVE]).await;
+        let provider = Direct::new(&ProviderContext {
+            http: Http::new(Duration::from_secs(5), 1, 4096, true).unwrap(),
+            config: std::sync::Arc::default(),
+        });
+        let track = provider.track(&format!("{base}/a.pls")).await.unwrap();
+        assert_eq!((track.title.as_str(), track.live), ("Some Radio", true));
+        let source = provider.resolve_audio(&track).await.unwrap();
+        assert_eq!(source.url, format!("{base}/live"));
+        assert_eq!(source.delivery, Delivery::Broadcast);
+        assert!(!source.seekable && source.codec == Codec::Mp3);
     }
 
     #[test]

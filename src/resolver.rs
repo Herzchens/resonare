@@ -730,7 +730,7 @@ impl Resonare {
                 Err(error) => error,
             }
         };
-        if mode == MatchMode::Strict {
+        if mode == MatchMode::Strict || track.live {
             return Err(original);
         }
 

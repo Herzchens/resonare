@@ -164,6 +164,7 @@ impl Default for ResonareConfig {
                 P::Bandcamp,
                 P::InternetArchive,
                 P::GoogleDrive,
+                P::Radio,
                 P::Direct,
             ],
             search_order: vec![

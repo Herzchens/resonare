@@ -32,6 +32,8 @@ pub mod netease;
 pub mod niconico;
 #[cfg(feature = "qqmusic")]
 pub mod qqmusic;
+#[cfg(feature = "radio")]
+pub mod radio;
 #[cfg(feature = "soundcloud")]
 pub mod soundcloud;
 #[cfg(feature = "spotify")]
@@ -137,6 +139,7 @@ pub fn build(id: ProviderId, ctx: &ProviderContext) -> Result<Arc<dyn Provider>>
         ProviderId::Bandcamp => provider!("bandcamp", bandcamp::Bandcamp::new(ctx)),
         ProviderId::InternetArchive => provider!("archive", archive::InternetArchive::new(ctx)),
         ProviderId::GoogleDrive => provider!("gdrive", gdrive::GoogleDrive::new(ctx)),
+        ProviderId::Radio => provider!("radio", radio::Radio::new(ctx)),
         ProviderId::Direct => provider!("direct", direct::Direct::new(ctx)),
     }
 }

@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::types::TrackInfo;
+use crate::types::{ProviderId, TrackInfo};
 use text::{compact, contains_phrase, fold, normalize, similarity, tokens};
 pub use title::{ParsedTitle, Version, parse};
 
@@ -241,6 +241,11 @@ impl Query {
 /// Relevance of `candidate` for `query`; `None` rejects it. `rank` is the
 /// zero-based position the provider returned.
 pub fn score_query(query: &Query, candidate: &TrackInfo, rank: usize) -> Option<f64> {
+    // A station is not a recording, and its name need not have the genre or
+    // country that was asked for: the directory knows best.
+    if candidate.provider == ProviderId::Radio {
+        return Some(0.95 - 0.02 * rank as f64);
+    }
     let have = parsed(candidate);
     let wanted = query.wanted_versions();
     if have.versions.contains(&Version::NotARecording) {
