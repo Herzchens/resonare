@@ -19,11 +19,18 @@ use crate::types::{Codec, Container, Delivery, MediaSource, ProviderId, Renditio
 /// Tried in order. VISIONOS needs no JavaScript; TV covers what it refuses.
 const CLIENTS: [&Profile; 3] = [&VISIONOS, &TV, &ANDROID_VR];
 const PROBE_BYTES: u64 = 1024;
+/// Anonymous visitors tried before the next client. YouTube serves some of
+/// them, a tenth to a third, only the first range of every stream, for as long
+/// as they are used; a new one costs about half a second, the next client the
+/// length of an advertisement.
+const VISITORS: usize = 3;
 
 enum Failure {
     Refused(Playability),
     /// The item is playable but no stream could be proven to deliver.
     Delivery(String),
+    /// The stream address was refused.
+    Withheld(String),
     Transport(Error),
 }
 
@@ -47,7 +54,7 @@ struct Failures {
 impl Failures {
     fn record(&mut self, provider: ProviderId, failure: Failure) {
         match failure {
-            Failure::Delivery(reason) => {
+            Failure::Delivery(reason) | Failure::Withheld(reason) => {
                 self.delivery = Some(Error::unavailable(provider, reason));
             }
             Failure::Transport(error) => self.transport = Some(error),
@@ -86,7 +93,19 @@ pub(super) async fn resolve(
         if challenged && !profile.cookies {
             continue;
         }
-        match attempt(shared, provider, profile, id).await {
+        let visitors = if profile.name == VISIONOS.name {
+            VISITORS
+        } else {
+            1
+        };
+        let result = with_visitors(
+            visitors,
+            || shared.visitor(provider),
+            |used| async move { shared.replace_visitor(&used).await },
+            |visitor| attempt(shared, provider, profile, id, visitor),
+        )
+        .await;
+        match result {
             Ok(source) => {
                 tracing::debug!(
                     client = profile.name,
@@ -107,7 +126,7 @@ pub(super) async fn resolve(
             Err(failure) => {
                 let reason = match &failure {
                     Failure::Refused(playability) => format!("{playability:?}"),
-                    Failure::Delivery(reason) => reason.clone(),
+                    Failure::Delivery(reason) | Failure::Withheld(reason) => reason.clone(),
                     Failure::Transport(error) => error.to_string(),
                 };
                 tracing::debug!(client = profile.name, video = id, %reason, "client failed");
@@ -123,15 +142,42 @@ pub(super) async fn resolve(
     Err(failures.into_error(provider))
 }
 
+/// Repeats `attempt` as another visitor while the stream is withheld.
+async fn with_visitors<T, V, R, A>(
+    mut left: usize,
+    mut visitor: impl FnMut() -> V,
+    mut replace: impl FnMut(String) -> R,
+    mut attempt: impl FnMut(Option<String>) -> A,
+) -> Result<T, Failure>
+where
+    V: Future<Output = Option<String>>,
+    R: Future<Output = ()>,
+    A: Future<Output = Result<T, Failure>>,
+{
+    loop {
+        let used = visitor().await;
+        let result = attempt(used.clone()).await;
+        left -= 1;
+        match (&result, used) {
+            (Err(Failure::Withheld(reason)), Some(used)) if left > 0 => {
+                tracing::debug!(%reason, "streams are withheld from this visitor");
+                replace(used).await;
+            }
+            _ => return result,
+        }
+    }
+}
+
 async fn attempt(
     shared: &Shared,
     provider: ProviderId,
     profile: &Profile,
     id: &str,
+    visitor: Option<String>,
 ) -> Result<MediaSource, Failure> {
     // The description of a link was read from this client's reply moments ago.
     let kept = match profile.name == VISIONOS.name {
-        true => shared.take_reply(id).await,
+        true => shared.take_reply(id, visitor.as_deref()).await,
         false => None,
     };
     let (response, answered) = match kept {
@@ -141,7 +187,6 @@ async fn attempt(
                 true => Some(shared.player(provider).await?.sts),
                 false => None,
             };
-            let visitor = shared.visitor(provider).await;
             let response = shared
                 .call(
                     provider,
@@ -295,7 +340,7 @@ async fn probe(
         // statement about the item.
         match error {
             Error::AccessDenied { .. } | Error::NotFound(_) => {
-                Failure::Delivery(format!("stream probe refused: {error}"))
+                Failure::Withheld(format!("stream probe refused: {error}"))
             }
             other => Failure::Transport(other),
         }
@@ -432,6 +477,44 @@ mod tests {
             throttling("https://r1.example.com/videoplayback?a=1&n=xyz").as_deref(),
             Some("xyz")
         );
+    }
+
+    #[tokio::test]
+    async fn a_visitor_from_whom_streams_are_withheld_is_replaced() {
+        use std::cell::{Cell, RefCell};
+        // Visitors are numbered; `good` is the first that gets whole streams.
+        let run = async |good: usize, failure: fn() -> Failure| {
+            let current = Cell::new(0);
+            let asked = RefCell::new(Vec::new());
+            let result = with_visitors(
+                VISITORS,
+                || async { Some(current.get().to_string()) },
+                |used| {
+                    assert_eq!(used, current.get().to_string());
+                    current.set(current.get() + 1);
+                    async {}
+                },
+                |visitor| {
+                    let visitor: usize = visitor.unwrap().parse().unwrap();
+                    asked.borrow_mut().push(visitor);
+                    async move {
+                        if visitor < good {
+                            return Err(failure());
+                        }
+                        Ok(visitor)
+                    }
+                },
+            )
+            .await;
+            (result.ok(), asked.into_inner())
+        };
+        let withheld = || Failure::Withheld("403".into());
+        assert_eq!(run(0, withheld).await, (Some(0), vec![0]));
+        assert_eq!(run(2, withheld).await, (Some(2), vec![0, 1, 2]));
+        assert_eq!(run(9, withheld).await, (None, vec![0, 1, 2]));
+        // Another visitor would not change these.
+        let missing = || Failure::Refused(Playability::Missing("gone".into()));
+        assert_eq!(run(9, missing).await, (None, vec![0]));
     }
 
     #[test]

@@ -29,13 +29,23 @@ pub(super) struct Shared {
     pub region: String,
     pub cookie: Option<Cookie>,
     visitor: Bounded<(), String>,
+    /// Held while a visitor is compared and dropped.
+    replacing: tokio::sync::Mutex<()>,
     player_id: Bounded<(), String>,
     players: Bounded<String, Arc<PlayerScript>>,
     /// `player` replies read for a description and not yet used for a stream.
-    replies: Bounded<String, (Arc<Value>, Instant)>,
+    replies: Bounded<String, Kept>,
     solved_n: Bounded<(String, String), String>,
     solved_signatures: Bounded<(String, String), String>,
     js: JsEngine,
+}
+
+/// A `player` reply, when it came and for which visitor.
+#[derive(Clone)]
+struct Kept {
+    reply: Arc<Value>,
+    answered: Instant,
+    visitor: Option<String>,
 }
 
 type Registry = Mutex<Vec<(Weak<ResonareConfig>, Weak<Shared>)>>;
@@ -78,6 +88,7 @@ impl Shared {
             region,
             cookie,
             visitor: Bounded::new(CacheSettings::new(VISITOR_TTL, 1), String::len),
+            replacing: tokio::sync::Mutex::default(),
             player_id: Bounded::new(CacheSettings::new(PLAYER_ID_TTL, 1), String::len),
             players: Bounded::new(CacheSettings::new(PLAYER_TTL, 2), |p| p.weight()),
             // A reply is some hundred kilobytes and wanted within seconds.
@@ -131,21 +142,38 @@ impl Shared {
             .ok()
     }
 
-    pub async fn keep_reply(&self, id: &str, reply: Value) {
-        let kept = (Arc::new(reply), Instant::now());
+    pub async fn keep_reply(&self, id: &str, visitor: Option<String>, reply: Value) {
+        let kept = Kept {
+            reply: Arc::new(reply),
+            answered: Instant::now(),
+            visitor,
+        };
         self.replies.insert(id.to_owned(), kept).await;
     }
 
-    /// Used once: a second resolution means the first address failed.
-    pub async fn take_reply(&self, id: &str) -> Option<(Arc<Value>, Instant)> {
+    /// Used once: a second resolution means the first address failed. The
+    /// reply to another visitor is dropped: that one has been replaced.
+    pub async fn take_reply(
+        &self,
+        id: &str,
+        visitor: Option<&str>,
+    ) -> Option<(Arc<Value>, Instant)> {
         let key = id.to_owned();
-        let reply = self.replies.get(&key).await?;
+        let kept = self.replies.get(&key).await?;
         self.replies.invalidate(&key).await;
-        Some(reply)
+        (kept.visitor.as_deref() == visitor).then_some((kept.reply, kept.answered))
     }
 
     pub async fn forget_visitor(&self) {
         self.visitor.invalidate(&()).await;
+    }
+
+    /// Forgets `used` unless another request has already replaced it.
+    pub async fn replace_visitor(&self, used: &str) {
+        let _replacing = self.replacing.lock().await;
+        if self.visitor.get(&()).await.as_deref() == Some(used) {
+            self.forget_visitor().await;
+        }
     }
 
     async fn asset(&self, provider: ProviderId, url: &str) -> Result<String> {
@@ -320,10 +348,28 @@ mod tests {
             http: Http::new(std::time::Duration::from_secs(1), 1, 16, false).unwrap(),
             config: Arc::new(crate::config::ResonareConfig::default()),
         });
-        shared.keep_reply("a", serde_json::json!({"x": 1})).await;
-        assert!(shared.take_reply("b").await.is_none());
-        assert_eq!(shared.take_reply("a").await.unwrap().0["x"], 1);
-        assert!(shared.take_reply("a").await.is_none());
+        let (me, reply) = (Some("me"), serde_json::json!({"x": 1}));
+        let keep = || shared.keep_reply("a", me.map(str::to_owned), reply.clone());
+        keep().await;
+        assert!(shared.take_reply("b", me).await.is_none());
+        assert_eq!(shared.take_reply("a", me).await.unwrap().0["x"], 1);
+        assert!(shared.take_reply("a", me).await.is_none());
+        // Its addresses were made for a visitor since replaced.
+        keep().await;
+        assert!(shared.take_reply("a", Some("next")).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_visitor_is_replaced_once_for_all_who_used_it() {
+        let shared = Shared::new(&ProviderContext {
+            http: Http::new(std::time::Duration::from_secs(1), 1, 16, false).unwrap(),
+            config: Arc::new(crate::config::ResonareConfig::default()),
+        });
+        shared.visitor.insert((), "new".into()).await;
+        shared.replace_visitor("old").await;
+        assert_eq!(shared.visitor.get(&()).await.as_deref(), Some("new"));
+        shared.replace_visitor("new").await;
+        assert_eq!(shared.visitor.get(&()).await, None);
     }
 
     #[tokio::test]
