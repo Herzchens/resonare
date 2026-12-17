@@ -81,16 +81,28 @@ fn artist_names(track: &TrackInfo) -> Vec<String> {
     out
 }
 
-fn artist_matches(reference: &[String], candidate: &TrackInfo) -> bool {
-    let candidate_names = artist_names(candidate);
-    let title = fold(&normalize(&candidate.title));
-    reference.iter().any(|wanted| {
-        let wanted = fold(wanted);
-        let wanted_compact = compact(&wanted);
-        candidate_names.iter().any(|name| {
-            let name = fold(name);
-            compact(&name) == wanted_compact || contains_phrase(&name, &wanted)
-        }) || (wanted_compact.len() >= 3 && contains_phrase(&title, &wanted))
+/// A name without its accents, and that without spaces.
+#[derive(Debug, Clone)]
+struct Folded {
+    name: String,
+    compact: String,
+}
+
+impl Folded {
+    fn new(name: &str) -> Self {
+        let name = fold(name);
+        let compact = compact(&name);
+        Self { name, compact }
+    }
+}
+
+/// `title` is the folded title of the candidate that `names` perform.
+fn artist_matches(wanted: &[Folded], names: &[Folded], title: &str) -> bool {
+    wanted.iter().any(|wanted| {
+        names
+            .iter()
+            .any(|name| name.compact == wanted.compact || contains_phrase(&name.name, &wanted.name))
+            || (wanted.compact.len() >= 3 && contains_phrase(title, &wanted.name))
     })
 }
 
@@ -122,79 +134,177 @@ fn seconds_between(a: Duration, b: Duration) -> f64 {
     (a.as_secs_f64() - b.as_secs_f64()).abs()
 }
 
+/// The longest difference at which durations can still confirm a recording.
+fn near_seconds(expected: f64) -> f64 {
+    (expected * 0.03).max(6.0)
+}
+
+/// A track with everything [`verify`] derives from its texts, for comparing
+/// many tracks with each other.
+#[derive(Debug, Clone)]
+pub struct Identity {
+    track: TrackInfo,
+    title: ParsedTitle,
+    /// The performers, including those featured in the title.
+    performers: Vec<String>,
+    folded_performers: Vec<Folded>,
+    folded_artists: Vec<Folded>,
+    folded_title: String,
+    /// The folded names of the title: their tokens, and without spaces.
+    names: Vec<(Vec<String>, String)>,
+}
+
+impl Identity {
+    pub fn new(track: &TrackInfo) -> Self {
+        let title = parsed(track);
+        let mut performers = artist_names(track);
+        let folded_artists = performers.iter().map(|a| Folded::new(a)).collect();
+        performers.extend(title.featured.iter().cloned());
+        Self {
+            folded_performers: performers.iter().map(|a| Folded::new(a)).collect(),
+            folded_artists,
+            folded_title: fold(&normalize(&track.title)),
+            names: title
+                .names()
+                .map(|name| {
+                    let name = fold(name);
+                    (tokens(&name), compact(&name))
+                })
+                .collect(),
+            track: track.clone(),
+            title,
+            performers,
+        }
+    }
+
+    /// Whether [`verify`] finds `candidate` to be the [`Same`](Verdict::Same)
+    /// recording. What rules that out is looked at first, cheapest first.
+    pub fn is_same(&self, candidate: &Self) -> bool {
+        let durations = self.track.duration.zip(candidate.track.duration);
+        let possible = same_item(&self.track, &candidate.track)
+            || (durations
+                .is_some_and(|(a, b)| seconds_between(a, b) <= near_seconds(a.as_secs_f64()))
+                && self.title.versions == candidate.title.versions
+                && self.is_performed_in(candidate)
+                && self.may_be_named_like(candidate));
+        possible && self.assess(candidate).verdict == Verdict::Same
+    }
+
+    fn is_performed_in(&self, candidate: &Self) -> bool {
+        artist_matches(
+            &self.folded_performers,
+            &candidate.folded_artists,
+            &candidate.folded_title,
+        )
+    }
+
+    /// False only if no two names can reach the [`similarity`] of 0.9 that the
+    /// same recording needs: as names that differ stay below 1 in spelling, their
+    /// words have to agree by more than 0.8, unless the letters are the same.
+    /// `verify` may leave performers out of the candidate's name, so any of its
+    /// words that are not shared are taken for such.
+    fn may_be_named_like(&self, candidate: &Self) -> bool {
+        self.names.iter().any(|(words, letters)| {
+            candidate.names.iter().any(|(others, within)| {
+                let (mut shared, mut distinct) = (0, 0);
+                for (n, word) in words.iter().enumerate() {
+                    if others.contains(word) {
+                        shared += 1;
+                        distinct += usize::from(!words[..n].contains(word));
+                    }
+                }
+                let mut within = within.chars();
+                shared * 10 > (words.len() + distinct) * 4
+                    || letters.chars().all(|c| within.any(|w| w == c))
+            })
+        })
+    }
+}
+
+/// Whether the two share an identifier, which needs no further comparison.
+fn same_item(a: &TrackInfo, b: &TrackInfo) -> bool {
+    a.provider == b.provider && a.id == b.id
+        || matches!((&a.isrc, &b.isrc), (Some(a), Some(b)) if a.eq_ignore_ascii_case(b))
+}
+
 /// Verifies that `candidate` is the recording described by `reference`.
 pub fn verify(reference: &TrackInfo, candidate: &TrackInfo) -> Assessment {
-    use Verdict::{Different, Same, Uncertain};
+    Identity::new(reference).assess(&Identity::new(candidate))
+}
 
-    if reference.provider == candidate.provider && reference.id == candidate.id {
-        return Assessment::new(Same, 1.0, "same provider item");
-    }
-    if let (Some(a), Some(b)) = (&reference.isrc, &candidate.isrc)
-        && a.eq_ignore_ascii_case(b)
-    {
-        return Assessment::new(Same, 1.0, "same ISRC");
-    }
+impl Identity {
+    fn assess(&self, other: &Self) -> Assessment {
+        use Verdict::{Different, Same, Uncertain};
 
-    let want = parsed(reference);
-    let have = parsed(candidate);
-    if want.versions != have.versions {
-        return Assessment::new(Different, 0.0, "version differs");
-    }
-    if want.language != have.language && (want.language.is_some() || have.language.is_some()) {
-        return Assessment::new(Different, 0.0, "language rendition differs");
-    }
-    if let (Some(a), Some(b)) = (&reference.language, &candidate.language)
-        && a != b
-    {
-        return Assessment::new(Different, 0.0, "vocal language differs");
-    }
+        let (reference, candidate) = (&self.track, &other.track);
+        if reference.provider == candidate.provider && reference.id == candidate.id {
+            return Assessment::new(Same, 1.0, "same provider item");
+        }
+        if let (Some(a), Some(b)) = (&reference.isrc, &candidate.isrc)
+            && a.eq_ignore_ascii_case(b)
+        {
+            return Assessment::new(Same, 1.0, "same ISRC");
+        }
 
-    let mut artists = artist_names(reference);
-    artists.extend(want.featured.iter().cloned());
-    let title = title_similarity(&want, &have, &artists);
-    if title < 0.70 {
-        return Assessment::new(Different, title * 0.5, "title differs");
-    }
-    let artist_ok = !artists.is_empty() && artist_matches(&artists, candidate);
+        let (want, have) = (&self.title, &other.title);
+        if want.versions != have.versions {
+            return Assessment::new(Different, 0.0, "version differs");
+        }
+        if want.language != have.language && (want.language.is_some() || have.language.is_some()) {
+            return Assessment::new(Different, 0.0, "language rendition differs");
+        }
+        if let (Some(a), Some(b)) = (&reference.language, &candidate.language)
+            && a != b
+        {
+            return Assessment::new(Different, 0.0, "vocal language differs");
+        }
 
-    let duration = match (reference.duration, candidate.duration) {
-        (Some(a), Some(b)) => Some((seconds_between(a, b), a.as_secs_f64())),
-        _ => None,
-    };
-    if let Some((diff, expected)) = duration
-        && diff > (expected * 0.08).max(15.0)
-    {
-        return Assessment::new(Different, title * 0.4, "duration differs");
-    }
+        let artists = &self.performers;
+        let title = title_similarity(want, have, artists);
+        if title < 0.70 {
+            return Assessment::new(Different, title * 0.5, "title differs");
+        }
+        let artist_ok = self.is_performed_in(other);
 
-    let tight = duration.is_some_and(|(diff, expected)| diff <= (expected * 0.02).max(3.0));
-    let near = duration.is_some_and(|(diff, expected)| diff <= (expected * 0.03).max(6.0));
-    let score = (0.55 * title
-        + 0.30 * f64::from(u8::from(artist_ok))
-        + 0.15
-            * if tight {
-                1.0
-            } else if near {
-                0.7
-            } else {
-                0.0
-            })
-    .min(0.99);
-
-    if !artist_ok {
-        // Same name and length by another performer is typically a cover.
-        let unnamed = artists.is_empty() || candidate.artists.is_empty();
-        let verdict = if unnamed || (title >= 0.95 && tight) {
-            Uncertain
-        } else {
-            Different
+        let duration = match (reference.duration, candidate.duration) {
+            (Some(a), Some(b)) => Some((seconds_between(a, b), a.as_secs_f64())),
+            _ => None,
         };
-        return Assessment::new(verdict, score, "performer not confirmed");
-    }
-    if (title >= 0.95 && near) || (title >= 0.90 && tight) {
-        Assessment::new(Same, score, "title, performer and duration agree")
-    } else {
-        Assessment::new(Uncertain, score, "identity not fully verified")
+        if let Some((diff, expected)) = duration
+            && diff > (expected * 0.08).max(15.0)
+        {
+            return Assessment::new(Different, title * 0.4, "duration differs");
+        }
+
+        let tight = duration.is_some_and(|(diff, expected)| diff <= (expected * 0.02).max(3.0));
+        let near = duration.is_some_and(|(diff, expected)| diff <= near_seconds(expected));
+        let score = (0.55 * title
+            + 0.30 * f64::from(u8::from(artist_ok))
+            + 0.15
+                * if tight {
+                    1.0
+                } else if near {
+                    0.7
+                } else {
+                    0.0
+                })
+        .min(0.99);
+
+        if !artist_ok {
+            // Same name and length by another performer is typically a cover.
+            let unnamed = artists.is_empty() || candidate.artists.is_empty();
+            let verdict = if unnamed || (title >= 0.95 && tight) {
+                Uncertain
+            } else {
+                Different
+            };
+            return Assessment::new(verdict, score, "performer not confirmed");
+        }
+        if (title >= 0.95 && near) || (title >= 0.90 && tight) {
+            Assessment::new(Same, score, "title, performer and duration agree")
+        } else {
+            Assessment::new(Uncertain, score, "identity not fully verified")
+        }
     }
 }
 

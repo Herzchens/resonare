@@ -254,3 +254,51 @@ fn query_prefers_official_and_title_match() {
     let b = score_query(&q, &other, 0).unwrap_or(0.0);
     assert!(a > b, "{a} <= {b}");
 }
+
+/// The quick answer for many comparisons is that of `verify`, whatever is
+/// compared with what.
+#[test]
+fn an_identity_agrees_with_verify() {
+    let mut tracks: Vec<TrackInfo> = Vec::new();
+    for (a, b, _) in labelled() {
+        tracks.extend([a, b]);
+    }
+    for title in [
+        "HelloWorld",
+        "Hello World",
+        "Đừng Làm Trái Tim Anh Đau",
+        "Dung Lam Trai Tim Anh Dau (feat. Someone)",
+        "Adele - Hello",
+        "Hello",
+        "la la la la",
+        "la",
+        "晴天",
+        "周杰倫 - 晴天 (Live)",
+        "!!!",
+    ] {
+        for artist in ["Adele", "周杰倫", ""] {
+            for seconds in [0, 100, 107] {
+                tracks.push(track(title, artist, seconds));
+            }
+        }
+    }
+    let mut coded = track("Entirely Another Name", "Nobody", 900);
+    coded.isrc = Some("usrc17607839".into());
+    tracks.push(coded.clone());
+    coded.id = "other".into();
+    coded.title = "Hello".into();
+    coded.duration = None;
+    coded.isrc = Some("USRC17607839".into());
+    tracks.push(coded);
+
+    let identities: Vec<Identity> = tracks.iter().map(Identity::new).collect();
+    let mut same = 0;
+    for (a, ia) in tracks.iter().zip(&identities) {
+        for (b, ib) in tracks.iter().zip(&identities) {
+            let expected = verify(a, b).verdict == Verdict::Same;
+            assert_eq!(ia.is_same(ib), expected, "{a:?}\n{b:?}");
+            same += usize::from(expected && a.id != b.id);
+        }
+    }
+    assert!(same > 50, "too few pairs match to tell: {same}");
+}
