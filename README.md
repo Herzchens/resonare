@@ -34,9 +34,9 @@ cargo run --example resolve -- "artist title"
 
 ## Providers
 
-Each provider is a Cargo feature, and `all-providers` (default) enables all of them: `youtube` (also YouTube Music), `spotify`, `soundcloud`, `apple`, `deezer`, `netease`, `qqmusic`, `bilibili`, `niconico`, `audius`, `jamendo`, `bandcamp`, `hearthis`, `archive`, `gdrive`, `twitch`, `radio`, `direct`. `lyrics` adds the lyrics engine.
+Each provider is a Cargo feature, and `all-providers` (default) enables all of them: `youtube` (also YouTube Music), `spotify`, `soundcloud`, `apple`, `deezer`, `netease`, `qqmusic`, `bilibili`, `niconico`, `audius`, `jamendo`, `audiomack`, `bandcamp`, `hearthis`, `archive`, `gdrive`, `twitch`, `radio`, `direct`. `lyrics` adds the lyrics engine.
 
-Not every provider can deliver audio. For metadata-only items, `resolve_audio` looks for the same recording on the providers in `audio_order` and reports the substitution. Spotify and Jamendo need credentials in `ResonareConfig::credentials`; `Resonare::status` shows what was initialised and `health_check` contacts a provider.
+Not every provider can deliver audio. For metadata-only items, `resolve_audio` looks for the same recording on the providers in `audio_order` and reports the substitution. Spotify, Jamendo and Audiomack need credentials in `ResonareConfig::credentials`; `Resonare::status` shows what was initialised and `health_check` contacts a provider.
 
 Providers are third-party services without compatibility promises, and their terms apply to your use of them.
 

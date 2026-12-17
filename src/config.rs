@@ -84,6 +84,8 @@ pub struct ProviderCredentials {
     pub spotify_client_id: Option<String>,
     pub spotify_client_secret: Option<String>,
     pub jamendo_client_id: Option<String>,
+    pub audiomack_consumer_key: Option<String>,
+    pub audiomack_consumer_secret: Option<String>,
     pub audius_app_name: Option<String>,
     pub youtube_cookie: Option<String>,
     pub netease_cookie: Option<String>,
