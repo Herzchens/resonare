@@ -12,6 +12,8 @@ use crate::types::ProviderId;
 pub mod apple;
 #[cfg(feature = "archive")]
 pub mod archive;
+#[cfg(feature = "audiomack")]
+pub mod audiomack;
 #[cfg(feature = "audius")]
 pub mod audius;
 #[cfg(feature = "bandcamp")]
@@ -140,6 +142,7 @@ pub fn build(id: ProviderId, ctx: &ProviderContext) -> Result<Arc<dyn Provider>>
         ProviderId::NicoNico => provider!("niconico", niconico::NicoNico::new(ctx)),
         ProviderId::Audius => provider!("audius", audius::Audius::new(ctx)),
         ProviderId::Jamendo => provider!("jamendo", jamendo::Jamendo::new(ctx)),
+        ProviderId::Audiomack => provider!("audiomack", audiomack::Audiomack::new(ctx)),
         ProviderId::Bandcamp => provider!("bandcamp", bandcamp::Bandcamp::new(ctx)),
         ProviderId::HearThis => provider!("hearthis", hearthis::HearThis::new(ctx)),
         ProviderId::InternetArchive => provider!("archive", archive::InternetArchive::new(ctx)),

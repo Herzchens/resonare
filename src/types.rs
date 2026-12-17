@@ -19,6 +19,7 @@ pub enum ProviderId {
     NicoNico,
     Audius,
     Jamendo,
+    Audiomack,
     Bandcamp,
     HearThis,
     InternetArchive,
@@ -31,7 +32,7 @@ pub enum ProviderId {
 }
 
 impl ProviderId {
-    pub const ALL: [ProviderId; 19] = [
+    pub const ALL: [ProviderId; 20] = [
         Self::YouTube,
         Self::YouTubeMusic,
         Self::Spotify,
@@ -44,6 +45,7 @@ impl ProviderId {
         Self::NicoNico,
         Self::Audius,
         Self::Jamendo,
+        Self::Audiomack,
         Self::Bandcamp,
         Self::HearThis,
         Self::InternetArchive,
@@ -68,6 +70,7 @@ impl ProviderId {
             Self::NicoNico => "niconico",
             Self::Audius => "audius",
             Self::Jamendo => "jamendo",
+            Self::Audiomack => "audiomack",
             Self::Bandcamp => "bandcamp",
             Self::HearThis => "hearthis",
             Self::InternetArchive => "archive",
@@ -98,6 +101,7 @@ impl ProviderId {
             Self::NicoNico => "NicoNico",
             Self::Audius => "Audius",
             Self::Jamendo => "Jamendo",
+            Self::Audiomack => "Audiomack",
             Self::Bandcamp => "Bandcamp",
             Self::HearThis => "hearthis.at",
             Self::InternetArchive => "Internet Archive",
@@ -133,6 +137,7 @@ impl FromStr for ProviderId {
             "niconico" | "nico" => Self::NicoNico,
             "audius" => Self::Audius,
             "jamendo" => Self::Jamendo,
+            "audiomack" => Self::Audiomack,
             "bandcamp" | "bc" => Self::Bandcamp,
             "hearthis" | "hearthis.at" => Self::HearThis,
             "archive" | "internetarchive" | "ia" => Self::InternetArchive,
