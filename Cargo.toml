@@ -11,8 +11,8 @@ repository = "https://github.com/Herzchens/resonare"
 default = ["all-providers", "lyrics"]
 all-providers = [
     "youtube", "spotify", "soundcloud", "apple", "deezer", "netease", "qqmusic",
-    "bilibili", "niconico", "audius", "jamendo", "bandcamp", "archive", "gdrive",
-    "twitch", "radio", "direct",
+    "bilibili", "niconico", "audius", "jamendo", "bandcamp", "hearthis", "archive",
+    "gdrive", "twitch", "radio", "direct",
 ]
 youtube = ["dep:rquickjs", "dep:sha1"]
 spotify = ["dep:hmac", "dep:sha1", "dep:base64"]
@@ -26,6 +26,7 @@ niconico = []
 audius = []
 jamendo = []
 bandcamp = []
+hearthis = []
 archive = []
 gdrive = []
 radio = ["direct"]

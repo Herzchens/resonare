@@ -162,6 +162,7 @@ impl Default for ResonareConfig {
                 P::NicoNico,
                 P::Audius,
                 P::Bandcamp,
+                P::HearThis,
                 P::InternetArchive,
                 P::GoogleDrive,
                 P::Twitch,
