@@ -2,56 +2,81 @@ use std::time::Duration;
 
 use crate::types::ProviderId;
 
+/// The result of this crate.
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 /// Typed resolution failure. Messages never carry credentials or signed URLs.
 #[derive(Debug, Clone, thiserror::Error)]
+#[non_exhaustive]
 pub enum Error {
+    /// The input, or the capability asked for, is not supported.
     #[error("unsupported input or capability: {0}")]
     Unsupported(String),
+    /// Nothing matches, or the item does not exist.
     #[error("not found: {0}")]
     NotFound(String),
+    /// Credentials are missing, expired or refused.
     #[error("{provider}: authentication required or rejected: {reason}")]
     Auth {
+        /// The provider it happened on.
         provider: ProviderId,
+        /// What is known of the cause.
         reason: String,
     },
+    /// The provider asks for fewer requests.
     #[error("{provider}: rate limited")]
     RateLimited {
+        /// The provider it happened on.
         provider: ProviderId,
+        /// How long it asked to wait.
         retry_after: Option<Duration>,
     },
     /// Geo restriction, premium only, DRM, age gate, private item and similar.
     #[error("{provider}: access denied: {reason}")]
     AccessDenied {
+        /// The provider it happened on.
         provider: ProviderId,
+        /// What is known of the cause.
         reason: String,
     },
+    /// The provider failed or offers no usable answer.
     #[error("{provider}: unavailable: {reason}")]
     Unavailable {
+        /// The provider it happened on.
         provider: ProviderId,
+        /// What is known of the cause.
         reason: String,
     },
+    /// The request did not complete.
     #[error("network error: {0}")]
     Network(String),
+    /// The answer does not have the expected form.
     #[error("{provider}: unexpected response: {context}")]
     Parse {
+        /// The provider it happened on.
         provider: ProviderId,
+        /// What was being read.
         context: String,
     },
+    /// The address is private, or not HTTP.
     #[error("request blocked by URL policy: {0}")]
     Blocked(String),
+    /// The answer is larger than the configuration allows.
     #[error("resource limit exceeded: {0}")]
     LimitExceeded(String),
+    /// A time limit passed.
     #[error("operation timed out")]
     Timeout,
+    /// No other provider has a recording that was verified to be the same.
     #[error("no verified matching recording")]
     NoVerifiedMatch,
+    /// The provider is not configured, or was not built.
     #[error("provider disabled or not configured: {0}")]
     Disabled(ProviderId),
 }
 
 impl Error {
+    /// An [`Error::Parse`].
     pub fn parse(provider: ProviderId, context: impl Into<String>) -> Self {
         Self::Parse {
             provider,
@@ -59,6 +84,7 @@ impl Error {
         }
     }
 
+    /// An [`Error::Unavailable`].
     pub fn unavailable(provider: ProviderId, reason: impl Into<String>) -> Self {
         Self::Unavailable {
             provider,
@@ -66,6 +92,7 @@ impl Error {
         }
     }
 
+    /// An [`Error::AccessDenied`].
     pub fn denied(provider: ProviderId, reason: impl Into<String>) -> Self {
         Self::AccessDenied {
             provider,
@@ -73,6 +100,7 @@ impl Error {
         }
     }
 
+    /// An [`Error::Auth`].
     pub fn auth(provider: ProviderId, reason: impl Into<String>) -> Self {
         Self::Auth {
             provider,
@@ -103,8 +131,9 @@ impl Error {
     }
 }
 
-impl From<reqwest::Error> for Error {
-    fn from(err: reqwest::Error) -> Self {
+impl Error {
+    /// Not a `From`, which would make `reqwest` part of the public API.
+    pub(crate) fn from_http(err: reqwest::Error) -> Self {
         if err.is_timeout() {
             return Self::Timeout;
         }

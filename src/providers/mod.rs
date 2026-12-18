@@ -106,6 +106,13 @@ mod tests {
 }
 
 /// Dependencies shared by providers.
+#[cfg_attr(
+    not(all(feature = "all-providers", feature = "lyrics")),
+    allow(
+        dead_code,
+        reason = "a build with few providers needs only some of these"
+    )
+)]
 #[derive(Debug, Clone)]
 pub struct ProviderContext {
     pub http: Http,

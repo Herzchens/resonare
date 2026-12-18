@@ -82,14 +82,14 @@ impl Pace {
 
 #[derive(Debug)]
 pub(crate) struct Limiter {
-    providers: [Pace; ProviderId::ALL.len()],
+    providers: [Pace; ProviderId::EVERY.len()],
     together: Pace,
 }
 
 impl Limiter {
     pub fn new(rates: &RequestRates) -> Self {
         Self {
-            providers: ProviderId::ALL.map(|id| Pace::new(rates.of(id))),
+            providers: ProviderId::EVERY.map(|id| Pace::new(rates.of(id))),
             together: Pace::new(rates.together),
         }
     }
@@ -216,7 +216,7 @@ mod tests {
     async fn only_youtube_is_paced_by_default() {
         let limiter = Limiter::new(&RequestRates::default());
         let start = Instant::now();
-        for id in ProviderId::ALL {
+        for id in ProviderId::EVERY {
             if matches!(id, ProviderId::YouTube | ProviderId::YouTubeMusic) {
                 continue;
             }

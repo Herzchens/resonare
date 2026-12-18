@@ -586,7 +586,7 @@ mod live {
         let service = service(LyricsProvider::ALL.to_vec());
         let enabled = LyricsConfig::default().providers;
         let mut unhealthy = Vec::new();
-        for provider in LyricsProvider::ALL {
+        for &provider in LyricsProvider::ALL {
             let health = service.health(provider).await;
             println!("health {}: {health:?}", provider.key());
             // Opt-in providers are reported but do not gate the run.

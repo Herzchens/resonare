@@ -6,13 +6,19 @@ use url::Url;
 use crate::error::{Error, Result};
 use crate::types::{Collection, EntityKind, MediaSource, ProviderId, TrackInfo};
 
+/// What a provider can do. Everything is off by default.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Capabilities {
+    /// Finds tracks by text.
     pub search: bool,
     /// Entity kinds accepted by `search` besides tracks.
     pub search_albums: bool,
+    /// See `search_albums`.
     pub search_artists: bool,
+    /// See `search_albums`.
     pub search_playlists: bool,
+    /// Lists the tracks of albums, artists or playlists.
     pub collections: bool,
     /// `resolve_audio` can return a full-length stream.
     pub audio: bool,
@@ -24,12 +30,16 @@ pub struct Capabilities {
 
 /// What a link points at on a provider.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Link {
+    /// The kind of item.
     pub kind: EntityKind,
+    /// Identifier at the provider.
     pub id: String,
 }
 
 impl Link {
+    /// A link to an item of `kind`.
     pub fn new(kind: EntityKind, id: impl Into<String>) -> Self {
         Self {
             kind,
@@ -38,16 +48,22 @@ impl Link {
     }
 }
 
+/// A text search on one provider.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct SearchRequest {
+    /// The words to look for.
     pub query: String,
+    /// The kind of item wanted.
     pub kind: EntityKind,
+    /// Most results to return.
     pub limit: usize,
     /// Preferred vocal language hint (BCP-47-like), if any.
     pub language: Option<String>,
 }
 
 impl SearchRequest {
+    /// A search for tracks in any language.
     pub fn tracks(query: impl Into<String>, limit: usize) -> Self {
         Self {
             query: query.into(),
@@ -60,27 +76,61 @@ impl SearchRequest {
 
 /// A non-track search hit (album, artist or playlist).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CollectionSummary {
+    /// Where it was found.
     pub provider: ProviderId,
+    /// Album, artist or playlist.
     pub kind: EntityKind,
+    /// Identifier at the provider.
     pub id: String,
+    /// Public page.
     pub url: String,
+    /// Name of it.
     pub title: String,
+    /// Artist or curator, when stated.
     pub author: Option<String>,
+    /// Number of tracks, when stated.
     pub track_count: Option<usize>,
 }
 
+impl CollectionSummary {
+    /// A hit of which the author and the number of tracks are not known.
+    pub fn new(
+        provider: ProviderId,
+        kind: EntityKind,
+        id: impl Into<String>,
+        url: impl Into<String>,
+        title: impl Into<String>,
+    ) -> Self {
+        Self {
+            provider,
+            kind,
+            id: id.into(),
+            url: url.into(),
+            title: title.into(),
+            author: None,
+            track_count: None,
+        }
+    }
+}
+
+/// One search result.
 #[derive(Debug, Clone)]
 pub enum SearchHit {
+    /// A track.
     Track(Box<TrackInfo>),
+    /// An album, artist or playlist.
     Collection(CollectionSummary),
 }
 
 impl SearchHit {
+    /// Wraps a track.
     pub fn track(track: TrackInfo) -> Self {
         Self::Track(Box::new(track))
     }
 
+    /// The track, unless this is a collection.
     pub fn into_track(self) -> Option<TrackInfo> {
         match self {
             Self::Track(track) => Some(*track),
@@ -89,10 +139,14 @@ impl SearchHit {
     }
 }
 
+/// One music service. Implement it to add your own and pass it to
+/// [`Resonare::with_providers`](crate::Resonare::with_providers).
 #[async_trait]
 pub trait Provider: Send + Sync {
+    /// Which provider this is.
     fn id(&self) -> ProviderId;
 
+    /// What it can do. Methods of a missing capability are not called.
     fn capabilities(&self) -> Capabilities;
 
     /// Recognises a public link of this provider. Must not perform I/O.
@@ -104,10 +158,12 @@ pub trait Provider: Send + Sync {
         Ok(None)
     }
 
+    /// Finds items by text, best first.
     async fn search(&self, _request: &SearchRequest) -> Result<Vec<SearchHit>> {
         Err(Error::Unsupported(format!("{} search", self.id())))
     }
 
+    /// Metadata of one track.
     async fn track(&self, id: &str) -> Result<TrackInfo>;
 
     /// Album, artist top tracks or playlist, truncated at `limit`.

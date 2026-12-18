@@ -180,7 +180,11 @@ impl GoogleDrive {
         let length = header(CONTENT_RANGE).and_then(|r| r.rsplit_once('/')?.1.parse().ok());
         if content_type.starts_with("text/html") {
             let host = response.url().host_str().unwrap_or("").to_owned();
-            let head = response.chunk().await?.unwrap_or_default();
+            let head = response
+                .chunk()
+                .await
+                .map_err(Error::from_http)?
+                .unwrap_or_default();
             return Err(page_error(&host, &String::from_utf8_lossy(&head)));
         }
         let name = name.ok_or_else(|| Error::parse(ID, "download without a file name"))?;

@@ -484,6 +484,7 @@ async fn a_hung_fallback_ends_at_its_deadline_and_cancels_everything() {
     assert!(r.is_available(YouTube, Operation::Audio));
 }
 
+#[cfg(feature = "http-client")]
 #[tokio::test]
 async fn the_host_tuning_shapes_the_client_requests_use() {
     use std::io::{Read, Write};

@@ -622,7 +622,7 @@ impl Spotify {
 
     /// Server clock, for hosts whose clock would invalidate the TOTP.
     async fn server_time(&self) -> Result<u64> {
-        let request = self.http.client().head(HOME).header(USER_AGENT, BROWSER);
+        let request = self.http.raw().head(HOME).header(USER_AGENT, BROWSER);
         let response = self.http.send(ID, request).await?;
         response
             .headers()

@@ -10,7 +10,7 @@ use futures_util::stream::{FuturesUnordered, StreamExt};
 use url::Url;
 
 use crate::cache::Bounded;
-#[cfg(test)]
+#[cfg(all(test, feature = "http-client"))]
 use crate::config::ClientTuning;
 use crate::config::ResonareConfig;
 use crate::error::{Error, Result};
@@ -32,7 +32,9 @@ const BREAKER_THRESHOLD: u32 = 3;
 const BREAKER_BASE: Duration = Duration::from_secs(30);
 const BREAKER_MAX: Duration = Duration::from_secs(300);
 
+/// How to resolve an input.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct ResolveOptions {
     /// `None` selects providers automatically.
     pub provider: Option<ProviderId>,
@@ -40,6 +42,7 @@ pub struct ResolveOptions {
     pub language: Option<String>,
     /// Requested version keyword (`live`, `cover`, ...).
     pub version: Option<String>,
+    /// How far playback may stray from the item found.
     pub mode: MatchMode,
     /// `false` returns choices instead of picking.
     pub auto_select: bool,
@@ -57,9 +60,12 @@ impl Default for ResolveOptions {
     }
 }
 
+/// What an input turned out to be.
 #[derive(Debug, Clone)]
 pub enum Resolution {
+    /// One track.
     Track(Box<TrackInfo>),
+    /// An album, artist or playlist.
     Collection(Box<Collection>),
     /// The caller must choose; either manual selection or ambiguity.
     Choices(Vec<TrackInfo>),
@@ -67,8 +73,11 @@ pub enum Resolution {
 
 /// A playable stream and the item it actually comes from.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct AudioResolution {
+    /// The stream.
     pub source: MediaSource,
+    /// The item it belongs to.
     pub track: TrackInfo,
     /// The stream comes from a different provider item than requested.
     pub substituted: bool,
@@ -76,23 +85,34 @@ pub struct AudioResolution {
 
 /// What a breaker guards: a provider that cannot search may still play.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Operation {
+    /// Finding items by text.
     Search,
+    /// Reading metadata.
     Catalog,
+    /// Getting streams.
     Audio,
 }
 
 /// Passive health observed from real traffic.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct HealthState {
+    /// Operations that worked.
     pub successes: u64,
+    /// Operations that failed through a fault of the provider.
     pub failures: u64,
+    /// Failures since the last success.
     pub consecutive_failures: u32,
+    /// The provider is left out until then.
     pub open_until: Option<Instant>,
+    /// The latest failure.
     pub last_error: Option<String>,
 }
 
 impl HealthState {
+    /// Whether the provider is being asked at present.
     pub fn is_available(&self) -> bool {
         self.open_until.is_none_or(|until| Instant::now() >= until)
     }
@@ -110,18 +130,29 @@ impl HealthState {
     }
 }
 
+/// An initialised provider and how it is doing.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct ProviderStatus {
+    /// The provider.
     pub id: ProviderId,
+    /// What it can do.
     pub capabilities: Capabilities,
+    /// What real traffic showed.
     pub health: HealthState,
 }
 
+/// Entries in each cache.
 #[derive(Debug, Clone, Copy, Default)]
+#[non_exhaustive]
 pub struct CacheStats {
+    /// Text queries.
     pub search: u64,
+    /// Tracks.
     pub metadata: u64,
+    /// Audio addresses.
     pub stream: u64,
+    /// Answers such as "not found".
     pub negative: u64,
 }
 
@@ -164,6 +195,7 @@ fn stream_lifetime(source: &Arc<MediaSource>) -> Option<Duration> {
 }
 
 impl Resonare {
+    /// Initialises the configured providers. Makes no requests.
     pub fn new(config: ResonareConfig) -> Result<Self> {
         let http = Self::http_for(&config)?;
         let config = Arc::new(config);
@@ -239,14 +271,17 @@ impl Resonare {
         }
     }
 
+    /// The configuration in use.
     pub fn config(&self) -> &ResonareConfig {
         &self.inner.config
     }
 
+    /// The HTTP client all providers share.
     pub fn http(&self) -> &Http {
         &self.inner.http
     }
 
+    /// One initialised provider.
     pub fn provider(&self, id: ProviderId) -> Result<&Arc<dyn Provider>> {
         self.inner
             .providers
@@ -262,6 +297,7 @@ impl Resonare {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Every initialised provider.
     pub fn status(&self) -> Vec<ProviderStatus> {
         let health = self.health_map();
         self.inner
@@ -437,6 +473,7 @@ impl Resonare {
         }
     }
 
+    /// Metadata of one item, from the cache when possible.
     pub async fn track(&self, id: ProviderId, item: &str) -> Result<TrackInfo> {
         let provider = self.provider(id)?;
         self.inner.described.total.add();
@@ -880,7 +917,7 @@ impl Resonare {
     pub fn metrics(&self) -> Metrics {
         let inner = &self.inner;
         Metrics {
-            providers: ProviderId::ALL
+            providers: ProviderId::EVERY
                 .into_iter()
                 .map(|id| (id, inner.http.request_counts(id)))
                 .filter(|(_, counts)| counts.requests > 0)
@@ -891,6 +928,7 @@ impl Resonare {
         }
     }
 
+    /// Counts the cached entries.
     pub async fn cache_stats(&self) -> CacheStats {
         CacheStats {
             search: self.inner.search.entry_total().await,
@@ -900,6 +938,7 @@ impl Resonare {
         }
     }
 
+    /// Forgets everything cached.
     pub fn clear_caches(&self) {
         self.inner.search.clear();
         self.inner.metadata.clear();
