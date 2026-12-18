@@ -9,6 +9,7 @@ use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use serde::de::DeserializeOwned;
 use tokio::sync::{Semaphore, SemaphorePermit};
 
+use crate::config::{ClientTuning, RequestRates};
 use crate::limit::Limiter;
 use crate::metrics::{RequestCounts, Traffic};
 use url::{Host, Url};
@@ -192,7 +193,14 @@ impl Http {
         max_body: usize,
         allow_private: bool,
     ) -> Result<Self> {
-        Self::tuned(timeout, max_concurrent, max_body, allow_private, None)
+        Self::tuned(
+            timeout,
+            max_concurrent,
+            max_body,
+            allow_private,
+            &RequestRates::default(),
+            None,
+        )
     }
 
     pub(crate) fn tuned(
@@ -200,7 +208,8 @@ impl Http {
         max_concurrent: usize,
         max_body: usize,
         allow_private: bool,
-        tuning: Option<&crate::config::ClientTuning>,
+        rates: &RequestRates,
+        tuning: Option<&ClientTuning>,
     ) -> Result<Self> {
         let mut builder = guarded_client_builder(allow_private);
         if let Some(tuning) = tuning {
@@ -210,7 +219,7 @@ impl Http {
             client: builder.build()?,
             permits: Arc::new(Semaphore::new(max_concurrent.max(1))),
             traffic: Arc::default(),
-            limiter: Arc::default(),
+            limiter: Arc::new(Limiter::new(rates)),
             bytes: Arc::new(Semaphore::new(BODY_BUDGET_KIB.max(max_body.div_ceil(1024)))),
             max_body,
             timeout,

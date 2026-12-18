@@ -196,6 +196,7 @@ impl Resonare {
             config.max_concurrent_requests,
             config.max_response_bytes,
             config.allow_private_networks,
+            &config.request_rates,
             config.client_tuning.as_ref(),
         )
     }
