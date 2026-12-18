@@ -125,7 +125,9 @@ pub struct ProviderCredentials {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ResonareConfig {
-    /// Providers to initialise. Disabled providers allocate nothing.
+    /// Providers to initialise. Others allocate nothing. The default leaves out
+    /// those without their Cargo feature and those that need credentials;
+    /// naming one without its feature is an error.
     pub providers: Vec<ProviderId>,
     /// Search order for automatic provider selection.
     pub search_order: Vec<ProviderId>,
@@ -199,7 +201,10 @@ impl Default for ResonareConfig {
                 P::Twitch,
                 P::Radio,
                 P::Direct,
-            ],
+            ]
+            .into_iter()
+            .filter(|p| p.is_built())
+            .collect(),
             search_order: vec![
                 P::YouTubeMusic,
                 P::Deezer,
@@ -282,5 +287,19 @@ mod tests {
         assert_eq!(config.primary_market(), "VN");
         config.markets.clear();
         assert_eq!(config.market_codes(), ["US"]);
+    }
+
+    #[test]
+    fn the_default_configuration_works_with_any_set_of_features() {
+        for id in ProviderId::ALL {
+            let config = ResonareConfig {
+                providers: vec![id],
+                ..ResonareConfig::default()
+            };
+            assert_eq!(crate::Resonare::new(config).is_ok(), id.is_built(), "{id}");
+        }
+        crate::Resonare::new(ResonareConfig::default())
+            .map(drop)
+            .unwrap();
     }
 }
