@@ -81,6 +81,31 @@ impl ProviderId {
         }
     }
 
+    /// Whether the Cargo feature of this provider is enabled.
+    pub const fn is_built(self) -> bool {
+        match self {
+            Self::YouTube | Self::YouTubeMusic => cfg!(feature = "youtube"),
+            Self::Spotify => cfg!(feature = "spotify"),
+            Self::SoundCloud => cfg!(feature = "soundcloud"),
+            Self::AppleMusic => cfg!(feature = "apple"),
+            Self::Deezer => cfg!(feature = "deezer"),
+            Self::NetEase => cfg!(feature = "netease"),
+            Self::QqMusic => cfg!(feature = "qqmusic"),
+            Self::Bilibili => cfg!(feature = "bilibili"),
+            Self::NicoNico => cfg!(feature = "niconico"),
+            Self::Audius => cfg!(feature = "audius"),
+            Self::Jamendo => cfg!(feature = "jamendo"),
+            Self::Audiomack => cfg!(feature = "audiomack"),
+            Self::Bandcamp => cfg!(feature = "bandcamp"),
+            Self::HearThis => cfg!(feature = "hearthis"),
+            Self::InternetArchive => cfg!(feature = "archive"),
+            Self::GoogleDrive => cfg!(feature = "gdrive"),
+            Self::Twitch => cfg!(feature = "twitch"),
+            Self::Radio => cfg!(feature = "radio"),
+            Self::Direct => cfg!(feature = "direct"),
+        }
+    }
+
     /// Whether one service answers for all of it. Direct links and stations
     /// lead to any server, and one that fails or is busy says nothing about the next.
     pub(crate) const fn is_one_service(self) -> bool {
