@@ -1,0 +1,14 @@
+# Changelog
+
+Before 1.0 a minor version may change the API.
+
+## 0.1.0 (unreleased)
+
+First release. For those who used the crate from Git:
+
+- `cache`, `error`, `metrics`, `providers`, `resolver` and `types` are private. What they offered to hosts is at the root, such as `resonare::ProviderStatus`.
+- Most structs and enums are `#[non_exhaustive]`. Take the default or call `new`, then set fields. `Collection`, `CollectionSummary` and `Rendition` have a `new` for this.
+- `ProviderId::ALL` and `LyricsProvider::ALL` are slices.
+- `net::guarded_client_builder`, `net::Http::client` and `ClientTuning::new` need the feature `http-client`. Nothing else shows types of `reqwest`.
+- `net::Http::fetch` downloads a link that came from a user.
+- The default configuration leaves out providers that are not built. It used to be refused unless all of them were.

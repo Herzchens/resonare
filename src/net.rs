@@ -20,7 +20,7 @@ use crate::types::ProviderId;
 const MAX_REDIRECTS: usize = 5;
 
 /// True for globally routable unicast addresses only.
-pub fn is_public_ip(ip: IpAddr) -> bool {
+pub(crate) fn is_public_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_public_v4(v4),
         IpAddr::V6(v6) => is_public_v6(v6),
@@ -143,8 +143,14 @@ fn crypto_provider(graviola: bool) -> rustls::crypto::CryptoProvider {
     rustls::crypto::aws_lc_rs::default_provider()
 }
 
-/// Builds a guarded client. Used by Resonare and by hosts that fetch media.
+/// Builds a client that only reaches public addresses, for hosts that fetch
+/// the media themselves.
+#[cfg(feature = "http-client")]
 pub fn guarded_client_builder(allow_private: bool) -> reqwest::ClientBuilder {
+    client_builder(allow_private)
+}
+
+pub(crate) fn client_builder(allow_private: bool) -> reqwest::ClientBuilder {
     ensure_crypto_provider();
     let redirect = reqwest::redirect::Policy::custom(move |attempt| {
         if attempt.previous().len() >= MAX_REDIRECTS {
@@ -173,6 +179,13 @@ const BODY_BUDGET_KIB: usize = 32 * 1024;
 const BODY_WAIT: Duration = Duration::from_secs(2);
 
 /// A small, cloneable HTTP facade shared by all providers.
+#[cfg_attr(
+    not(all(feature = "all-providers", feature = "lyrics")),
+    allow(
+        dead_code,
+        reason = "a build with few providers needs only some of these"
+    )
+)]
 #[derive(Debug, Clone)]
 pub struct Http {
     client: reqwest::Client,
@@ -186,8 +199,16 @@ pub struct Http {
     allow_private: bool,
 }
 
+#[cfg_attr(
+    not(all(feature = "all-providers", feature = "lyrics")),
+    allow(
+        dead_code,
+        reason = "a build with few providers needs only some of these"
+    )
+)]
 impl Http {
-    pub fn new(
+    #[cfg(test)]
+    pub(crate) fn new(
         timeout: Duration,
         max_concurrent: usize,
         max_body: usize,
@@ -211,12 +232,12 @@ impl Http {
         rates: &RequestRates,
         tuning: Option<&ClientTuning>,
     ) -> Result<Self> {
-        let mut builder = guarded_client_builder(allow_private);
+        let mut builder = client_builder(allow_private);
         if let Some(tuning) = tuning {
             builder = tuning.apply(builder);
         }
         Ok(Self {
-            client: builder.build()?,
+            client: builder.build().map_err(Error::from_http)?,
             permits: Arc::new(Semaphore::new(max_concurrent.max(1))),
             traffic: Arc::default(),
             limiter: Arc::new(Limiter::new(rates)),
@@ -228,28 +249,41 @@ impl Http {
     }
 
     /// Requests this client and its clones have sent for a provider.
-    pub fn request_counts(&self, provider: ProviderId) -> RequestCounts {
+    pub(crate) fn request_counts(&self, provider: ProviderId) -> RequestCounts {
         self.traffic.snapshot(provider)
     }
 
-    /// Underlying client for building requests.
+    /// The underlying client, to share its connections.
+    #[cfg(feature = "http-client")]
     pub fn client(&self) -> &reqwest::Client {
         &self.client
     }
 
-    pub fn timeout(&self) -> Duration {
+    pub(crate) fn raw(&self) -> &reqwest::Client {
+        &self.client
+    }
+
+    pub(crate) fn timeout(&self) -> Duration {
         self.timeout
     }
 
-    pub fn get(&self, url: impl AsRef<str>) -> reqwest::RequestBuilder {
+    pub(crate) fn get(&self, url: impl AsRef<str>) -> reqwest::RequestBuilder {
         self.client.get(url.as_ref())
     }
 
-    pub fn post(&self, url: impl AsRef<str>) -> reqwest::RequestBuilder {
+    pub(crate) fn post(&self, url: impl AsRef<str>) -> reqwest::RequestBuilder {
         self.client.post(url.as_ref())
     }
 
-    pub fn check_url(&self, url: &str) -> Result<Url> {
+    /// The body of a link that came from a user, at most `limit` bytes. The
+    /// address has to be public, also after redirects.
+    pub async fn fetch(&self, url: &str, limit: usize) -> Result<Vec<u8>> {
+        self.check_url(url)?;
+        self.download(ProviderId::Direct, self.get(url), limit)
+            .await
+    }
+
+    pub(crate) fn check_url(&self, url: &str) -> Result<Url> {
         let parsed = Url::parse(url).map_err(|_| Error::Blocked("invalid URL".into()))?;
         validate_url(&parsed, self.allow_private)?;
         Ok(parsed)
@@ -257,7 +291,7 @@ impl Http {
 
     /// Sends a request under the concurrency limit and timeout and maps the
     /// common status codes. The body is not read.
-    pub async fn send(
+    pub(crate) async fn send(
         &self,
         provider: ProviderId,
         request: reqwest::RequestBuilder,
@@ -274,7 +308,10 @@ impl Http {
         provider: ProviderId,
         request: reqwest::RequestBuilder,
     ) -> Result<(reqwest::Response, SemaphorePermit<'_>)> {
-        let request = request.timeout(self.timeout).build()?;
+        let request = request
+            .timeout(self.timeout)
+            .build()
+            .map_err(Error::from_http)?;
         validate_url(request.url(), self.allow_private)?;
         // Before the concurrency permit, so a paced provider holds none.
         self.limiter
@@ -302,7 +339,8 @@ impl Http {
             .client
             .execute(request)
             .await
-            .inspect_err(|_| counters.unreachable.add())?;
+            .inspect_err(|_| counters.unreachable.add())
+            .map_err(Error::from_http)?;
         let status = response.status();
         if status.is_success() {
             return Ok((response, permit));
@@ -338,14 +376,14 @@ impl Http {
     }
 
     /// Reads a body, failing as soon as it exceeds the configured maximum.
-    pub async fn read_body(&self, response: reqwest::Response) -> Result<Vec<u8>> {
+    pub(crate) async fn read_body(&self, response: reqwest::Response) -> Result<Vec<u8>> {
         let (body, _held) = self.read_within(response, self.max_body).await?;
         Ok(body)
     }
 
     /// A file of at most `limit` bytes, under the same admission as every
     /// provider request.
-    pub async fn download(
+    pub(crate) async fn download(
         &self,
         provider: ProviderId,
         request: reqwest::RequestBuilder,
@@ -373,7 +411,7 @@ impl Http {
         let mut held: Option<SemaphorePermit<'_>> = None;
         let mut stream = response.bytes_stream();
         while let Some(chunk) = stream.next().await {
-            let chunk = chunk?;
+            let chunk = chunk.map_err(Error::from_http)?;
             if chunk.len() > limit - body.len() {
                 return Err(too_big());
             }
@@ -399,7 +437,7 @@ impl Http {
         Ok((body, held))
     }
 
-    pub async fn text(
+    pub(crate) async fn text(
         &self,
         provider: ProviderId,
         request: reqwest::RequestBuilder,
@@ -410,7 +448,7 @@ impl Http {
         Ok(String::from_utf8_lossy(&body).into_owned())
     }
 
-    pub async fn json<T: DeserializeOwned>(
+    pub(crate) async fn json<T: DeserializeOwned>(
         &self,
         provider: ProviderId,
         request: reqwest::RequestBuilder,
@@ -605,5 +643,7 @@ mod tests {
         let name: Name = "localhost".parse().unwrap();
         assert!(resolver.resolve(name).await.is_err());
         assert!(http.check_url("http://127.0.0.1/").is_err());
+        let fetched = http.fetch("http://127.0.0.1/", 10).await;
+        assert!(matches!(fetched, Err(Error::Blocked(_))), "{fetched:?}");
     }
 }

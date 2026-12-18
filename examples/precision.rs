@@ -29,10 +29,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok_or("usage: precision <file.tsv>")?;
     let labels = std::fs::read_to_string(path)?;
     let resolver = Resonare::new(ResonareConfig::default())?;
-    let options = ResolveOptions {
-        auto_select: true,
-        ..ResolveOptions::default()
-    };
+    // Picks automatically, which is what is measured.
+    let options = ResolveOptions::default();
     let (mut total, mut picked, mut right) = (0, 0, 0);
     for line in labels.lines().filter(|l| !l.starts_with('#')) {
         let mut fields = line.split('\t');

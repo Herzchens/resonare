@@ -1,8 +1,8 @@
 //! Recording identity: is a candidate the same recording as a reference, and
 //! how well does it answer a free-text query.
 
-pub mod text;
-pub mod title;
+pub(crate) mod text;
+pub(crate) mod title;
 
 use std::time::Duration;
 
@@ -10,8 +10,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::types::{ProviderId, TrackInfo};
 use text::{compact, contains_phrase, fold, normalize, similarity, tokens};
-pub use title::{ParsedTitle, Version, parse};
+pub(crate) use title::{ParsedTitle, Version, parse};
 
+/// How far playback may stray from the item asked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MatchMode {
@@ -24,6 +25,7 @@ pub enum MatchMode {
     Best,
 }
 
+/// The outcome of comparing two recordings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
     /// Verified same recording.
@@ -34,10 +36,15 @@ pub enum Verdict {
     Different,
 }
 
+/// A [`Verdict`] and what led to it.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub struct Assessment {
+    /// The outcome.
     pub verdict: Verdict,
+    /// Likeness from 0 to 1.
     pub score: f64,
+    /// The deciding observation, for logs.
     pub reason: &'static str,
 }
 
@@ -155,6 +162,7 @@ pub struct Identity {
 }
 
 impl Identity {
+    /// Reads the texts of `track` once.
     pub fn new(track: &TrackInfo) -> Self {
         let title = parsed(track);
         let mut performers = artist_names(track);
@@ -310,8 +318,7 @@ impl Identity {
 
 /// What the user asked for in a free-text query.
 #[derive(Debug, Clone)]
-pub struct Query {
-    pub text: String,
+pub(crate) struct Query {
     parsed: ParsedTitle,
     tokens: Vec<String>,
     pub version: Option<Version>,
@@ -323,7 +330,6 @@ impl Query {
         let parsed = parse(text);
         let tokens = tokens(&fold(&normalize(text)));
         Self {
-            text: text.to_owned(),
             tokens,
             // "original" asks for the unmodified recording.
             version: version.and_then(Version::parse),
@@ -350,7 +356,7 @@ impl Query {
 
 /// Relevance of `candidate` for `query`; `None` rejects it. `rank` is the
 /// zero-based position the provider returned.
-pub fn score_query(query: &Query, candidate: &TrackInfo, rank: usize) -> Option<f64> {
+pub(crate) fn score_query(query: &Query, candidate: &TrackInfo, rank: usize) -> Option<f64> {
     // A station is not a recording, and its name need not have the genre or
     // country that was asked for: the directory knows best.
     if candidate.provider == ProviderId::Radio {
@@ -418,7 +424,7 @@ pub fn score_query(query: &Query, candidate: &TrackInfo, rank: usize) -> Option<
 
 /// True when the two best answers are distinct recordings that the query
 /// cannot tell apart.
-pub fn is_ambiguous(first: (&TrackInfo, f64), second: (&TrackInfo, f64)) -> bool {
+pub(crate) fn is_ambiguous(first: (&TrackInfo, f64), second: (&TrackInfo, f64)) -> bool {
     first.1 - second.1 < 0.015
         && first.0.official == second.0.official
         && verify(first.0, second.0).verdict == Verdict::Different
@@ -427,7 +433,7 @@ pub fn is_ambiguous(first: (&TrackInfo, f64), second: (&TrackInfo, f64)) -> bool
 /// True when a recording of the same name by someone else, scored about as
 /// high as the leader, is far more popular than it. The provider's order alone
 /// should not settle that.
-pub fn has_popular_namesake(leader: (&TrackInfo, f64), others: &[(TrackInfo, f64)]) -> bool {
+pub(crate) fn has_popular_namesake(leader: (&TrackInfo, f64), others: &[(TrackInfo, f64)]) -> bool {
     // Wider than any difference of rank, narrower than a word of the query
     // that only one of them covers.
     const REACH: f64 = 0.08;
@@ -447,7 +453,7 @@ pub fn has_popular_namesake(leader: (&TrackInfo, f64), others: &[(TrackInfo, f64
 /// True when the credit of this recording only says who uploaded it: anyone may
 /// publish a copy there, and a cover or a lyric video looks like the song. A
 /// channel the platform marks as official is trusted.
-pub fn is_unattested_upload(query: &str, track: &TrackInfo) -> bool {
+pub(crate) fn is_unattested_upload(query: &str, track: &TrackInfo) -> bool {
     use crate::types::ProviderId::{
         Bilibili, GoogleDrive, InternetArchive, NicoNico, SoundCloud, YouTube,
     };

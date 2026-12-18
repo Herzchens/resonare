@@ -4,26 +4,46 @@ use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
+/// A music service, or another place audio comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum ProviderId {
+    /// YouTube.
     YouTube,
+    /// YouTube Music.
     YouTubeMusic,
+    /// Spotify, metadata only.
     Spotify,
+    /// SoundCloud.
     SoundCloud,
+    /// Apple Music, metadata only.
     AppleMusic,
+    /// Deezer, metadata only.
     Deezer,
+    /// NetEase Cloud Music.
     NetEase,
+    /// QQ Music.
     QqMusic,
+    /// Bilibili.
     Bilibili,
+    /// NicoNico.
     NicoNico,
+    /// Audius.
     Audius,
+    /// Jamendo.
     Jamendo,
+    /// Audiomack.
     Audiomack,
+    /// Bandcamp.
     Bandcamp,
+    /// hearthis.at.
     HearThis,
+    /// Internet Archive.
     InternetArchive,
+    /// Public files on Google Drive.
     GoogleDrive,
+    /// Twitch channels, recordings and clips.
     Twitch,
     /// Broadcasts found in a station directory.
     Radio,
@@ -32,7 +52,10 @@ pub enum ProviderId {
 }
 
 impl ProviderId {
-    pub const ALL: [ProviderId; 20] = [
+    /// Every provider, also those this build leaves out.
+    pub const ALL: &'static [Self] = &Self::EVERY;
+
+    pub(crate) const EVERY: [Self; 20] = [
         Self::YouTube,
         Self::YouTubeMusic,
         Self::Spotify,
@@ -112,6 +135,7 @@ impl ProviderId {
         !matches!(self, Self::Direct | Self::Radio)
     }
 
+    /// Name to show to people.
     pub const fn display_name(self) -> &'static str {
         match self {
             Self::YouTube => "YouTube",
@@ -175,44 +199,63 @@ impl FromStr for ProviderId {
     }
 }
 
+/// The kind of an item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum EntityKind {
+    /// A recording.
     #[default]
     Track,
+    /// An album, single or EP.
     Album,
+    /// An artist or channel.
     Artist,
+    /// A playlist.
     Playlist,
+    /// A video.
     Video,
 }
 
 /// Metadata for one playable (or matchable) item on one provider.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct TrackInfo {
+    /// Where the item was found.
     pub provider: ProviderId,
     /// Provider-native identifier, sufficient to re-resolve the item.
     pub id: String,
     /// Canonical public page URL (never a signed stream URL).
     pub url: String,
+    /// Title as the provider gives it.
     pub title: String,
     /// Alternative or translated titles supplied by the provider.
     pub aliases: Vec<String>,
+    /// Performers, main ones first.
     pub artists: Vec<String>,
+    /// Album, when stated.
     pub album: Option<String>,
+    /// Length; `None` when unknown or live.
     pub duration: Option<Duration>,
+    /// International recording code, when stated.
     pub isrc: Option<String>,
+    /// Address of the cover.
     pub artwork: Option<String>,
     /// BCP-47-like vocal language only when the provider states it.
     pub language: Option<String>,
+    /// Marked explicit, when stated.
     pub explicit: Option<bool>,
     /// Provider marks this as an official catalog or artist upload.
     pub official: bool,
+    /// Plays or a similar count. Comparable within one provider only.
     pub popularity: Option<u64>,
+    /// A broadcast that is on now.
     pub live: bool,
 }
 
 impl TrackInfo {
+    /// A track of which only this is known.
     pub fn new(
         provider: ProviderId,
         id: impl Into<String>,
@@ -238,6 +281,7 @@ impl TrackInfo {
         }
     }
 
+    /// The artists, separated by commas.
     pub fn artist_line(&self) -> String {
         self.artists.join(", ")
     }
@@ -263,24 +307,61 @@ impl TrackInfo {
     }
 }
 
+/// An album, artist page or playlist with its tracks.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct Collection {
+    /// Where it was found.
     pub provider: ProviderId,
+    /// Album, artist or playlist.
     pub kind: EntityKind,
+    /// Identifier at the provider.
     pub id: String,
+    /// Public page.
     pub url: String,
+    /// Name of it.
     pub title: String,
+    /// Artist or curator, when stated.
     pub author: Option<String>,
+    /// Address of the cover.
     pub artwork: Option<String>,
+    /// The tracks, in order.
     pub tracks: Vec<TrackInfo>,
     /// Total reported by the provider, which may exceed `tracks.len()`.
     pub total: Option<usize>,
+    /// `tracks` was cut at the configured length.
     pub truncated: bool,
 }
 
+impl Collection {
+    /// An empty collection; the optional fields start unset.
+    pub fn new(
+        provider: ProviderId,
+        kind: EntityKind,
+        id: impl Into<String>,
+        url: impl Into<String>,
+        title: impl Into<String>,
+    ) -> Self {
+        Self {
+            provider,
+            kind,
+            id: id.into(),
+            url: url.into(),
+            title: title.into(),
+            author: None,
+            artwork: None,
+            tracks: Vec::new(),
+            total: None,
+            truncated: false,
+        }
+    }
+}
+
+/// How a stream is sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum Delivery {
     /// Single HTTP resource, range requests where `seekable`.
     Progressive,
@@ -292,33 +373,56 @@ pub enum Delivery {
     Broadcast,
 }
 
+/// The file format around the audio.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum Container {
+    /// WebM or Matroska.
     WebM,
+    /// Ogg.
     Ogg,
+    /// MP4 or M4A.
     Mp4,
+    /// Bare MP3 frames.
     Mp3,
+    /// Bare AAC frames (ADTS).
     Aac,
+    /// FLAC.
     Flac,
+    /// WAV.
     Wav,
+    /// AIFF.
     Aiff,
+    /// Core Audio Format.
     Caf,
+    /// MPEG transport stream.
     MpegTs,
+    /// Not stated by the provider.
     #[default]
     Unknown,
 }
 
+/// The compression of the audio.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum Codec {
+    /// Opus.
     Opus,
+    /// AAC.
     Aac,
+    /// MP3.
     Mp3,
+    /// Vorbis.
     Vorbis,
+    /// FLAC.
     Flac,
+    /// Apple Lossless.
     Alac,
+    /// Uncompressed.
     Pcm,
+    /// Not stated by the provider.
     #[default]
     Unknown,
 }
@@ -326,11 +430,25 @@ pub enum Codec {
 /// The same audio as a [`MediaSource`], encoded smaller.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct Rendition {
     /// As short lived and as secret as [`MediaSource::url`].
     pub url: String,
+    /// Bits a second.
     pub bitrate_bps: u32,
+    /// Size in bytes, when stated.
     pub content_length: Option<u64>,
+}
+
+impl Rendition {
+    /// A rendition of unknown length.
+    pub fn new(url: impl Into<String>, bitrate_bps: u32) -> Self {
+        Self {
+            url: url.into(),
+            bitrate_bps,
+            content_length: None,
+        }
+    }
 }
 
 impl fmt::Debug for Rendition {
@@ -344,19 +462,29 @@ impl fmt::Debug for Rendition {
 /// Everything required to fetch one audio stream.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct MediaSource {
+    /// Who serves it.
     pub provider: ProviderId,
     /// Often signed and short lived; never log or persist it.
     pub url: String,
     /// Request headers the delivery host requires (user agent, referer, ...).
     pub headers: Vec<(String, String)>,
+    /// When `url` stops working, when stated.
     pub expires_at: Option<SystemTime>,
+    /// How it is sent.
     pub delivery: Delivery,
+    /// The file format.
     pub container: Container,
+    /// The compression.
     pub codec: Codec,
+    /// Bits a second, when stated.
     pub bitrate_bps: Option<u32>,
+    /// Samples a second, when stated.
     pub sample_rate: Option<u32>,
+    /// Size in bytes, when stated.
     pub content_length: Option<u64>,
+    /// Range requests work.
     pub seekable: bool,
     /// Set when the provider only offers a short preview of the recording.
     pub preview: bool,
@@ -367,6 +495,7 @@ pub struct MediaSource {
 }
 
 impl MediaSource {
+    /// A plain HTTP resource of unknown format.
     pub fn progressive(provider: ProviderId, url: impl Into<String>) -> Self {
         Self {
             provider,
@@ -438,7 +567,7 @@ mod tests {
 
     #[test]
     fn provider_keys_round_trip() {
-        for provider in ProviderId::ALL {
+        for &provider in ProviderId::ALL {
             assert_eq!(provider.key().parse::<ProviderId>(), Ok(provider));
         }
     }

@@ -60,19 +60,26 @@ use crate::net::Http;
 use crate::types::{ProviderId, TrackInfo};
 use engine::{Limits, Outcome, SearchQuery, Source};
 
+/// A source of lyrics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum LyricsProvider {
+    /// LRCLIB, an open database.
     LrcLib,
+    /// NetEase Cloud Music.
     NetEase,
+    /// QQ Music.
     QqMusic,
+    /// KuGou.
     KuGou,
+    /// Kuwo.
     Kuwo,
 }
 
 impl LyricsProvider {
     /// Every implemented provider, in priority order.
-    pub const ALL: [LyricsProvider; 5] = [
+    pub const ALL: &'static [Self] = &[
         Self::LrcLib,
         Self::NetEase,
         Self::QqMusic,
@@ -80,6 +87,7 @@ impl LyricsProvider {
         Self::Kuwo,
     ];
 
+    /// Stable identifier for configuration and commands.
     pub const fn key(self) -> &'static str {
         match self {
             Self::LrcLib => "lrclib",
@@ -90,6 +98,7 @@ impl LyricsProvider {
         }
     }
 
+    /// Name to show to people.
     pub const fn display_name(self) -> &'static str {
         match self {
             Self::LrcLib => "LRCLIB",
@@ -113,7 +122,8 @@ impl FromStr for LyricsProvider {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let s = s.trim().to_ascii_lowercase().replace([' ', '-', '_'], "");
         Self::ALL
-            .into_iter()
+            .iter()
+            .copied()
             .find(|p| p.key() == s)
             .or(match s.as_str() {
                 "qq" => Some(Self::QqMusic),
@@ -127,15 +137,20 @@ impl FromStr for LyricsProvider {
 /// Timing detail of returned lyrics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum LyricsFormat {
+    /// Every word has a time.
     Word,
+    /// Every line has a time.
     Line,
+    /// Text only.
     Plain,
 }
 
 /// Format asked for by the caller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum RequestedFormat {
     /// Word-synced, else line-synced, else plain.
     #[default]
@@ -146,11 +161,14 @@ pub enum RequestedFormat {
     Plain,
 }
 
+/// What to look for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct LyricsRequest {
     /// Ask only this provider instead of falling back across all of them.
     pub provider: Option<LyricsProvider>,
+    /// The detail of timing asked for.
     pub format: RequestedFormat,
 }
 
@@ -158,9 +176,13 @@ pub struct LyricsRequest {
 /// line reproduces the line.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct Word {
+    /// When it is sung.
     pub start: Duration,
+    /// When it ends.
     pub end: Option<Duration>,
+    /// The word with the spaces that belong to it.
     pub text: String,
 }
 
@@ -168,56 +190,85 @@ pub struct Word {
 /// lyrics, and `end` is `None` when the provider does not imply one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct Line {
+    /// When it begins.
     pub start: Option<Duration>,
+    /// When it ends.
     pub end: Option<Duration>,
+    /// The whole line.
     pub text: String,
+    /// Its timed words; empty unless the format is [`LyricsFormat::Word`].
     pub words: Vec<Word>,
 }
 
 /// The provider's record that was verified against the requested track.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct MatchedRecording {
+    /// Identifier at the provider.
     pub id: String,
+    /// Title at the provider.
     pub title: String,
+    /// Performers at the provider.
     pub artists: Vec<String>,
+    /// Album, when stated.
     pub album: Option<String>,
+    /// Length, when stated.
     pub duration: Option<Duration>,
     /// Identity score in `0.0..=1.0`.
     pub score: f64,
 }
 
+/// Lyrics of a verified recording.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct Lyrics {
+    /// The detail of timing found.
     pub format: LyricsFormat,
     /// Empty when `instrumental`.
     pub lines: Vec<Line>,
     /// Only when the provider states it.
     pub language: Option<String>,
+    /// Where they come from.
     pub provider: LyricsProvider,
+    /// The recording they belong to.
     pub matched: MatchedRecording,
     /// The recording is verified to have no lyrics.
     pub instrumental: bool,
 }
 
+/// Why a provider gave no answer.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum FailureKind {
+    /// The request did not complete.
     #[error("network error: {0}")]
     Network(String),
+    /// A time limit passed.
     #[error("timed out")]
     Timeout,
+    /// It asks for fewer requests.
     #[error("rate limited")]
-    RateLimited { retry_after: Option<Duration> },
+    RateLimited {
+        /// How long it asked to wait.
+        retry_after: Option<Duration>,
+    },
+    /// It refused access.
     #[error("access denied")]
     Denied,
+    /// It failed or has no usable answer.
     #[error("unavailable: {0}")]
     Unavailable(String),
+    /// Its answer does not have the expected form.
     #[error("unexpected response: {0}")]
     Parse(String),
+    /// Its answer is larger than allowed.
     #[error("response exceeds size limits")]
     TooLarge,
+    /// The address is not public.
     #[error("request blocked by URL policy")]
     Blocked,
 }
@@ -239,38 +290,61 @@ impl From<crate::Error> for FailureKind {
     }
 }
 
+/// A provider that could not be consulted.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{provider}: {kind}")]
+#[non_exhaustive]
 pub struct ProviderFailure {
+    /// The provider.
     pub provider: LyricsProvider,
+    /// What went wrong.
     pub kind: FailureKind,
 }
 
 /// `failures` lists providers that could not be consulted, so a negative answer
 /// with a non-empty list is not definitive.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum LyricsError {
+    /// The provider asked for is not enabled.
     #[error("lyrics provider disabled: {0}")]
     Disabled(LyricsProvider),
+    /// The configuration enables none.
     #[error("no lyrics provider is enabled")]
     NoProviders,
+    /// No provider knows the recording.
     #[error("no lyrics found")]
-    NotFound { failures: Vec<ProviderFailure> },
+    NotFound {
+        /// Providers that could not be consulted.
+        failures: Vec<ProviderFailure>,
+    },
+    /// Candidates exist, but none is verified to be the recording.
     #[error("no verified matching recording")]
-    NoVerifiedMatch { failures: Vec<ProviderFailure> },
+    NoVerifiedMatch {
+        /// Providers that could not be consulted.
+        failures: Vec<ProviderFailure>,
+    },
+    /// Lyrics exist, but not in the format asked for.
     #[error("no lyrics in the requested format")]
-    FormatUnavailable { failures: Vec<ProviderFailure> },
+    FormatUnavailable {
+        /// Providers that could not be consulted.
+        failures: Vec<ProviderFailure>,
+    },
     /// The only provider asked, or every provider, failed.
     #[error(transparent)]
     Provider(ProviderFailure),
+    /// The time for the whole lookup passed.
     #[error("lyrics lookup timed out")]
     Timeout,
 }
 
+/// The result of a lyrics lookup.
 pub type Result<T, E = LyricsError> = std::result::Result<T, E>;
 
+/// Settings of a [`LyricsService`].
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+#[non_exhaustive]
 pub struct LyricsConfig {
     /// Enabled providers in priority order. Others allocate nothing.
     pub providers: Vec<LyricsProvider>,
@@ -278,12 +352,14 @@ pub struct LyricsConfig {
     pub provider_timeout_ms: u64,
     /// Budget for the whole lookup; the best answer so far is returned.
     pub total_timeout_ms: u64,
+    /// Providers asked at once.
     pub max_concurrency: usize,
     /// Cache of answers. Zero capacity disables it.
     pub cache: CacheSettings,
     /// Lifetime of "not found" answers and of answers obtained while a provider
     /// was failing.
     pub negative_ttl_seconds: u64,
+    /// `User-Agent` sent to the providers.
     pub user_agent: String,
 }
 
@@ -313,10 +389,13 @@ impl Default for LyricsConfig {
 
 /// Result of a live capability check.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct LyricsHealth {
+    /// The provider checked.
     pub provider: LyricsProvider,
     /// Best format obtained for the probe recording.
     pub format: LyricsFormat,
+    /// How long the probe took.
     pub latency: Duration,
 }
 
@@ -345,6 +424,7 @@ fn weigh(entry: &Arc<Cached>) -> usize {
         .sum::<usize>()
 }
 
+/// Looks lyrics up and caches them.
 pub struct LyricsService {
     sources: Vec<Arc<dyn Source>>,
     limits: Limits,
@@ -353,6 +433,8 @@ pub struct LyricsService {
 }
 
 impl LyricsService {
+    /// Uses the HTTP client of a [`Resonare`](crate::Resonare), see
+    /// [`Resonare::http`](crate::Resonare::http).
     pub fn new(http: Http, config: LyricsConfig) -> Self {
         let client = sources::Client {
             http,

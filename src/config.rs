@@ -1,3 +1,5 @@
+//! Settings, deserialisable from a configuration file of the host.
+
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
@@ -10,7 +12,9 @@ use crate::types::ProviderId;
 /// Settings for one bounded cache.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(default, rename_all = "snake_case", deny_unknown_fields)]
+#[non_exhaustive]
 pub struct CacheSettings {
+    /// Lifetime of an entry.
     pub ttl_seconds: u64,
     /// Zero disables idle expiry.
     pub idle_seconds: u64,
@@ -32,6 +36,7 @@ impl Default for CacheSettings {
 }
 
 impl CacheSettings {
+    /// A cache without idle expiry or a memory budget.
     pub const fn new(ttl_seconds: u64, capacity: u64) -> Self {
         Self {
             ttl_seconds,
@@ -41,6 +46,7 @@ impl CacheSettings {
         }
     }
 
+    /// The same cache, bounded to this many bytes.
     pub const fn within(self, memory_budget_bytes: u64) -> Self {
         Self {
             memory_budget_bytes,
@@ -54,10 +60,15 @@ const MIB: u64 = 1024 * 1024;
 /// Cache defaults preserve the values of Serenya 1.x.
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+#[non_exhaustive]
 pub struct CacheConfig {
+    /// Results of text queries.
     pub search: CacheSettings,
+    /// Single tracks.
     pub metadata: CacheSettings,
+    /// Audio addresses, kept no longer than they are valid.
     pub stream: CacheSettings,
+    /// Answers such as "not found".
     pub negative: CacheSettings,
     /// A cached stream is discarded this long before the provider expiry.
     pub stream_expiry_margin_seconds: u64,
@@ -80,6 +91,7 @@ impl Default for CacheConfig {
 /// Requests a second, after a burst of as many. Zero is no limit.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+#[non_exhaustive]
 pub struct RequestRates {
     /// Each provider's own rate. One that is not listed has no limit.
     pub providers: BTreeMap<ProviderId, u32>,
@@ -99,31 +111,49 @@ impl Default for RequestRates {
 }
 
 impl RequestRates {
+    /// The rate of one provider; zero is no limit.
     pub fn of(&self, provider: ProviderId) -> u32 {
         self.providers.get(&provider).copied().unwrap_or(0)
     }
 }
 
+/// Keys and cookies. All are optional; a provider that cannot work without
+/// its own answers [`Error::Auth`](crate::Error::Auth) or similar.
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
+#[non_exhaustive]
 pub struct ProviderCredentials {
     /// Spotify `sp_dc` web session cookie.
     pub spotify_sp_dc: Option<String>,
+    /// Spotify application, used together with its secret.
     pub spotify_client_id: Option<String>,
+    /// Secret of the Spotify application.
     pub spotify_client_secret: Option<String>,
+    /// Jamendo application.
     pub jamendo_client_id: Option<String>,
+    /// Audiomack application, used together with its secret.
     pub audiomack_consumer_key: Option<String>,
+    /// Secret of the Audiomack application.
     pub audiomack_consumer_secret: Option<String>,
+    /// Name sent to Audius.
     pub audius_app_name: Option<String>,
+    /// `Cookie` header of a YouTube session.
     pub youtube_cookie: Option<String>,
+    /// `Cookie` header of a NetEase Cloud Music session.
     pub netease_cookie: Option<String>,
+    /// `Cookie` header of a QQ Music session.
     pub qqmusic_cookie: Option<String>,
+    /// `Cookie` header of a Bilibili session.
     pub bilibili_cookie: Option<String>,
+    /// SoundCloud client, instead of the one its website uses.
     pub soundcloud_client_id: Option<String>,
 }
 
+/// Everything a [`Resonare`](crate::Resonare) can be told. Start from the default
+/// and change fields.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+#[non_exhaustive]
 pub struct ResonareConfig {
     /// Providers to initialise. Others allocate nothing. The default leaves out
     /// those without their Cargo feature and those that need credentials;
@@ -133,17 +163,24 @@ pub struct ResonareConfig {
     pub search_order: Vec<ProviderId>,
     /// Providers allowed as audio fallback for metadata-only items.
     pub audio_order: Vec<ProviderId>,
+    /// Keys and cookies of the providers.
     pub credentials: ProviderCredentials,
+    /// Sizes and lifetimes of the caches.
     pub cache: CacheConfig,
     /// Catalog markets (ISO 3166-1 alpha-2) in preference order. Providers
     /// with regional catalogs search them in turn; the first is the default.
     pub markets: Vec<String>,
+    /// Time limit of one request.
     pub request_timeout_ms: u64,
     /// Time budget for each provider during a multi-provider search.
     pub search_timeout_ms: u64,
+    /// Requests in flight at once, over all providers.
     pub max_concurrent_requests: usize,
+    /// How often the providers may be asked.
     pub request_rates: RequestRates,
+    /// Longer albums and playlists are cut here.
     pub max_collection_tracks: usize,
+    /// Larger metadata responses are refused.
     pub max_response_bytes: usize,
     /// Permit loopback and private networks. Only for tests.
     #[serde(skip)]
@@ -162,6 +199,8 @@ pub struct ClientTuning(
 );
 
 impl ClientTuning {
+    /// `tune` receives the guarded builder and returns the one to use.
+    #[cfg(feature = "http-client")]
     pub fn new(
         tune: impl Fn(reqwest::ClientBuilder) -> reqwest::ClientBuilder + Send + Sync + 'static,
     ) -> Self {
@@ -230,14 +269,17 @@ impl Default for ResonareConfig {
 }
 
 impl ResonareConfig {
+    /// `request_timeout_ms` as a duration.
     pub fn request_timeout(&self) -> Duration {
         Duration::from_millis(self.request_timeout_ms)
     }
 
+    /// `search_timeout_ms` as a duration.
     pub fn search_timeout(&self) -> Duration {
         Duration::from_millis(self.search_timeout_ms)
     }
 
+    /// Whether `provider` is listed in `providers`.
     pub fn is_enabled(&self, provider: ProviderId) -> bool {
         self.providers.contains(&provider)
     }
@@ -278,20 +320,8 @@ mod tests {
     }
 
     #[test]
-    fn markets_are_normalised_and_never_empty() {
-        let mut config = ResonareConfig {
-            markets: ["vn", "VN", " cn ", "zzz", ""].map(String::from).into(),
-            ..ResonareConfig::default()
-        };
-        assert_eq!(config.market_codes(), ["VN", "CN"]);
-        assert_eq!(config.primary_market(), "VN");
-        config.markets.clear();
-        assert_eq!(config.market_codes(), ["US"]);
-    }
-
-    #[test]
     fn the_default_configuration_works_with_any_set_of_features() {
-        for id in ProviderId::ALL {
+        for &id in ProviderId::ALL {
             let config = ResonareConfig {
                 providers: vec![id],
                 ..ResonareConfig::default()
@@ -301,5 +331,17 @@ mod tests {
         crate::Resonare::new(ResonareConfig::default())
             .map(drop)
             .unwrap();
+    }
+
+    #[test]
+    fn markets_are_normalised_and_never_empty() {
+        let mut config = ResonareConfig {
+            markets: ["vn", "VN", " cn ", "zzz", ""].map(String::from).into(),
+            ..ResonareConfig::default()
+        };
+        assert_eq!(config.market_codes(), ["VN", "CN"]);
+        assert_eq!(config.primary_market(), "VN");
+        config.markets.clear();
+        assert_eq!(config.market_codes(), ["US"]);
     }
 }

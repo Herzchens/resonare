@@ -2,13 +2,13 @@
 
 Multi-provider media resolution for Rust. Resonare turns a link or a search query into track metadata and, only when asked, into a description of the audio stream behind it. It knows nothing about Discord, storage or playback.
 
-It is the resolver of [Serenya](https://github.com/Herzchens/Serenya-Bot). The API is not stable and the crate is not published yet.
+It is the resolver of [Serenya](https://github.com/Herzchens/Serenya-Bot). Before 1.0 a minor version may change the API; [CHANGELOG.md](https://github.com/Herzchens/resonare/blob/main/CHANGELOG.md) says how.
 
 ## Use
 
 ```toml
 [dependencies]
-resonare = { git = "https://github.com/Herzchens/resonare" }
+resonare = "0.1"
 ```
 
 ```rust,no_run
@@ -34,7 +34,13 @@ cargo run --example resolve -- "artist title"
 
 ## Providers
 
-Each provider is a Cargo feature, and `all-providers` (default) enables all of them: `youtube` (also YouTube Music), `spotify`, `soundcloud`, `apple`, `deezer`, `netease`, `qqmusic`, `bilibili`, `niconico`, `audius`, `jamendo`, `audiomack`, `bandcamp`, `hearthis`, `archive`, `gdrive`, `twitch`, `radio`, `direct`. `lyrics` adds the lyrics engine.
+Each provider is a Cargo feature, and `all-providers` (default) enables all of them: `youtube` (also YouTube Music), `spotify`, `soundcloud`, `apple`, `deezer`, `netease`, `qqmusic`, `bilibili`, `niconico`, `audius`, `jamendo`, `audiomack`, `bandcamp`, `hearthis`, `archive`, `gdrive`, `twitch`, `radio`, `direct`. `lyrics` adds the lyrics engine. To build only what you need:
+
+```toml
+resonare = { version = "0.1", default-features = false, features = ["youtube", "deezer"] }
+```
+
+`http-client` is off by default. It gives the host the guarded `reqwest` client, and is the one part of the API that follows the version of `reqwest`.
 
 Not every provider can deliver audio. For metadata-only items, `resolve_audio` looks for the same recording on the providers in `audio_order` and reports the substitution. Spotify, Jamendo and Audiomack need credentials in `ResonareConfig::credentials`; `Resonare::status` shows what was initialised and `health_check` contacts a provider.
 
@@ -70,4 +76,4 @@ Tests run against local servers. The `live-tests` feature enables the ones that 
 
 ## License
 
-Licensed under either [Apache-2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), at your option. Contributions are accepted under the same terms.
+Licensed under either [Apache-2.0](https://github.com/Herzchens/resonare/blob/main/LICENSE-APACHE) or [MIT](https://github.com/Herzchens/resonare/blob/main/LICENSE-MIT), at your option. Contributions are accepted under the same terms.

@@ -28,11 +28,11 @@ pub(crate) struct Slot {
 
 /// HTTP traffic of every provider sharing one client.
 #[derive(Debug, Default)]
-pub(crate) struct Traffic([Slot; ProviderId::ALL.len()]);
+pub(crate) struct Traffic([Slot; ProviderId::EVERY.len()]);
 
 impl Traffic {
     pub fn slot(&self, id: ProviderId) -> &Slot {
-        // The discriminants index `ALL`, which a test pins.
+        // The discriminants index `EVERY`, which a test pins.
         &self.0[id as usize]
     }
 
@@ -47,7 +47,9 @@ impl Traffic {
     }
 }
 
+/// HTTP traffic of one provider.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct RequestCounts {
     /// Requests sent.
     pub requests: u64,
@@ -75,19 +77,27 @@ impl Lookups {
     }
 }
 
+/// Use of one cache.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CacheCounts {
+    /// Times it was asked.
     pub lookups: u64,
+    /// Of those, times it did not have the answer.
     pub loads: u64,
 }
 
 /// A point in time view of the counters.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Metrics {
     /// Providers that have sent something.
     pub providers: Vec<(ProviderId, RequestCounts)>,
+    /// The cache of text queries.
     pub search: CacheCounts,
+    /// The cache of tracks.
     pub metadata: CacheCounts,
+    /// The cache of audio addresses.
     pub stream: CacheCounts,
 }
 
@@ -123,7 +133,7 @@ mod tests {
 
     #[test]
     fn every_provider_has_its_own_slot() {
-        for (index, id) in ProviderId::ALL.iter().enumerate() {
+        for (index, id) in ProviderId::EVERY.iter().enumerate() {
             assert_eq!(*id as usize, index);
         }
     }

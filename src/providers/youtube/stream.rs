@@ -355,7 +355,7 @@ async fn probe(
     let first_byte = tokio::time::timeout(shared.http.timeout(), response.chunk())
         .await
         .map_err(|_| Error::Timeout)?
-        .map_err(Error::from)?
+        .map_err(Error::from_http)?
         .and_then(|chunk| chunk.first().copied())
         .ok_or_else(|| Failure::Delivery("stream delivered no bytes".into()))?;
     Ok(Probe {

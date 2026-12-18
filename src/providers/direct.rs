@@ -421,11 +421,16 @@ impl Direct {
             name.map(|name| String::from_utf8_lossy(name.as_bytes()).trim().to_owned())
                 .unwrap_or_default()
         });
-        let mut head = response.chunk().await?.unwrap_or_default().to_vec();
+        let mut head = response
+            .chunk()
+            .await
+            .map_err(Error::from_http)?
+            .unwrap_or_default()
+            .to_vec();
         // A station file may come in pieces; sound is never text.
         let mut ended = false;
         while !ended && head.len() < HEAD && is_text(&head) {
-            match response.chunk().await? {
+            match response.chunk().await.map_err(Error::from_http)? {
                 Some(more) => head.extend_from_slice(&more),
                 None => ended = true,
             }

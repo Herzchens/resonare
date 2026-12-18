@@ -3,9 +3,15 @@ name = "resonare"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100.1"
-description = "Multi-provider media resolution library"
+description = "Finds music across YouTube, SoundCloud, Deezer, Spotify and more, and resolves it to metadata and audio streams"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/Herzchens/resonare"
+keywords = ["music", "audio", "youtube", "lyrics", "metadata"]
+categories = ["multimedia::audio", "api-bindings"]
+exclude = ["/.github", "/eval", "/examples/precision.rs", "/examples/recording_pairs.rs", "/deny.toml"]
+
+[package.metadata.docs.rs]
+all-features = true
 
 [features]
 default = ["all-providers", "lyrics"]
@@ -34,6 +40,9 @@ radio = ["direct"]
 twitch = []
 direct = []
 lyrics = ["dep:base64", "dep:yaml-rust2"]
+# Shares the guarded HTTP client with the host. These items use types of
+# `reqwest` and may change in any release that moves to a new version of it.
+http-client = []
 # Opt-in tests that contact real provider services.
 live-tests = []
 
@@ -75,3 +84,4 @@ tokio = { version = "1.54", features = ["full", "test-util"] }
 
 [lints.rust]
 unsafe_code = "forbid"
+missing_docs = "warn"

@@ -112,7 +112,7 @@ impl Audiomack {
         let mut signed = HeaderValue::from_str(&signed)
             .map_err(|_| Error::auth(ID, "the consumer key is not valid"))?;
         signed.set_sensitive(true);
-        let request = self.http.client().request(method, url).query(query);
+        let request = self.http.raw().request(method, url).query(query);
         self.http
             .json(ID, request.header(AUTHORIZATION, signed))
             .await
