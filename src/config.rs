@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
@@ -76,6 +77,33 @@ impl Default for CacheConfig {
     }
 }
 
+/// Requests a second, after a burst of as many. Zero is no limit.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RequestRates {
+    /// Each provider's own rate. One that is not listed has no limit.
+    pub providers: BTreeMap<ProviderId, u32>,
+    /// All providers together, on top of their own.
+    pub together: u32,
+}
+
+impl Default for RequestRates {
+    fn default() -> Self {
+        // YouTube turns away addresses that ask too often. Ten is well above
+        // what playback needs and below what a runaway loop would send.
+        Self {
+            providers: [(ProviderId::YouTube, 10), (ProviderId::YouTubeMusic, 10)].into(),
+            together: 0,
+        }
+    }
+}
+
+impl RequestRates {
+    pub fn of(&self, provider: ProviderId) -> u32 {
+        self.providers.get(&provider).copied().unwrap_or(0)
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct ProviderCredentials {
@@ -112,6 +140,7 @@ pub struct ResonareConfig {
     /// Time budget for each provider during a multi-provider search.
     pub search_timeout_ms: u64,
     pub max_concurrent_requests: usize,
+    pub request_rates: RequestRates,
     pub max_collection_tracks: usize,
     pub max_response_bytes: usize,
     /// Permit loopback and private networks. Only for tests.
@@ -186,6 +215,7 @@ impl Default for ResonareConfig {
             request_timeout_ms: 8000,
             search_timeout_ms: 3500,
             max_concurrent_requests: 16,
+            request_rates: RequestRates::default(),
             max_collection_tracks: 500,
             max_response_bytes: 8 * 1024 * 1024,
             allow_private_networks: false,
