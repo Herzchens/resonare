@@ -178,6 +178,12 @@ const BODY_BUDGET_KIB: usize = 32 * 1024;
 /// How long a body waits for room in that budget.
 const BODY_WAIT: Duration = Duration::from_secs(2);
 
+/// A request's place in the concurrency limit, for as long as it is held.
+pub(crate) struct Place<'a> {
+    _share: SemaphorePermit<'a>,
+    _permit: SemaphorePermit<'a>,
+}
+
 /// A small, cloneable HTTP facade shared by all providers.
 #[cfg_attr(
     not(all(feature = "all-providers", feature = "lyrics")),
@@ -190,6 +196,8 @@ const BODY_WAIT: Duration = Duration::from_secs(2);
 pub struct Http {
     client: reqwest::Client,
     permits: Arc<Semaphore>,
+    /// The part of `permits` one provider may hold, for each of them.
+    shares: Arc<[Semaphore; ProviderId::EVERY.len()]>,
     traffic: Arc<Traffic>,
     limiter: Arc<Limiter>,
     /// KiB of response bodies that may be held at once, by all requests.
@@ -236,9 +244,14 @@ impl Http {
         if let Some(tuning) = tuning {
             builder = tuning.apply(builder);
         }
+        let places = max_concurrent.max(1);
+        // A quarter stays free of any one provider, so that one which hangs
+        // does not keep the others waiting until they seem to fail as well.
+        let share = places - places / 4;
         Ok(Self {
             client: builder.build().map_err(Error::from_http)?,
-            permits: Arc::new(Semaphore::new(max_concurrent.max(1))),
+            permits: Arc::new(Semaphore::new(places)),
+            shares: Arc::new(ProviderId::EVERY.map(|_| Semaphore::new(share))),
             traffic: Arc::default(),
             limiter: Arc::new(Limiter::new(rates)),
             bytes: Arc::new(Semaphore::new(BODY_BUDGET_KIB.max(max_body.div_ceil(1024)))),
@@ -301,13 +314,36 @@ impl Http {
             .map(|(response, _)| response)
     }
 
+    /// [`send`](Self::send) to an address of a single item's audio. A delivery
+    /// server that asks for fewer requests speaks for itself, not for the
+    /// provider, whose other items may be on another one.
+    pub(crate) async fn send_media(
+        &self,
+        provider: ProviderId,
+        request: reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response> {
+        self.dispatch_as(provider, request, false)
+            .await
+            .map(|(response, _)| response)
+    }
+
     /// [`send`](Self::send), keeping the request's place in the concurrency
     /// limit for as long as the caller holds it.
     pub(crate) async fn dispatch(
         &self,
         provider: ProviderId,
         request: reqwest::RequestBuilder,
-    ) -> Result<(reqwest::Response, SemaphorePermit<'_>)> {
+    ) -> Result<(reqwest::Response, Place<'_>)> {
+        self.dispatch_as(provider, request, provider.is_one_service())
+            .await
+    }
+
+    async fn dispatch_as(
+        &self,
+        provider: ProviderId,
+        request: reqwest::RequestBuilder,
+        speaks_for_provider: bool,
+    ) -> Result<(reqwest::Response, Place<'_>)> {
         let request = request
             .timeout(self.timeout)
             .build()
@@ -321,11 +357,12 @@ impl Http {
                 provider,
                 retry_after: Some(left),
             })?;
-        let permit = self
-            .permits
-            .acquire()
-            .await
-            .map_err(|_| Error::unavailable(provider, "client closed"))?;
+        let closed = |_| Error::unavailable(provider, "client closed");
+        let share = &self.shares[provider as usize];
+        let place = Place {
+            _share: share.acquire().await.map_err(closed)?,
+            _permit: self.permits.acquire().await.map_err(closed)?,
+        };
         // A request ahead of this one may have been told to back off.
         if let Some(left) = self.limiter.held(provider) {
             return Err(Error::RateLimited {
@@ -343,7 +380,7 @@ impl Http {
             .map_err(Error::from_http)?;
         let status = response.status();
         if status.is_success() {
-            return Ok((response, permit));
+            return Ok((response, place));
         }
         counters.rejected.add();
         if status.as_u16() == 429 {
@@ -368,7 +405,7 @@ impl Http {
             retry_after: Some(after),
             ..
         } = &error
-            && provider.is_one_service()
+            && speaks_for_provider
         {
             self.limiter.hold(provider, *after);
         }
@@ -560,6 +597,65 @@ mod tests {
         let get = |url: &str| http.text(ProviderId::Direct, http.get(url));
         assert!(matches!(get(&busy).await, Err(Error::RateLimited { .. })));
         assert_eq!(get(&other).await.unwrap(), "ok");
+    }
+
+    #[tokio::test]
+    async fn a_provider_that_hangs_leaves_room_for_the_others() {
+        use std::io::{Read as _, Write as _};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let mut silent = Vec::new();
+            for mut socket in listener.incoming().flatten() {
+                let mut head = [0; 2048];
+                let read = socket.read(&mut head).unwrap_or(0);
+                if head[..read].starts_with(b"GET /hang") {
+                    silent.push(socket);
+                    continue;
+                }
+                let _ = socket.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                );
+            }
+        });
+        let http = Http::new(Duration::from_secs(5), 4, 16, true).unwrap();
+        let hanging: Vec<_> = (0..8)
+            .map(|_| {
+                let (http, url) = (http.clone(), format!("{url}/hang"));
+                tokio::spawn(async move { http.text(ProviderId::Bilibili, http.get(url)).await })
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let other = http.text(ProviderId::Deezer, http.get(format!("{url}/api")));
+        let other = tokio::time::timeout(Duration::from_secs(2), other).await;
+        assert_eq!(other.unwrap().unwrap(), "ok");
+        hanging.iter().for_each(tokio::task::JoinHandle::abort);
+    }
+
+    #[tokio::test]
+    async fn a_busy_delivery_server_does_not_silence_its_provider() {
+        use std::io::{Read as _, Write as _};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for mut socket in listener.incoming().flatten() {
+                let mut head = [0; 2048];
+                let read = socket.read(&mut head).unwrap_or(0);
+                let answer: &[u8] = match head[..read].starts_with(b"GET /media") {
+                    true => b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 300\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    false => b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                };
+                let _ = socket.write_all(answer);
+            }
+        });
+        let http = Http::new(Duration::from_secs(5), 4, 16, true).unwrap();
+        let media = http.get(format!("{url}/media"));
+        let refused = http.send_media(ProviderId::Bilibili, media).await;
+        assert!(matches!(refused, Err(Error::RateLimited { .. })));
+        let api = http.text(ProviderId::Bilibili, http.get(format!("{url}/api")));
+        assert_eq!(api.await.unwrap(), "ok");
     }
 
     #[tokio::test]
