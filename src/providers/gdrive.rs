@@ -8,7 +8,7 @@ use reqwest::header::{CONTENT_DISPOSITION, CONTENT_RANGE, CONTENT_TYPE, HeaderNa
 use url::Url;
 
 use crate::error::{Error, Result};
-use crate::net::Http;
+use crate::net::{Http, header_text};
 use crate::provider::{Capabilities, Link, Provider};
 use crate::providers::ProviderContext;
 use crate::types::{Codec, Container, EntityKind, MediaSource, ProviderId, TrackInfo};
@@ -134,10 +134,19 @@ fn audio_format(content_type: &str, name: &str) -> Option<(Container, Codec)> {
         "flac" => Some((Container::Flac, Codec::Flac)),
         "wav" => Some((Container::Wav, Codec::Pcm)),
         "weba" => Some((Container::WebM, Codec::Opus)),
+        // Of a video, only the sound is played.
+        "mp4" | "m4v" | "mov" => Some((Container::Mp4, Codec::Unknown)),
+        "webm" | "mka" | "mkv" => Some((Container::WebM, Codec::Unknown)),
         _ => None,
     };
-    let audio_type = content_type.starts_with("audio/") || content_type == "application/ogg";
-    by_name.or_else(|| audio_type.then_some((Container::Unknown, Codec::Unknown)))
+    by_name.or_else(|| match content_type.split(';').next()?.trim() {
+        "video/mp4" | "video/quicktime" => Some((Container::Mp4, Codec::Unknown)),
+        "video/webm" | "video/x-matroska" => Some((Container::WebM, Codec::Unknown)),
+        "application/ogg" => Some((Container::Unknown, Codec::Unknown)),
+        mime => mime
+            .starts_with("audio/")
+            .then_some((Container::Unknown, Codec::Unknown)),
+    })
 }
 
 /// Why an HTML page was served instead of the file.
@@ -168,13 +177,7 @@ impl GoogleDrive {
             .get(download_url(file, key)?)
             .header(RANGE, "bytes=0-4095");
         let mut response = self.http.send(ID, request).await?;
-        let header = |name: HeaderName| {
-            response
-                .headers()
-                .get(name)
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_owned)
-        };
+        let header = |name: HeaderName| response.headers().get(name).map(header_text);
         let content_type = header(CONTENT_TYPE).unwrap_or_default();
         let name = header(CONTENT_DISPOSITION).and_then(|v| disposition_name(&v));
         let length = header(CONTENT_RANGE).and_then(|r| r.rsplit_once('/')?.1.parse().ok());
@@ -293,11 +296,30 @@ mod tests {
         assert!(split_id("../etc").is_err());
     }
 
+    /// Drive sends the name as it is, in UTF-8, where the header should have
+    /// been encoded.
+    #[test]
+    fn reads_a_file_name_that_is_not_ascii() {
+        let value = "attachment; filename=\"Quỷ Khóc 14h.mp4\"".as_bytes();
+        let value = reqwest::header::HeaderValue::from_bytes(value).unwrap();
+        assert_eq!(
+            disposition_name(&header_text(&value)).as_deref(),
+            Some("Quỷ Khóc 14h.mp4")
+        );
+    }
+
     #[test]
     fn classifies_files_and_pages() {
         assert!(audio_format("application/octet-stream", "a.flac").is_some());
         assert!(audio_format("audio/mpeg", "noext").is_some());
-        assert!(audio_format("video/mp4", "Big Buck Bunny.mp4").is_none());
+        // The sound of a video is played.
+        for name in ["Big Buck Bunny.mp4", "noext"] {
+            let (container, _) = audio_format("video/mp4", name).unwrap();
+            assert_eq!(container, Container::Mp4, "{name}");
+        }
+        assert!(audio_format("application/octet-stream", "a.MKV").is_some());
+        assert!(audio_format("video/x-msvideo", "a.avi").is_none());
+        assert!(audio_format("application/pdf", "a.pdf").is_none());
         assert!(matches!(
             page_error("drive.usercontent.google.com", "Quota exceeded"),
             Error::RateLimited { .. }
@@ -315,7 +337,7 @@ mod live {
     use std::time::Duration;
 
     /// Uses the public sample video yt-dlp tests with; no known stable public
-    /// audio sample exists, so only reachability and refusal are verified.
+    /// audio sample exists.
     #[tokio::test]
     async fn live_public_file_and_missing_file() {
         let p = GoogleDrive::new(&ProviderContext {
@@ -327,8 +349,10 @@ mod live {
         let mut response = p.http.send(ID, request).await.unwrap();
         assert!(response.headers().contains_key(CONTENT_DISPOSITION));
         assert!(!response.chunk().await.unwrap().unwrap().is_empty());
-        let video = p.track("0ByeS4oOUV-49Zzh4R1J6R09zazQ").await;
-        assert!(matches!(video, Err(Error::Unsupported(_))), "{video:?}");
+        let video = p.track("0ByeS4oOUV-49Zzh4R1J6R09zazQ").await.unwrap();
+        assert!(!video.title.is_empty());
+        let source = p.resolve_audio(&video).await.unwrap();
+        assert_ne!(source.container, Container::Unknown);
         p.health().await.unwrap();
     }
 }

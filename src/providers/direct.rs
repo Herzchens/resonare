@@ -14,7 +14,7 @@ use reqwest::header::{
 use url::Url;
 
 use crate::error::{Error, Result};
-use crate::net::Http;
+use crate::net::{Http, header_text};
 use crate::provider::{Capabilities, Link, Provider};
 use crate::providers::ProviderContext;
 use crate::types::{Codec, Container, Delivery, EntityKind, MediaSource, ProviderId, TrackInfo};
@@ -397,13 +397,7 @@ impl Direct {
         let range = format!("bytes=0-{}", HEAD - 1);
         let request = self.http.get(url.as_str()).header(RANGE, range);
         let mut response = self.http.send(ID, request).await?;
-        let header = |name: HeaderName| {
-            response
-                .headers()
-                .get(name)
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_owned)
-        };
+        let header = |name: HeaderName| response.headers().get(name).map(header_text);
         let partial = response.status() == reqwest::StatusCode::PARTIAL_CONTENT;
         let content_type = header(CONTENT_TYPE).unwrap_or_default();
         let length = if partial {
