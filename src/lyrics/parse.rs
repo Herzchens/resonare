@@ -47,12 +47,20 @@ fn ms(value: u64) -> Duration {
     Duration::from_millis(value)
 }
 
-fn check_input(input: &str) -> Result<(), ParseError> {
+/// The text of a document, without a byte order mark.
+fn check_input(input: &str) -> Result<&str, ParseError> {
     if input.len() > MAX_INPUT {
         Err(ParseError::TooLarge)
     } else {
-        Ok(())
+        Ok(input.strip_prefix('\u{feff}').unwrap_or(input))
     }
+}
+
+/// Lines that end in LF, CRLF or CR.
+fn text_lines(input: &str) -> impl Iterator<Item = &str> {
+    input
+        .lines()
+        .flat_map(|line| line.trim_end_matches('\r').split('\r'))
 }
 
 fn digits(s: &str, max_len: usize) -> Option<u64> {
@@ -155,13 +163,13 @@ fn is_instrumental_placeholder<'a>(lines: impl Iterator<Item = &'a str>) -> bool
 }
 
 pub(crate) fn lrc(input: &str) -> Result<Parsed, ParseError> {
-    check_input(input)?;
+    let input = check_input(input)?;
     let mut raw: Vec<RawLine> = Vec::new();
     let mut offset = 0i64;
     let mut instrumental = false;
     let mut output = 0usize;
-    for line in input.split(['\n', '\r']) {
-        let mut rest = line.trim_start_matches('\u{feff}').trim();
+    for line in text_lines(input) {
+        let mut rest = line.trim();
         let mut stamps = Vec::new();
         while let Some(tail) = rest.strip_prefix('[') {
             let Some(close) = tail.find(']') else { break };
@@ -274,9 +282,13 @@ fn timed_words(
         }
         previous = *at;
     }
-    let mut words = Vec::new();
+    let mut words: Vec<Word> = Vec::new();
     for (index, (at, text)) in segments.iter().enumerate() {
         if text.trim().is_empty() {
+            // The space between two words is part of the text.
+            if let Some(word) = words.last_mut() {
+                word.text.push_str(text);
+            }
             continue;
         }
         let end = segments.get(index + 1).map(|(t, _)| *t).or(next_line);
@@ -303,10 +315,10 @@ fn yrc_marker(s: &str) -> Option<(u64, u64, usize)> {
 /// NetEase word format: `[start,duration](start,duration,0)word...`. Credit
 /// lines are JSON objects and are ignored.
 pub(crate) fn yrc(input: &str) -> Result<Parsed, ParseError> {
-    check_input(input)?;
+    let input = check_input(input)?;
     let mut lines: Vec<Line> = Vec::new();
     let mut word_total = 0usize;
-    for line in input.lines() {
+    for line in text_lines(input) {
         let Some((header, body)) = line
             .trim()
             .strip_prefix('[')
@@ -333,6 +345,13 @@ pub(crate) fn yrc(input: &str) -> Result<Parsed, ParseError> {
         let mut rest = body;
         loop {
             let marker = yrc_marker(rest);
+            if current.is_none()
+                && let Some((at, ..)) = marker
+                && !segment.trim().is_empty()
+            {
+                // Sung from the start of the line, as in LRC.
+                current = Some((start, at.saturating_sub(start)));
+            }
             if marker.is_some() || rest.is_empty() {
                 if let Some((at, len)) = current
                     && !segment.is_empty()
@@ -389,8 +408,8 @@ pub(crate) fn yrc(input: &str) -> Result<Parsed, ParseError> {
 
 /// Splits unsynced text into lines, trimming blank edges.
 pub(crate) fn plain(input: &str) -> Result<Vec<String>, ParseError> {
-    check_input(input)?;
-    let mut lines: Vec<String> = input.lines().map(|l| l.trim().to_owned()).collect();
+    let input = check_input(input)?;
+    let mut lines: Vec<String> = text_lines(input).map(|l| l.trim().to_owned()).collect();
     if lines.len() > MAX_LINES {
         return Err(ParseError::TooLarge);
     }
@@ -516,7 +535,7 @@ fn language_tag(value: &str) -> Option<String> {
 /// LRCLIB Lyricsfile. `offset_ms` is not applied, matching how the LRCLIB
 /// server derives its own LRC output from these documents.
 pub(crate) fn lyricsfile(input: &str) -> Result<Parsed, ParseError> {
-    check_input(input)?;
+    let input = check_input(input)?;
     let root = YamlReader {
         parser: Parser::new(input.chars()),
         nodes: 0,
@@ -528,7 +547,7 @@ pub(crate) fn lyricsfile(input: &str) -> Result<Parsed, ParseError> {
     let metadata = root.get("metadata");
     let field = |name: &str| metadata.and_then(|m| m.get(name)).and_then(Node::str);
     let language = field("language").and_then(language_tag);
-    if field("instrumental") == Some("true") {
+    if matches!(field("instrumental"), Some("true" | "True" | "TRUE")) {
         return Ok(Parsed {
             instrumental: true,
             language,
@@ -598,7 +617,9 @@ pub(crate) fn lyricsfile(input: &str) -> Result<Parsed, ParseError> {
         if text.is_empty() {
             continue;
         }
-        if !valid {
+        // Words that leave out a part of the line would hide it.
+        let letters = |text: &str| text.split_whitespace().collect::<String>();
+        if !valid || letters(&joined) != letters(&text) {
             words.clear();
         }
         lines.push(Line {
@@ -794,6 +815,99 @@ mod tests {
         for (index, _) in doc.char_indices() {
             let _ = lrc(&doc[..index]);
             let _ = yrc(&doc[index..]);
+        }
+    }
+
+    const LRC: &str = "[offset:+500]\n[00:10.00]Xin chào\n\n[00:20.00]夜に駆ける";
+    const YRC: &str = "[1000,900](1000,500,0)都(1500,400,0)是\n[4000,500](4000,500,0)ok";
+    const PLAIN: &str = "Xin chào\n\n夜に駆ける";
+    const LYRICSFILE: &str = "metadata:\n  language: vi\nlines:\n- text: Xin\n  start_ms: 100\nplain: |\n  Xin\n  chào\n";
+
+    fn unsynced(input: &str) -> Result<Parsed, ParseError> {
+        let plain = plain(input)?;
+        Ok(Parsed {
+            plain,
+            ..Parsed::default()
+        })
+    }
+
+    type Reader = fn(&str) -> Result<Parsed, ParseError>;
+    const FORMATS: [(&str, Reader); 5] = [
+        (LRC, lrc),
+        (YRC, yrc),
+        (PLAIN, unsynced),
+        (LYRICSFILE, lyricsfile),
+        ("metadata:\n  instrumental: true\n", lyricsfile),
+    ];
+
+    #[test]
+    fn a_byte_order_mark_and_the_line_ending_change_nothing() {
+        for (text, read) in FORMATS {
+            let expected = read(text).unwrap();
+            assert_ne!(expected, Parsed::default());
+            for ending in ["\n", "\r\n", "\r"] {
+                let text = text.replace('\n', ending);
+                assert_eq!(read(&text).unwrap(), expected, "{text:?}");
+                assert_eq!(
+                    read(&format!("\u{feff}{text}")).unwrap(),
+                    expected,
+                    "{text:?}"
+                );
+            }
+        }
+        // Only the first one marks the byte order.
+        assert_eq!(plain("a\u{feff}b").unwrap(), ["a\u{feff}b"]);
+        assert_eq!(plain("a\r\r\nb").unwrap(), ["a", "b"]);
+    }
+
+    #[test]
+    fn timed_words_leave_no_text_out() {
+        let read = |parsed: Result<Parsed, ParseError>| parsed.unwrap().lines.remove(0);
+        for line in [
+            read(yrc("[1000,2000]Oh (1500,500,0)hello (2000,1000,0)world")),
+            read(yrc(
+                "[1000,2000] (1500,500,0)hello(1700,100,0) (2000,1000,0)world",
+            )),
+            read(lrc("[00:01.00]Oh <00:01.50>hello <00:02.00>world")),
+            read(lrc("[00:01.00]<00:01.50>hello<00:01.70> <00:02.00>world")),
+        ] {
+            let words: String = line.words.iter().map(|w| w.text.as_str()).collect();
+            assert_eq!(words.trim(), line.text);
+        }
+        // What stands before the first mark is sung from the start of the line.
+        let line = read(yrc("[1000,2000]Oh (1500,500,0)hello"));
+        assert_eq!(
+            (line.words[0].start, line.words[0].end),
+            (ms(1000), Some(ms(1500)))
+        );
+        // A mark before its line leaves only the timing of the line.
+        assert!(read(yrc("[1000,2000]Oh (500,500,0)hello")).words.is_empty());
+
+        let file = |words: &str| {
+            read(lyricsfile(&format!(
+                "lines:\n- text: Oh hello\n  start_ms: 1\n  words:\n{words}  - text: hello\n    start_ms: 5\n"
+            )))
+        };
+        assert_eq!(file("  - text: 'Oh '\n    start_ms: 1\n").words.len(), 2);
+        for partial in ["", "  - text: 'Oh '\n", "  - start_ms: 1\n"] {
+            let line = file(partial);
+            assert_eq!((line.text.as_str(), line.words.len()), ("Oh hello", 0));
+        }
+    }
+
+    #[test]
+    fn a_boolean_is_spelled_as_in_yaml() {
+        let instrumental = |value: &str| {
+            lyricsfile(&format!("metadata:\n  instrumental: {value}\n"))
+                .unwrap()
+                .instrumental
+        };
+        for value in ["true", "True", "TRUE"] {
+            assert!(instrumental(value), "{value}");
+        }
+        // Strings since YAML 1.2, and to the library that writes these files.
+        for value in ["false", "False", "yes", "on", "tRUE", "1", "~"] {
+            assert!(!instrumental(value), "{value}");
         }
     }
 }
