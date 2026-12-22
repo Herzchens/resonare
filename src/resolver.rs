@@ -15,7 +15,7 @@ use crate::cache::Bounded;
 use crate::config::ClientTuning;
 use crate::config::ResonareConfig;
 use crate::error::{Error, Result};
-use crate::matching::{self, MatchMode, Query, Verdict};
+use crate::matching::{self, Identity, MatchMode, Query, Verdict};
 use crate::metrics::{Lookups, Metrics};
 use crate::net::Http;
 use crate::provider::{Capabilities, Link, Provider, SearchHit, SearchRequest};
@@ -750,17 +750,19 @@ impl Resonare {
         // provider that publishes no popularity.
         let namesake = matching::has_popular_namesake((&scored[0].0, scored[0].1), &scored[1..]);
         // Collapse verified duplicates so choices are distinct recordings.
-        let mut unique: Vec<(TrackInfo, f64)> = Vec::new();
+        let mut unique: Vec<(Identity, f64)> = Vec::new();
         for (track, score) in scored {
-            if !unique
-                .iter()
-                .any(|(kept, _)| matching::verify(kept, &track).verdict == Verdict::Same)
-            {
+            let track = Identity::of(track);
+            if !unique.iter().any(|(kept, _)| kept.is_same(&track)) {
                 unique.push((track, score));
             }
+            // The rest could only be dropped.
+            if unique.len() == 10 {
+                break;
+            }
         }
-        unique.truncate(10);
-        Ok((unique, namesake))
+        let unique = unique.into_iter().map(|(t, score)| (t.into_track(), score));
+        Ok((unique.collect(), namesake))
     }
 
     async fn resolve_query(&self, text: &str, options: &ResolveOptions) -> Result<Resolution> {
@@ -983,12 +985,14 @@ impl Resonare {
         request: &SearchRequest,
     ) -> Option<(AudioResolution, Verdict)> {
         let hits = self.search_one(provider, request).await.ok()?;
+        let wanted = Identity::new(track);
         let mut candidates: Vec<(TrackInfo, matching::Assessment)> = hits
             .into_iter()
             .filter_map(SearchHit::into_track)
             .map(|c| {
-                let assessment = matching::verify(track, &c);
-                (c, assessment)
+                let candidate = Identity::of(c);
+                let assessment = wanted.assess(&candidate);
+                (candidate.into_track(), assessment)
             })
             .filter(|(_, a)| match a.verdict {
                 Verdict::Same => true,
