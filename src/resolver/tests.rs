@@ -678,3 +678,10 @@ async fn stations_keep_the_order_of_their_directory() {
         assert!(matches!(picked, Ok(Resolution::Track(t)) if t.id == "1"));
     }
 }
+
+#[test]
+fn the_address_of_a_direct_link_is_not_printed_whole() {
+    let url = "https://cdn.discordapp.com/a/b.mp3?ex=1&hm=hidden";
+    let printed = format!("{:?}", TrackInfo::new(ProviderId::Direct, url, url, "b"));
+    assert!(!printed.contains("hidden"), "{printed}");
+}

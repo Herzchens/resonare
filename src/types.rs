@@ -218,7 +218,7 @@ pub enum EntityKind {
 }
 
 /// Metadata for one playable (or matchable) item on one provider.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct TrackInfo {
@@ -304,6 +304,27 @@ impl TrackInfo {
             + optional(&self.isrc)
             + optional(&self.artwork)
             + optional(&self.language)
+    }
+}
+
+impl fmt::Debug for TrackInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // The query of a direct link may hold a signature, as that of a chat
+        // attachment does.
+        let shown = |address: &'_ str| match self.provider {
+            ProviderId::Direct => address.split(['?', '#']).next().map(str::to_owned),
+            _ => Some(address.to_owned()),
+        };
+        f.debug_struct("TrackInfo")
+            .field("provider", &self.provider)
+            .field("id", &shown(&self.id).unwrap_or_default())
+            .field("url", &shown(&self.url).unwrap_or_default())
+            .field("title", &self.title)
+            .field("artists", &self.artists)
+            .field("album", &self.album)
+            .field("duration", &self.duration)
+            .field("live", &self.live)
+            .finish_non_exhaustive()
     }
 }
 

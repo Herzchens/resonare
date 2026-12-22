@@ -118,8 +118,9 @@ impl RequestRates {
 }
 
 /// Keys and cookies. All are optional; a provider that cannot work without
-/// its own answers [`Error::Auth`](crate::Error::Auth) or similar.
-#[derive(Debug, Clone, Deserialize, Default)]
+/// its own answers [`Error::Auth`](crate::Error::Auth) or similar. `Debug`
+/// prints which are set, never what they are.
+#[derive(Clone, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
 pub struct ProviderCredentials {
@@ -147,6 +148,43 @@ pub struct ProviderCredentials {
     pub bilibili_cookie: Option<String>,
     /// SoundCloud client, instead of the one its website uses.
     pub soundcloud_client_id: Option<String>,
+}
+
+impl fmt::Debug for ProviderCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Without `..`, so that a new one cannot be forgotten here.
+        let Self {
+            spotify_sp_dc,
+            spotify_client_id,
+            spotify_client_secret,
+            jamendo_client_id,
+            audiomack_consumer_key,
+            audiomack_consumer_secret,
+            audius_app_name,
+            youtube_cookie,
+            netease_cookie,
+            qqmusic_cookie,
+            bilibili_cookie,
+            soundcloud_client_id,
+        } = self;
+        let all = [
+            ("spotify_sp_dc", spotify_sp_dc),
+            ("spotify_client_id", spotify_client_id),
+            ("spotify_client_secret", spotify_client_secret),
+            ("jamendo_client_id", jamendo_client_id),
+            ("audiomack_consumer_key", audiomack_consumer_key),
+            ("audiomack_consumer_secret", audiomack_consumer_secret),
+            ("audius_app_name", audius_app_name),
+            ("youtube_cookie", youtube_cookie),
+            ("netease_cookie", netease_cookie),
+            ("qqmusic_cookie", qqmusic_cookie),
+            ("bilibili_cookie", bilibili_cookie),
+            ("soundcloud_client_id", soundcloud_client_id),
+        ];
+        let set = all.iter().filter(|(_, value)| value.is_some());
+        f.write_str("ProviderCredentials ")?;
+        f.debug_set().entries(set.map(|(name, _)| name)).finish()
+    }
 }
 
 /// Everything a [`Resonare`](crate::Resonare) can be told. Start from the default
@@ -317,6 +355,22 @@ mod tests {
         assert!(all.iter().all(|c| c.memory_budget_bytes > 0));
         let total: u64 = all.iter().map(|c| c.memory_budget_bytes).sum();
         assert!(total <= 8 * 1024 * 1024);
+    }
+
+    #[test]
+    fn credentials_are_not_printed() {
+        let text = |text: &str| Some(text.to_owned());
+        let config = ResonareConfig {
+            credentials: ProviderCredentials {
+                spotify_client_secret: text("hidden-secret"),
+                youtube_cookie: text("SID=hidden"),
+                ..ProviderCredentials::default()
+            },
+            ..ResonareConfig::default()
+        };
+        let printed = format!("{config:?}");
+        assert!(!printed.contains("hidden"), "{printed}");
+        assert!(printed.contains("youtube_cookie"), "{printed}");
     }
 
     #[test]
