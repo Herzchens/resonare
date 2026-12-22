@@ -594,7 +594,7 @@ impl Spotify {
     async fn request_web_token(&self, sp_dc: &str, timestamp: u64) -> Result<Token> {
         let code = totp(timestamp)?;
         let cookie = sensitive(format!("sp_dc={sp_dc}"))?;
-        let mut failure = Error::auth(ID, "web token refused");
+        let mut failure = Error::unavailable(ID, "web token refused");
         for reason in ["transport", "init"] {
             let request = self
                 .http
@@ -614,6 +614,11 @@ impl Spotify {
             match self.http.json::<Value>(ID, request).await {
                 Ok(value) => return parse_web_token(&value, SystemTime::now()),
                 Err(error @ Error::RateLimited { .. }) => return Err(error),
+                // The one-time code or the client was turned away. A cookie that
+                // is no good gets a token too, an anonymous one.
+                Err(Error::Auth { .. }) => {
+                    failure = Error::unavailable(ID, "web token refused");
+                }
                 Err(error) => failure = error,
             }
         }
@@ -667,7 +672,9 @@ impl Spotify {
                         .json(ID, request)
                         .await
                         .map_err(|error| match error {
-                            Error::Unavailable { .. } => {
+                            // How the token endpoint refuses a client; a 5xx
+                            // says nothing about it.
+                            Error::Unavailable { reason, .. } if reason == "HTTP 400" => {
                                 Error::auth(ID, "client credentials rejected")
                             }
                             other => other,
@@ -1167,6 +1174,23 @@ mod tests {
         format!("http://{address}")
     }
 
+    /// A token endpoint that answers `status` and nothing else.
+    fn token_server(status: &'static str) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for mut socket in listener.incoming().flatten() {
+                let _ = socket.read(&mut [0; 4096]);
+                let _ = write!(
+                    socket,
+                    "HTTP/1.1 {status}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                );
+            }
+        });
+        format!("http://{address}")
+    }
+
     async fn with_cached_token(base: &str) -> Spotify {
         let mut config = ResonareConfig::default();
         config.credentials.spotify_client_id = Some("id".into());
@@ -1199,6 +1223,26 @@ mod tests {
         let spotify = with_cached_token(&base).await;
         let result = spotify.web_api(&format!("{base}/api"), &[]).await;
         assert!(matches!(result, Err(Error::Auth { .. })), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn only_a_refusal_means_that_the_credentials_are_wrong() {
+        for (status, refused) in [
+            ("400 Bad Request", true),
+            ("401 Unauthorized", true),
+            ("500 Internal Server Error", false),
+            ("503 Service Unavailable", false),
+        ] {
+            let base = token_server(status);
+            let spotify = with_cached_token(&base).await;
+            spotify.app_token.invalidate(&()).await;
+            let result = spotify.bearer().await.map(|_| ());
+            assert_eq!(
+                matches!(result, Err(Error::Auth { .. })),
+                refused,
+                "{status}: {result:?}"
+            );
+        }
     }
 
     #[test]

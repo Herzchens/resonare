@@ -81,7 +81,7 @@ fn results(mut value: Value) -> Result<Vec<Value>> {
                 provider: ID,
                 retry_after: None,
             },
-            11 | 12 => Error::denied(ID, "client id suspended or access denied"),
+            11 | 12 => Error::auth(ID, "client id suspended or access denied"),
             _ => Error::unavailable(ID, format!("API error {code}")),
         });
     }
@@ -341,6 +341,10 @@ mod tests {
         assert_eq!(track.duration, Some(Duration::from_secs(100)));
         assert!(matches!(
             results(json!({"headers": {"status": "failed", "code": 5}, "results": []})),
+            Err(Error::Auth { .. })
+        ));
+        assert!(matches!(
+            results(json!({"headers": {"status": "failed", "code": 11}, "results": []})),
             Err(Error::Auth { .. })
         ));
         let members = member_tracks(&json!({
