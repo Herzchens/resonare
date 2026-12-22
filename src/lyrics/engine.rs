@@ -48,7 +48,7 @@ impl SearchQuery {
             .title
             .contains(['(', '[', '|', '【', '（', '「', '『', '《', '｜'])
             || reference.title.contains(" - ");
-        let parsed = matching::parse(&reference.title);
+        let parsed = matching::parsed(reference);
         // Version words stay in the query so providers can surface that version.
         let title = if decorated && parsed.versions.is_empty() && !parsed.core.is_empty() {
             let mut core = format!(" {} ", parsed.core);

@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::types::{ProviderId, TrackInfo};
 use text::{compact, contains_phrase, fold, normalize, similarity, tokens};
-pub(crate) use title::{ParsedTitle, Version, parse};
+pub(crate) use title::{ParsedTitle, Version, parse, parse_by};
 
 /// How far playback may stray from the item asked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -59,8 +59,8 @@ impl Assessment {
     }
 }
 
-fn parsed(track: &TrackInfo) -> ParsedTitle {
-    let mut p = parse(&track.title);
+pub(crate) fn parsed(track: &TrackInfo) -> ParsedTitle {
+    let mut p = parse_by(&track.title, &artist_names(track));
     for alias in &track.aliases {
         let alias = parse(alias);
         if !alias.core.is_empty() && !p.names().any(|n| n == alias.core) {
@@ -125,14 +125,21 @@ fn without_artists(name: &str, artists: &[String]) -> String {
 }
 
 fn title_similarity(reference: &ParsedTitle, candidate: &ParsedTitle, artists: &[String]) -> f64 {
+    // Two that only share what stands beside their names, such as a series or a
+    // performer, may be two songs of it: not enough for the same recording.
+    const BESIDE: f64 = 0.85;
     let mut best: f64 = 0.0;
     for a in reference.names() {
         for b in candidate.names() {
-            best = best.max(similarity(a, b));
+            let mut alike = similarity(a, b);
             let stripped = without_artists(b, artists);
             if !stripped.is_empty() && stripped != fold(b) {
-                best = best.max(similarity(&fold(a), &stripped).min(0.97));
+                alike = alike.max(similarity(&fold(a), &stripped).min(0.97));
             }
+            if a != reference.core && b != candidate.core {
+                alike = alike.min(BESIDE);
+            }
+            best = best.max(alike);
         }
     }
     best
@@ -165,8 +172,12 @@ pub struct Identity {
 impl Identity {
     /// Reads the texts of `track` once.
     pub fn new(track: &TrackInfo) -> Self {
-        let title = parsed(track);
-        let mut performers = artist_names(track);
+        Self::of(track.clone())
+    }
+
+    pub(crate) fn of(track: TrackInfo) -> Self {
+        let title = parsed(&track);
+        let mut performers = artist_names(&track);
         let folded_artists = performers.iter().map(|a| Folded::new(a)).collect();
         performers.extend(title.featured.iter().cloned());
         Self {
@@ -177,10 +188,11 @@ impl Identity {
                 .names()
                 .map(|name| {
                     let name = fold(name);
-                    (tokens(&name), compact(&name))
+                    let words = tokens(&name).into_iter().map(str::to_owned);
+                    (words.collect(), compact(&name))
                 })
                 .collect(),
-            track: track.clone(),
+            track,
             title,
             performers,
         }
@@ -205,6 +217,21 @@ impl Identity {
             &candidate.folded_artists,
             &candidate.folded_title,
         )
+    }
+
+    /// Whether the two name different performers. Names in different scripts may
+    /// be those of one.
+    fn is_by_others_than(&self, other: &Self) -> bool {
+        let latin = |names: &[Folded]| {
+            let mut letters = names.iter().flat_map(|name| name.compact.chars());
+            letters.any(|c| c.is_ascii_alphabetic())
+        };
+        let (own, others) = (&self.folded_artists, &other.folded_artists);
+        !own.is_empty()
+            && !others.is_empty()
+            && latin(own) == latin(others)
+            && !self.is_performed_in(other)
+            && !other.is_performed_in(self)
     }
 
     /// False only if no two names can reach the [`similarity`] of 0.9 that the
@@ -242,7 +269,7 @@ pub fn verify(reference: &TrackInfo, candidate: &TrackInfo) -> Assessment {
 }
 
 impl Identity {
-    fn assess(&self, other: &Self) -> Assessment {
+    pub(crate) fn assess(&self, other: &Self) -> Assessment {
         use Verdict::{Different, Same, Uncertain};
 
         let (reference, candidate) = (&self.track, &other.track);
@@ -329,9 +356,9 @@ pub(crate) struct Query {
 impl Query {
     pub fn new(text: &str, version: Option<&str>, language: Option<&str>) -> Self {
         let parsed = parse(text);
-        let tokens = tokens(&fold(&normalize(text)));
+        let text = fold(&normalize(text));
         Self {
-            tokens,
+            tokens: tokens(&text).into_iter().map(str::to_owned).collect(),
             // "original" asks for the unmodified recording.
             version: version.and_then(Version::parse),
             language: language.map(str::to_ascii_lowercase),
@@ -339,14 +366,21 @@ impl Query {
         }
     }
 
-    fn wanted_versions(&self) -> Vec<Version> {
+    /// The versions asked for, if the answer is called `name`.
+    fn wanted_versions(&self, name: &str) -> Vec<Version> {
         let mut wanted = self.parsed.versions.clone();
-        // A bare trailing word such as "song live" also requests a version.
-        if let Some(last) = self.tokens.last()
-            && let Some(v) = Version::parse(last)
-            && self.tokens.len() > 1
-        {
-            wanted.push(v);
+        // A bare trailing word such as "song live" also requests a version,
+        // unless it is one of the name: "long live".
+        if let Some(last) = self.tokens.last().filter(|_| self.tokens.len() > 1) {
+            let name = fold(name);
+            let named = tokens(&name).iter().filter(|word| *word == last).count();
+            let ordinary = title::ordinary_version(last)
+                .filter(|_| self.tokens.iter().filter(|word| *word == last).count() <= named);
+            if let Some(ordinary) = ordinary {
+                wanted.retain(|version| *version != ordinary);
+            } else {
+                wanted.extend(Version::parse(last));
+            }
         }
         wanted.extend(self.version);
         wanted.sort_unstable();
@@ -364,7 +398,7 @@ pub(crate) fn score_query(query: &Query, candidate: &TrackInfo, rank: usize) -> 
         return Some(0.95 - 0.02 * rank as f64);
     }
     let have = parsed(candidate);
-    let wanted = query.wanted_versions();
+    let wanted = query.wanted_versions(&have.core);
     if have.versions.contains(&Version::NotARecording) {
         return None;
     }
@@ -398,7 +432,7 @@ pub(crate) fn score_query(query: &Query, candidate: &TrackInfo, rank: usize) -> 
     let covered = query
         .tokens
         .iter()
-        .filter(|t| have_tokens.contains(t) || Version::parse(t).is_some())
+        .filter(|t| have_tokens.contains(&t.as_str()) || Version::parse(t).is_some())
         .count() as f64
         / query.tokens.len() as f64;
     if covered < 0.5 {
@@ -426,9 +460,15 @@ pub(crate) fn score_query(query: &Query, candidate: &TrackInfo, rank: usize) -> 
 /// True when the two best answers are distinct recordings that the query
 /// cannot tell apart.
 pub(crate) fn is_ambiguous(first: (&TrackInfo, f64), second: (&TrackInfo, f64)) -> bool {
-    first.1 - second.1 < 0.015
-        && first.0.official == second.0.official
-        && verify(first.0, second.0).verdict == Verdict::Different
+    if first.1 - second.1 >= 0.015 || first.0.official != second.0.official {
+        return false;
+    }
+    let (first, second) = (Identity::new(first.0), Identity::new(second.0));
+    match first.assess(&second).verdict {
+        Verdict::Same => false,
+        Verdict::Different => true,
+        Verdict::Uncertain => first.is_by_others_than(&second),
+    }
 }
 
 /// True when a recording of the same name by someone else, scored about as
