@@ -536,6 +536,29 @@ async fn a_suspended_provider_is_left_out_until_the_pause_ends() {
     }
 }
 
+/// Whoever picks by hand sees what the provider found, also when none of it is
+/// what the words literally ask for.
+#[tokio::test]
+async fn a_manual_search_shows_versions_nobody_asked_for() {
+    let found = vec![
+        track(YouTube, "a", "Relaxing Piano (Cover)", "Someone"),
+        track(YouTube, "b", "Piano (Live)", "Someone Else"),
+    ];
+    let r = resolver(vec![Arc::new(Fake::new(YouTube, true, found))]);
+    let options = ResolveOptions::default();
+    let hits = r.search("piano", EntityKind::Track, &options).await;
+    let ids: Vec<_> = hits
+        .unwrap()
+        .into_iter()
+        .filter_map(SearchHit::into_track)
+        .map(|t| t.id)
+        .collect();
+    assert_eq!(ids, ["a", "b"]);
+    // Nothing of it is played without being picked.
+    let picked = r.resolve("piano", &options).await;
+    assert!(!matches!(picked, Ok(Resolution::Track(_))), "{picked:?}");
+}
+
 /// A broadcast that is off the air has no other recording of itself.
 #[tokio::test]
 async fn a_live_stream_is_not_replaced_by_a_song_of_its_name() {
