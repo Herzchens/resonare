@@ -56,23 +56,22 @@ pub fn fold(input: &str) -> String {
 }
 
 /// Words, with every CJK character as its own token.
-pub fn tokens(normalized: &str) -> Vec<String> {
+pub fn tokens(normalized: &str) -> Vec<&str> {
     let mut out = Vec::new();
-    let mut word = String::new();
-    for c in normalized.chars() {
+    let mut start = 0;
+    for (at, c) in normalized.char_indices() {
         if c == ' ' || is_cjk(c) {
-            if !word.is_empty() {
-                out.push(std::mem::take(&mut word));
+            if start < at {
+                out.push(&normalized[start..at]);
             }
+            start = at + c.len_utf8();
             if c != ' ' {
-                out.push(c.to_string());
+                out.push(&normalized[at..start]);
             }
-        } else {
-            word.push(c);
         }
     }
-    if !word.is_empty() {
-        out.push(word);
+    if start < normalized.len() {
+        out.push(&normalized[start..]);
     }
     out
 }
@@ -83,20 +82,25 @@ pub fn compact(normalized: &str) -> String {
 
 /// Contains `needle` on word boundaries (CJK needles match anywhere).
 pub fn contains_phrase(haystack: &str, needle: &str) -> bool {
+    find_phrase(haystack, needle).is_some()
+}
+
+/// Where [`contains_phrase`] first finds `needle`.
+pub fn find_phrase(haystack: &str, needle: &str) -> Option<usize> {
     if needle.is_empty() {
-        return false;
+        return None;
     }
     if needle.chars().any(is_cjk) {
-        return haystack.contains(needle);
+        return haystack.find(needle);
     }
     let boundary = |c: Option<char>| c.is_none_or(|c| c == ' ' || is_cjk(c));
-    haystack.match_indices(needle).any(|(at, _)| {
-        boundary(haystack[..at].chars().next_back())
+    haystack.match_indices(needle).map(|(at, _)| at).find(|at| {
+        boundary(haystack[..*at].chars().next_back())
             && boundary(haystack[at + needle.len()..].chars().next())
     })
 }
 
-/// Similarity of two normalised strings in `0.0..=1.0`.
+/// Similarity of two normalised strings in `0.0..=1.0`, whichever is first.
 pub fn similarity(a: &str, b: &str) -> f64 {
     if a.is_empty() || b.is_empty() {
         return 0.0;
@@ -111,11 +115,19 @@ pub fn similarity(a: &str, b: &str) -> f64 {
         return if fa == a || fb == b { 0.96 } else { 0.80 };
     }
     let ta = tokens(&fa);
-    let tb = tokens(&fb);
-    let shared = ta.iter().filter(|t| tb.contains(t)).count();
-    let dice = 2.0 * shared as f64 / (ta.len() + tb.len()) as f64;
+    let mut tb = tokens(&fb);
+    let total = ta.len() + tb.len();
+    // A word that is repeated has to be repeated on the other side too.
+    let mut shared = 0;
+    for word in ta {
+        if let Some(at) = tb.iter().position(|other| *other == word) {
+            tb.swap_remove(at);
+            shared += 1;
+        }
+    }
+    let dice = 2.0 * f64::from(shared) / total as f64;
     // Jaro-Winkler alone over-rates different titles with a common prefix.
-    (0.5 * dice.min(1.0) + 0.5 * strsim::jaro_winkler(&fa, &fb)).min(0.95)
+    (0.5 * dice + 0.5 * strsim::jaro_winkler(&fa, &fb)).min(0.95)
 }
 
 #[cfg(test)]

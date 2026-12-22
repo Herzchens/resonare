@@ -303,6 +303,62 @@ fn an_identity_agrees_with_verify() {
     assert!(same > 50, "too few pairs match to tell: {same}");
 }
 
+/// Which of two names comes first does not change how alike they are, also
+/// when one repeats its words.
+#[test]
+fn similarity_has_no_direction() {
+    let mut names: Vec<String> = Vec::new();
+    for (a, b, _) in labelled() {
+        names.extend(
+            [a, b]
+                .iter()
+                .flat_map(|t| [&t.title, &t.artists[0]])
+                .map(|n| normalize(n)),
+        );
+    }
+    for name in [
+        "la la la",
+        "la",
+        "la la land",
+        "bang bang",
+        "bang",
+        "bang bang bang",
+        "晴天晴",
+        "晴天天",
+        "no no no",
+        "no",
+        "yes no",
+        "boom boom pow",
+        "boom pow pow",
+        "martha",
+        "marhta",
+        "dixon",
+        "dicksonx",
+    ] {
+        names.push(name.to_owned());
+    }
+    for a in &names {
+        for b in &names {
+            assert_eq!(
+                similarity(a, b).to_bits(),
+                similarity(b, a).to_bits(),
+                "{a} / {b}"
+            );
+        }
+    }
+    // A repeated word is one the shorter name lacks.
+    assert!(similarity("la la la", "la") < 0.8);
+}
+
+#[test]
+fn a_repeated_word_does_not_make_another_song_the_same() {
+    let long = track("Money Money Money Mo", "ABBA", 186);
+    let short = track("Money Mo", "ABBA", 186);
+    for (a, b) in [(&long, &short), (&short, &long)] {
+        assert_ne!(verify(a, b).verdict, Verdict::Same);
+    }
+}
+
 #[test]
 fn one_language_has_many_tags() {
     let spoken = |tag: &str| {
@@ -338,4 +394,286 @@ fn one_language_has_many_tags() {
     ] {
         assert!(differ(a, b) && differ(b, a), "{a} {b}");
     }
+}
+
+/// How a title is laid out says nothing about what it names.
+const LABELLED: &[fn(&str, &str) -> String] = &[
+    |song, label| format!("{song} ({label})"),
+    |song, label| format!("{song} [{label}]"),
+    |song, label| format!("{song}【{label}】"),
+    |song, label| format!("{song} - {label}"),
+    |song, label| format!("{song} | {label}"),
+    |song, label| format!("{song} – {label}"),
+    |song, label| format!("Artist - {song} ({label})"),
+    |song, label| format!("Artist - {song} - {label}"),
+];
+
+/// Songs whose names have words that label others.
+const SONGS: &[&str] = &[
+    "Video Games",
+    "Full Moon",
+    "Video Killed the Radio Star",
+    "HD Dreams",
+    "Official Girl",
+    "Live and Let Die",
+    "Live Forever",
+    "Live While We're Young",
+    "Cover Me",
+    "Cover Me Up",
+    "Beat It",
+    "Piano Man",
+    "Mix It Up",
+    "Edit My Heart",
+    "Flip the Switch",
+    "Run for Cover",
+    "In the Mix",
+    "We Got the Beat",
+    "The Way I Live",
+    "Kill the Lights",
+    "M.V.P.",
+    "晴天",
+    "夜に駆ける",
+    "봄날",
+    "Ngục Tù",
+    "Canción del Mariachi",
+    "Кукушка",
+];
+
+#[test]
+fn the_words_of_a_name_stay_in_it() {
+    for song in SONGS.iter().copied().chain(["Audio", "Lyrics", "Full"]) {
+        let t = parse(song);
+        assert_eq!(
+            (t.core.as_str(), &t.versions[..]),
+            (&*normalize(song), &[][..])
+        );
+    }
+}
+
+#[test]
+fn a_performer_in_front_changes_nothing() {
+    for song in SONGS {
+        for title in [format!("Artist - {song}"), format!("Artist | {song}")] {
+            let t = parse(&title);
+            assert_eq!(t.versions, [], "{title}");
+            assert!(t.names().any(|n| n == normalize(song)), "{title}: {t:?}");
+        }
+    }
+}
+
+#[test]
+fn a_label_means_the_same_wherever_it_stands() {
+    use Version::*;
+    let labels: &[(&str, &[Version])] = &[
+        ("Original Mix", &[]),
+        ("Original Version", &[]),
+        ("Official Video", &[]),
+        ("Audio", &[]),
+        ("Lyrics", &[]),
+        ("Full HD", &[]),
+        ("Remastered 2011", &[]),
+        ("2011 Remaster", &[]),
+        ("Full Version", &[]),
+        ("官方完整版", &[]),
+        ("Live", &[Live]),
+        ("Live at Wembley", &[Live]),
+        ("Live 2019", &[Live]),
+        ("Live Wembley 1986", &[Live]),
+        ("KAIZ Remix", &[Remix]),
+        ("Club Mix", &[Remix]),
+        ("The Weeknd Remix", &[Remix]),
+        ("Acoustic Version", &[Acoustic]),
+        ("Piano Version", &[Piano]),
+        ("Someone Cover", &[Cover]),
+        ("Cover by Someone", &[Cover]),
+        ("Instrumental", &[Instrumental]),
+        ("Beat", &[Instrumental]),
+        ("Nightcore", &[Nightcore]),
+        ("Slowed & Reverb", &[Slowed]),
+        ("Demo", &[Demo]),
+        ("现场版", &[Live]),
+        ("翻唱", &[Cover]),
+        ("ライブ", &[Live]),
+        ("라이브", &[Live]),
+        ("伴奏", &[Instrumental]),
+    ];
+    for song in SONGS {
+        for (label, versions) in labels {
+            for (n, layout) in LABELLED.iter().enumerate() {
+                let title = layout(song, label);
+                let t = parse(&title);
+                assert_eq!(t.versions, *versions, "{title}");
+                let name = normalize(song);
+                assert!(t.names().any(|have| have == name), "{title}: {t:?}");
+                // The label is no name of the song.
+                let names = if n < 6 { 1 } else { 3 };
+                assert!(t.names().count() <= names, "{title}: {t:?}");
+            }
+        }
+    }
+}
+
+/// What says that a recording is another one stands, whatever is said besides
+/// and in whichever order.
+#[test]
+fn labels_have_no_order() {
+    let labels = [
+        "Remix",
+        "Original Mix",
+        "Live",
+        "Official Video",
+        "Acoustic",
+        "翻唱",
+    ];
+    for a in labels {
+        for b in labels {
+            let (one, other) = (format!("Song ({a}) ({b})"), format!("Song ({b}) ({a})"));
+            let mut both = parse(&format!("Song ({a})")).versions;
+            both.extend(parse(&format!("Song ({b})")).versions);
+            both.sort_unstable();
+            both.dedup();
+            assert_eq!(parse(&one).versions, both, "{one}");
+            assert_eq!(parse(&other).versions, both, "{other}");
+        }
+    }
+}
+
+#[test]
+fn a_shared_label_does_not_make_two_songs_one() {
+    let pairs = [
+        (
+            "Killer Queen - Remastered 2011",
+            "Now I'm Here - Remastered 2011",
+            "Queen",
+        ),
+        (
+            "Let It Go (From Frozen)",
+            "Do You Want to Build a Snowman (From Frozen)",
+            "Cast",
+        ),
+        (
+            "Ed Sheeran - Perfect",
+            "Ed Sheeran - Shape of You",
+            "Ed Sheeran",
+        ),
+        (
+            "Perfect - Ed Sheeran",
+            "Shape of You - Ed Sheeran",
+            "Ed Sheeran",
+        ),
+        (
+            "Adele - Hello (Lyrics)",
+            "Adele - Skyfall (Lyrics)",
+            "7clouds",
+        ),
+        (
+            "Song One (Original Version)",
+            "Another (Original Version)",
+            "X",
+        ),
+    ];
+    for (a, b, artist) in pairs {
+        let result = verify(&track(a, artist, 233), &track(b, artist, 233));
+        assert_ne!(result.verdict, Verdict::Same, "{a} / {b}");
+    }
+}
+
+#[test]
+fn a_credited_performer_leaves_the_name() {
+    for (title, artist, name) in [
+        ("Taylor Swift - Long Live", "Taylor Swift", "long live"),
+        ("Nicki Minaj - Grand Piano", "Nicki Minaj", "grand piano"),
+        ("LSD - Audio (Official Video)", "LSD", "audio"),
+        ("周杰伦 - 晴天", "周杰伦", "晴天"),
+        ("Hotel California - Eagles", "Eagles", "hotel california"),
+        (
+            "Black Sabbath - Black Sabbath",
+            "Black Sabbath",
+            "black sabbath",
+        ),
+    ] {
+        let t = parsed(&track(title, artist, 200));
+        assert_eq!(
+            (t.core.as_str(), &t.versions[..]),
+            (name, &[][..]),
+            "{title}"
+        );
+    }
+    let live = parsed(&track("Iron Maiden - Live", "Iron Maiden", 200));
+    assert_eq!(live.versions, [Version::Live]);
+    let live = parsed(&track("Oasis - Wonderwall - Live Paris", "Oasis", 200));
+    assert_eq!(
+        (live.core.as_str(), &live.versions[..]),
+        ("wonderwall", &[Version::Live][..])
+    );
+}
+
+#[test]
+fn the_last_word_of_a_name_asks_for_no_version() {
+    let accepts = |query: &str, title: &str, artist: &str| {
+        score_query(
+            &Query::new(query, None, None),
+            &track(title, artist, 250),
+            0,
+        )
+        .is_some()
+    };
+    for (query, title, artist) in [
+        ("taylor swift long live", "Long Live", "Taylor Swift"),
+        ("Taylor Swift - Long Live", "Long Live", "Taylor Swift"),
+        ("run for cover", "Run for Cover", "Gary Moore"),
+        (
+            "queen let me live",
+            "Queen - Let Me Live (Official Audio)",
+            "Queen Official",
+        ),
+    ] {
+        assert!(accepts(query, title, artist), "{query}");
+        assert!(
+            !accepts(query, &format!("{title} (Remix)"), artist),
+            "{query}"
+        );
+    }
+    assert!(!accepts(
+        "taylor swift long live",
+        "Long Live (Live)",
+        "Taylor Swift"
+    ));
+    assert!(accepts(
+        "taylor swift long live live",
+        "Long Live (Live)",
+        "Taylor Swift"
+    ));
+    assert!(!accepts(
+        "taylor swift long live live",
+        "Long Live",
+        "Taylor Swift"
+    ));
+    assert!(accepts("adele hello live", "Hello (Live)", "Adele"));
+    assert!(!accepts("adele hello live", "Hello", "Adele"));
+    assert!(accepts("shape of you remix", "Shape of You Remix", "X"));
+}
+
+/// A copy by someone else is no less another recording for lasting as long.
+#[test]
+fn performers_that_only_the_length_connects_cannot_be_told_apart() {
+    let asks = |a: &TrackInfo, b: &TrackInfo| is_ambiguous((a, 0.9), (b, 0.895));
+    let own = track("Hello", "Adele", 295);
+    assert!(asks(&own, &track("Hello", "Someone", 250)));
+    assert!(asks(&own, &track("Hello", "Someone", 295)));
+    assert!(asks(
+        &track("晴天", "周杰伦", 269),
+        &track("晴天", "小明", 269)
+    ));
+    // Clearly the better answer, or nothing says that it is someone else.
+    assert!(!is_ambiguous(
+        (&own, 0.9),
+        (&track("Hello", "Someone", 295), 0.8)
+    ));
+    assert!(!asks(&own, &track("Hello", "Adele", 0)));
+    assert!(!asks(&own, &track("Hello", "", 295)));
+    assert!(!asks(
+        &track("晴天", "周杰伦", 269),
+        &track("晴天", "Jay Chou", 269)
+    ));
 }
