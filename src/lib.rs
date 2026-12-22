@@ -39,7 +39,7 @@ pub use matching::{MatchMode, Verdict};
 pub use metrics::{CacheCounts, Metrics, RequestCounts};
 pub use provider::{Capabilities, Provider};
 pub use resolver::{
-    AudioResolution, CacheStats, HealthState, Operation, ProviderStatus, Resolution,
+    AudioResolution, CacheStats, HealthState, Offline, Operation, ProviderStatus, Resolution,
     ResolveOptions, Resonare,
 };
 pub use types::*;
