@@ -335,16 +335,20 @@ async fn probe(
         .get(url.as_str())
         .header(USER_AGENT, profile.user_agent)
         .header(RANGE, format!("bytes={start}-{end}"));
-    let mut response = shared.http.send(provider, request).await.map_err(|error| {
-        // A refused stream address is a delivery problem of this client, not a
-        // statement about the item.
-        match error {
-            Error::AccessDenied { .. } | Error::NotFound(_) => {
-                Failure::Withheld(format!("stream probe refused: {error}"))
+    let mut response = shared
+        .http
+        .send_media(provider, request)
+        .await
+        .map_err(|error| {
+            // A refused stream address is a delivery problem of this client, not a
+            // statement about the item.
+            match error {
+                Error::AccessDenied { .. } | Error::NotFound(_) => {
+                    Failure::Withheld(format!("stream probe refused: {error}"))
+                }
+                other => Failure::Transport(other),
             }
-            other => Failure::Transport(other),
-        }
-    })?;
+        })?;
     let partial = response.status() == StatusCode::PARTIAL_CONTENT;
     let total = response
         .headers()

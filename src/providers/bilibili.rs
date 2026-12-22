@@ -216,7 +216,7 @@ impl Bilibili {
             for (name, value) in &source.headers {
                 request = request.header(name, value);
             }
-            match self.http.send(ID, request).await {
+            match self.http.send_media(ID, request).await {
                 Ok(_) => {
                     let mut chosen = stream(&url);
                     chosen.bitrate_bps = source.bitrate_bps;
