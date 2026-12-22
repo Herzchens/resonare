@@ -2,6 +2,7 @@
 //! caching and provider health.
 
 use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -109,6 +110,8 @@ pub struct HealthState {
     pub open_until: Option<Instant>,
     /// The latest failure.
     pub last_error: Option<String>,
+    /// Hash of the item whose failure was counted last.
+    failed_item: Option<u64>,
 }
 
 impl HealthState {
@@ -341,13 +344,35 @@ impl Resonare {
     }
 
     fn observe<T>(&self, id: ProviderId, operation: Operation, result: &Result<T>) {
+        self.observe_item(id, operation, None, result);
+    }
+
+    /// [`observe`](Self::observe) for one item: that the same one fails again
+    /// says nothing new about its provider.
+    fn observe_item<T>(
+        &self,
+        id: ProviderId,
+        operation: Operation,
+        item: Option<&str>,
+        result: &Result<T>,
+    ) {
+        let item = item.map(|item| {
+            let mut hasher = DefaultHasher::new();
+            item.hash(&mut hasher);
+            hasher.finish()
+        });
         let mut health = self.health_map();
         let state = health.entry((id, operation)).or_default();
         match result {
             Err(error) if error.is_provider_fault() => {
                 state.failures += 1;
-                state.consecutive_failures += 1;
                 state.last_error = Some(error.to_string());
+                let known = item.is_some() && state.failed_item == item;
+                if known && !matches!(error, Error::RateLimited { .. }) {
+                    return;
+                }
+                state.failed_item = item;
+                state.consecutive_failures += 1;
                 if state.consecutive_failures >= BREAKER_THRESHOLD && id.is_one_service() {
                     let doublings = (state.consecutive_failures - BREAKER_THRESHOLD).min(4);
                     let pause = match error {
@@ -362,6 +387,7 @@ impl Resonare {
             }
             _ => {
                 state.successes += 1;
+                state.failed_item = None;
                 state.consecutive_failures = 0;
                 state.open_until = None;
             }
@@ -796,7 +822,7 @@ impl Resonare {
             .get_or_try(key, async {
                 self.inner.streamed.loaded.add();
                 let result = provider.resolve_audio(track).await;
-                self.observe(id, Operation::Audio, &result);
+                self.observe_item(id, Operation::Audio, Some(&track.id), &result);
                 let source = result?;
                 if source.preview {
                     return Err(Error::denied(id, "only a preview is available"));
