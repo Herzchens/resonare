@@ -513,6 +513,17 @@ fn is_bvid(s: &str) -> bool {
     s.len() == 12 && s.starts_with("BV") && s.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
+/// The id of a video as this module writes it. Pages accept either case.
+fn video_id(s: &str) -> Option<String> {
+    let (prefix, rest) = s.split_at_checked(2)?;
+    let id = if prefix.eq_ignore_ascii_case("BV") {
+        format!("BV{rest}")
+    } else {
+        format!("{}{rest}", prefix.to_ascii_lowercase())
+    };
+    (is_bvid(&id) || prefixed(&id, "av").is_some()).then_some(id)
+}
+
 fn is_numeric(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
 }
@@ -546,49 +557,63 @@ fn parse_link(url: &Url) -> Option<Link> {
     let host = url.host_str()?;
     if !matches!(
         host,
-        "bilibili.com" | "www.bilibili.com" | "m.bilibili.com" | "space.bilibili.com"
+        "bilibili.com"
+            | "www.bilibili.com"
+            | "m.bilibili.com"
+            | "player.bilibili.com"
+            | "space.bilibili.com"
     ) {
         return None;
     }
     let segments: Vec<&str> = url.path_segments()?.filter(|s| !s.is_empty()).collect();
-    let query = |name: &str| {
-        url.query_pairs()
-            .find(|(k, _)| k == name)
-            .map(|(_, v)| v.into_owned())
-            .filter(|v| is_numeric(v))
+    let given = |name: &str| {
+        let mut pairs = url.query_pairs();
+        pairs.find(|(k, _)| k == name).map(|(_, v)| v.into_owned())
     };
+    let query = |name: &str| given(name).filter(|v| is_numeric(v));
     let playlist = |id: String| Some(Link::new(EntityKind::Playlist, id));
     if host == "space.bilibili.com" {
         return match segments.as_slice() {
-            [_, "favlist"] => playlist(format!("ml{}", query("fid")?)),
-            [mid, "channel", "collectiondetail"] if is_numeric(mid) => {
+            [.., _, "favlist"] => playlist(format!("ml{}", query("fid")?)),
+            [.., mid, "channel", "collectiondetail"] if is_numeric(mid) => {
                 playlist(format!("season:{mid}:{}", query("sid")?))
             }
-            [mid, "lists", sid]
-                if is_numeric(mid)
-                    && is_numeric(sid)
-                    && url.query_pairs().any(|(k, v)| k == "type" && v == "season") =>
-            {
-                playlist(format!("season:{mid}:{sid}"))
+            [.., mid, "channel", "seriesdetail"] if is_numeric(mid) => {
+                playlist(format!("series:{mid}:{}", query("sid")?))
+            }
+            [.., mid, "lists", sid] if is_numeric(mid) && is_numeric(sid) => {
+                match given("type").as_deref() {
+                    None | Some("season") => playlist(format!("season:{mid}:{sid}")),
+                    Some("series") => playlist(format!("series:{mid}:{sid}")),
+                    Some(_) => None,
+                }
             }
             _ => None,
         };
     }
-    match segments.as_slice() {
-        ["video", id] if is_bvid(id) || prefixed(id, "av").is_some() => {
-            let id = match query("p").filter(|p| p != "1" && p != "0") {
-                Some(page) => format!("{id}:{page}"),
-                None => (*id).to_owned(),
-            };
-            Some(Link::new(EntityKind::Video, id))
-        }
-        ["audio", id] if prefixed(id, "au").is_some() => Some(Link::new(EntityKind::Track, *id)),
-        ["audio", id] if prefixed(id, "am").is_some() => playlist((*id).to_owned()),
-        ["medialist", "detail" | "play", id] | ["list", id] if prefixed(id, "ml").is_some() => {
-            playlist((*id).to_owned())
-        }
-        _ => None,
+    // An id says itself what it is of. The pages around it are many and come
+    // in several languages, so the rest of the path is not looked at.
+    let of = |prefix| {
+        let mut ids = segments.iter().filter(|s| prefixed(s, prefix).is_some());
+        ids.next().map(|s| (*s).to_owned())
+    };
+    if let Some(list) = of("ml").or_else(|| of("am")) {
+        return playlist(list);
     }
+    if let Some(song) = of("au") {
+        return Some(Link::new(EntityKind::Track, song));
+    }
+    let id = segments
+        .iter()
+        .find_map(|s| video_id(s))
+        .or_else(|| video_id(&given("bvid")?))
+        .or_else(|| Some(format!("av{}", query("aid")?)))?;
+    let page = query("p").or_else(|| query("page"));
+    let id = match page.filter(|p| p != "1" && p != "0") {
+        Some(page) => format!("{id}:{page}"),
+        None => id,
+    };
+    Some(Link::new(EntityKind::Video, id))
 }
 
 #[async_trait]
@@ -765,6 +790,56 @@ impl Provider for Bilibili {
                     info["media_count"].as_u64().map(|c| c as usize),
                     more,
                 )
+            } else if let Some((mid, series)) = id
+                .strip_prefix("series:")
+                .and_then(|rest| rest.split_once(':'))
+                .filter(|(m, s)| is_numeric(m) && is_numeric(s))
+            {
+                let info = self
+                    .api(
+                        &format!("{}/x/series/series", self.api),
+                        &[("series_id", series)],
+                    )
+                    .await?;
+                let mut tracks = Vec::new();
+                let mut page = 1u32;
+                let mut total = 0;
+                while tracks.len() < limit {
+                    let number = page.to_string();
+                    let list = self
+                        .api(
+                            &format!("{}/x/series/archives", self.api),
+                            &[
+                                ("mid", mid),
+                                ("series_id", series),
+                                ("pn", &number),
+                                ("ps", "30"),
+                            ],
+                        )
+                        .await?;
+                    total = list["page"]["total"].as_u64().unwrap_or_default() as usize;
+                    let before = tracks.len();
+                    tracks.extend(
+                        list["archives"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(video_from),
+                    );
+                    if tracks.len() == before || tracks.len() >= total {
+                        break;
+                    }
+                    page += 1;
+                }
+                (
+                    format!("https://space.bilibili.com/{mid}/lists/{series}?type=series"),
+                    text(&info["meta"]["name"]),
+                    None,
+                    artwork(&info["meta"]["cover"]),
+                    tracks,
+                    Some(total),
+                    false,
+                )
             } else {
                 let (mid, season) = id
                     .strip_prefix("season:")
@@ -915,6 +990,16 @@ mod tests {
                             "bandwidth":128000,"baseUrl":format!("{own}/bounded-only"),
                             "backupUrl":[format!("{own}/open")]}]}}}),
                     ),
+                    "/x/series/series" => (
+                        "200 OK",
+                        json!({"code":0,"data":{"meta":{"name":"Old songs","total":2}}}),
+                    ),
+                    "/x/series/archives" => (
+                        "200 OK",
+                        json!({"code":0,"data":{"page":{"total":2},"archives":[
+                            {"bvid":"BV13h411v7uW","title":"One","duration":811},
+                            {"bvid":"BV1rv411e7fR","title":"Two","duration":138}]}}),
+                    ),
                     "/open" => ("206 Partial Content", json!({})),
                     _ => ("403 Forbidden", json!({})),
                 };
@@ -1037,6 +1122,102 @@ mod tests {
             );
         }
         assert_eq!(link("https://www.bilibili.com/video/xyz"), None);
+    }
+
+    #[test]
+    fn a_link_is_known_by_the_id_in_it_wherever_the_page_is() {
+        for (url, id) in [
+            (
+                "https://www.bilibili.com/en/video/BV1Yt411u7UD/?p=2",
+                "BV1Yt411u7UD:2",
+            ),
+            (
+                "https://bilibili.com/zh-Hant/video/BV1Yt411u7UD",
+                "BV1Yt411u7UD",
+            ),
+            (
+                "https://www.bilibili.com/video/bv1Yt411u7UD/",
+                "BV1Yt411u7UD",
+            ),
+            ("https://www.bilibili.com/video/AV170001", "av170001"),
+            ("https://www.bilibili.com/BV1Yt411u7UD", "BV1Yt411u7UD"),
+            (
+                "https://www.bilibili.com/s/video/BV1Yt411u7UD",
+                "BV1Yt411u7UD",
+            ),
+            (
+                "https://www.bilibili.com/medialist/play/watchlater/BV1Yt411u7UD",
+                "BV1Yt411u7UD",
+            ),
+            (
+                "https://www.bilibili.com/list/watchlater?bvid=BV1Yt411u7UD&oid=1",
+                "BV1Yt411u7UD",
+            ),
+            (
+                "https://www.bilibili.com/festival/2026bnj?bvid=BV1Yt411u7UD",
+                "BV1Yt411u7UD",
+            ),
+            (
+                "https://player.bilibili.com/player.html?bvid=BV1Yt411u7UD&page=3",
+                "BV1Yt411u7UD:3",
+            ),
+            (
+                "https://player.bilibili.com/player.html?aid=170001&cid=1&p=1",
+                "av170001",
+            ),
+        ] {
+            assert_eq!(link(url), Some(Link::new(EntityKind::Video, id)), "{url}");
+        }
+        for (url, id) in [
+            (
+                "https://www.bilibili.com/en/list/ml1103407912?bvid=BV1Yt411u7UD",
+                "ml1103407912",
+            ),
+            (
+                "https://space.bilibili.com/8251621/lists/624793",
+                "season:8251621:624793",
+            ),
+            (
+                "https://space.bilibili.com/8251621/lists/7?type=series",
+                "series:8251621:7",
+            ),
+            (
+                "https://space.bilibili.com/8251621/channel/seriesdetail?sid=7",
+                "series:8251621:7",
+            ),
+            (
+                "https://space.bilibili.com/en/8251621/lists/7?type=series",
+                "series:8251621:7",
+            ),
+        ] {
+            assert_eq!(
+                link(url),
+                Some(Link::new(EntityKind::Playlist, id)),
+                "{url}"
+            );
+        }
+        for url in [
+            "https://www.bilibili.com/en/",
+            "https://www.bilibili.com/en/video/xyz",
+            "https://www.bilibili.com/read/cv170001",
+            "https://www.bilibili.com/bangumi/play/ep170001",
+            "https://www.bilibili.com/list/watchlater?bvid=xyz",
+            "https://example.com/video/BV1Yt411u7UD",
+        ] {
+            assert_eq!(link(url), None, "{url}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_series_lists_its_videos() {
+        let (base, _) = site("200 OK");
+        let link = Link::new(EntityKind::Playlist, "series:8251621:7");
+        let list = at(&base).collection(&link, 10).await.unwrap();
+        assert_eq!(list.title, "Old songs");
+        assert_eq!(list.total, Some(2));
+        let titles: Vec<_> = list.tracks.iter().map(|t| t.title.as_str()).collect();
+        assert_eq!(titles, ["One", "Two"]);
+        assert!(!list.truncated);
     }
 
     /// Published reference keys of the signing scheme.
