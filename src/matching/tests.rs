@@ -302,3 +302,40 @@ fn an_identity_agrees_with_verify() {
     }
     assert!(same > 50, "too few pairs match to tell: {same}");
 }
+
+#[test]
+fn one_language_has_many_tags() {
+    let spoken = |tag: &str| {
+        let mut song = track("Song", "Singer", 200);
+        song.id = tag.into();
+        song.language = Some(tag.into());
+        song
+    };
+    let differ = |a: &str, b: &str| verify(&spoken(a), &spoken(b)).verdict == Verdict::Different;
+    for (a, b) in [
+        ("en", "EN"),
+        ("en", "en-US"),
+        ("en", "eng"),
+        ("English", "en"),
+        ("ja", "jpn"),
+        ("zh", "cmn"),
+        ("zh-Hans", "zh_TW"),
+        ("yue", "zh-yue"),
+        ("pt-BR", "pt"),
+        // Says nothing of what is sung.
+        ("zh-HK", "yue"),
+        ("und", "ko"),
+        ("zxx", "vi"),
+    ] {
+        assert!(!differ(a, b) && !differ(b, a), "{a} {b}");
+    }
+    for (a, b) in [
+        ("zh", "yue"),
+        ("cmn", "zh-yue"),
+        ("nan", "zh"),
+        ("en", "ja"),
+        ("no", "nl"),
+    ] {
+        assert!(differ(a, b) && differ(b, a), "{a} {b}");
+    }
+}

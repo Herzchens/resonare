@@ -15,7 +15,7 @@ use super::{
     FailureKind, Line, Lyrics, LyricsError, LyricsFormat, LyricsProvider, MatchedRecording,
     ProviderFailure, RequestedFormat,
 };
-use crate::matching::{self, Verdict, text};
+use crate::matching::{self, Verdict, language, text};
 use crate::types::TrackInfo;
 
 /// Largest duration difference at which another catalog's timestamps are still
@@ -218,10 +218,6 @@ fn timing_trusted(reference: &TrackInfo, candidate: &TrackInfo) -> bool {
         )
 }
 
-fn primary_language(tag: &str) -> &str {
-    tag.split(['-', '_']).next().unwrap_or(tag)
-}
-
 /// Comparable keys for credited performers, splitting joined, bracketed and
 /// bilingual credits.
 fn performer_keys(artists: &[String]) -> Vec<String> {
@@ -324,7 +320,7 @@ async fn collect(
         };
         let track = candidate.track;
         if let (Some(wanted), Some(have)) = (&reference.language, &parsed.language)
-            && !primary_language(wanted).eq_ignore_ascii_case(primary_language(have))
+            && language::differ(wanted, have)
         {
             continue;
         }

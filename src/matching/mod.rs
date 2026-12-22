@@ -1,6 +1,7 @@
 //! Recording identity: is a candidate the same recording as a reference, and
 //! how well does it answer a free-text query.
 
+pub(crate) mod language;
 pub(crate) mod text;
 pub(crate) mod title;
 
@@ -262,7 +263,7 @@ impl Identity {
             return Assessment::new(Different, 0.0, "language rendition differs");
         }
         if let (Some(a), Some(b)) = (&reference.language, &candidate.language)
-            && a != b
+            && language::differ(a, b)
         {
             return Assessment::new(Different, 0.0, "vocal language differs");
         }
@@ -375,7 +376,7 @@ pub(crate) fn score_query(query: &Query, candidate: &TrackInfo, rank: usize) -> 
     }
     if let Some(language) = &query.language {
         let stated = candidate.language.as_deref().or(have.language);
-        if stated.is_some_and(|l| !l.eq_ignore_ascii_case(language)) {
+        if stated.is_some_and(|l| language::differ(l, language)) {
             return None;
         }
     }
