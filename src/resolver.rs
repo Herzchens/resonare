@@ -167,6 +167,9 @@ struct Inner {
     metadata: Bounded<ItemKey, Arc<TrackInfo>>,
     stream: Bounded<ItemKey, Arc<MediaSource>>,
     negative: Bounded<String, Error>,
+    /// The verified recording that stood in for a track that cannot play
+    /// itself, so that the next time needs no search.
+    stand_ins: Bounded<ItemKey, Arc<TrackInfo>>,
     searched: Lookups,
     described: Lookups,
     streamed: Lookups,
@@ -260,6 +263,7 @@ impl Resonare {
                     stream_lifetime,
                 ),
                 negative: Bounded::new(cache.negative, |_| size_of::<Error>() + 64),
+                stand_ins: Bounded::new(cache.metadata, |t| t.weight()),
                 config,
                 http,
                 providers,
@@ -781,6 +785,26 @@ impl Resonare {
             return Err(original);
         }
 
+        let key = (track.provider, track.id.clone());
+        if let Some(known) = self.inner.stand_ins.get(&key).await
+            && !exclude.contains(&known.provider)
+            && self.is_available(known.provider, Operation::Audio)
+        {
+            match self.audio_from(&known).await {
+                Ok(source) => {
+                    return Ok(AudioResolution {
+                        source,
+                        track: known.as_ref().clone(),
+                        substituted: true,
+                    });
+                }
+                Err(error) => {
+                    tracing::debug!(provider = known.provider.key(), %error, "known stand-in failed");
+                    self.inner.stand_ins.invalidate(&key).await;
+                }
+            }
+        }
+
         let text = format!(
             "{} {}",
             track.artists.first().map_or("", String::as_str),
@@ -836,7 +860,11 @@ impl Resonare {
         loop {
             tokio::select! {
                 lane = lanes.next() => match lane {
-                    Some((_, Some((found, Verdict::Same)))) => return Ok(found),
+                    Some((_, Some((found, Verdict::Same)))) => {
+                        let known = Arc::new(found.track.clone());
+                        self.inner.stand_ins.insert(key, known).await;
+                        return Ok(found);
+                    }
                     Some((rank, Some((found, _)))) => {
                         if uncertain.as_ref().is_none_or(|(held, _)| rank < *held) {
                             uncertain = Some((rank, found));
@@ -953,6 +981,7 @@ impl Resonare {
         self.inner.metadata.clear();
         self.inner.stream.clear();
         self.inner.negative.clear();
+        self.inner.stand_ins.clear();
     }
 }
 

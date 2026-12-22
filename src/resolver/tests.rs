@@ -11,6 +11,7 @@ struct Fake {
     fail_search: bool,
     fail_audio: bool,
     audio_calls: AtomicUsize,
+    searches: AtomicUsize,
     search_delay: Duration,
     audio_delay: Duration,
     /// Audio resolutions started and not yet finished or dropped.
@@ -42,6 +43,7 @@ impl Fake {
             fail_search: false,
             fail_audio: false,
             audio_calls: AtomicUsize::new(0),
+            searches: AtomicUsize::new(0),
             search_delay: Duration::ZERO,
             audio_delay: Duration::ZERO,
             audio_live: Arc::new(AtomicUsize::new(0)),
@@ -72,6 +74,7 @@ impl Provider for Fake {
             .then(|| Link::new(EntityKind::Track, url.path().trim_start_matches('/')))
     }
     async fn search(&self, _: &SearchRequest) -> Result<Vec<SearchHit>> {
+        self.searches.fetch_add(1, Ordering::SeqCst);
         tokio::time::sleep(self.search_delay).await;
         if self.fail_search {
             return Err(Error::Timeout);
@@ -557,6 +560,28 @@ async fn a_manual_search_shows_versions_nobody_asked_for() {
     // Nothing of it is played without being picked.
     let picked = r.resolve("piano", &options).await;
     assert!(!matches!(picked, Ok(Resolution::Track(_))), "{picked:?}");
+}
+
+/// A track that cannot play itself is looked for once, not at every replay.
+#[tokio::test]
+async fn a_verified_stand_in_is_remembered() {
+    let mut song = track(YouTube, "a", "Song", "Artist");
+    song.isrc = Some("USRC17607839".into());
+    let mut wanted = track(Spotify, "b", "Song", "Artist");
+    wanted.isrc = song.isrc.clone();
+    let youtube = Arc::new(Fake::new(YouTube, true, vec![song]));
+    let spotify = Arc::new(Fake::new(Spotify, false, vec![]));
+    let r = resolver(vec![youtube.clone(), spotify]);
+    for _ in 0..3 {
+        let played = r.resolve_audio(&wanted, MatchMode::Exact, &[]).await;
+        let played = played.unwrap();
+        assert!(played.substituted);
+        assert_eq!(played.track.id, "a");
+    }
+    assert_eq!(youtube.searches.load(Ordering::SeqCst), 1);
+    // One whose delivery failed is not offered again.
+    let again = r.resolve_audio(&wanted, MatchMode::Exact, &[YouTube]).await;
+    assert!(again.is_err());
 }
 
 /// A broadcast that is off the air has no other recording of itself.
