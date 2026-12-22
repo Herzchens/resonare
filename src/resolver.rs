@@ -936,7 +936,7 @@ impl Resonare {
                     None => break,
                 },
                 () = &mut deadline => {
-                    tracing::debug!(track = %track.id, "fallback deadline reached");
+                    tracing::debug!(provider = track.provider.key(), "fallback deadline reached");
                     break;
                 }
             }
