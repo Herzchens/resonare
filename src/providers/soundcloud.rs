@@ -106,8 +106,8 @@ impl SoundCloud {
                 if self.configured_id().is_none() =>
             {
                 // Another caller may already have replaced the rejected id.
-                if self.client_id.get(&()).await.as_deref() == Some(&client_id) {
-                    self.client_id.invalidate(&()).await;
+                if self.client_id.get(&()).as_deref() == Some(&client_id) {
+                    self.client_id.invalidate(&());
                 }
                 let fresh = self.client_id().await?;
                 self.request(url, query, &fresh).await
@@ -379,6 +379,10 @@ fn parse_link(url: &Url) -> Option<Link> {
 
 #[async_trait]
 impl Provider for SoundCloud {
+    fn trim(&self) {
+        self.client_id.sweep();
+    }
+
     fn id(&self) -> ProviderId {
         ID
     }

@@ -139,7 +139,7 @@ impl Bilibili {
         let result = data(self.send(&format!("{}{path}?{query}", self.api)).await?);
         if matches!(result, Err(Error::AccessDenied { .. })) {
             // Keys rotate daily; refetch on the next call.
-            self.wbi_key.invalidate(&()).await;
+            self.wbi_key.invalidate(&());
         }
         result
     }
@@ -582,6 +582,12 @@ fn parse_link(url: &Url) -> Option<Link> {
 
 #[async_trait]
 impl Provider for Bilibili {
+    fn trim(&self) {
+        self.wbi_key.sweep();
+        self.visitor.sweep();
+        self.views.sweep();
+    }
+
     fn id(&self) -> ProviderId {
         ID
     }

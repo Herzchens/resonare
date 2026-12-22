@@ -466,6 +466,12 @@ impl LyricsService {
         }
     }
 
+    /// Drops lyrics that have expired, see
+    /// [`Resonare::trim`](crate::Resonare::trim).
+    pub fn trim(&self) {
+        self.cache.sweep();
+    }
+
     /// Enabled providers in priority order.
     pub fn providers(&self) -> Vec<LyricsProvider> {
         self.sources.iter().map(|s| s.id()).collect()

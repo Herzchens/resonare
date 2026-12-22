@@ -705,8 +705,8 @@ impl Spotify {
             let request = self.http.get(url).query(query).bearer_auth(&token.access);
             let result = self.http.json(ID, request).await;
             if matches!(result, Err(Error::Auth { .. })) {
-                self.web_token.invalidate(&()).await;
-                self.app_token.invalidate(&()).await;
+                self.web_token.invalidate(&());
+                self.app_token.invalidate(&());
                 if !renewed {
                     renewed = true;
                     continue;
@@ -799,8 +799,8 @@ impl Spotify {
         loop {
             match self.partner_once(&body).await {
                 Err(Error::Auth { .. }) if attempt < 3 => {
-                    self.web_token.invalidate(&()).await;
-                    self.client_token.invalidate(&()).await;
+                    self.web_token.invalidate(&());
+                    self.client_token.invalidate(&());
                 }
                 Err(Error::Network { .. } | Error::Timeout | Error::Unavailable { .. })
                     if attempt < 3 => {}
@@ -1026,6 +1026,12 @@ impl Spotify {
 
 #[async_trait]
 impl Provider for Spotify {
+    fn trim(&self) {
+        self.web_token.sweep();
+        self.app_token.sweep();
+        self.client_token.sweep();
+    }
+
     fn id(&self) -> ProviderId {
         ID
     }
@@ -1205,7 +1211,7 @@ mod tests {
             client_id: String::new(),
             expires_at: SystemTime::now() + Duration::from_secs(3600),
         };
-        spotify.app_token.insert((), token).await;
+        spotify.app_token.insert((), token);
         spotify
     }
 
@@ -1235,7 +1241,7 @@ mod tests {
         ] {
             let base = token_server(status);
             let spotify = with_cached_token(&base).await;
-            spotify.app_token.invalidate(&()).await;
+            spotify.app_token.invalidate(&());
             let result = spotify.bearer().await.map(|_| ());
             assert_eq!(
                 matches!(result, Err(Error::Auth { .. })),

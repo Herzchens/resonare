@@ -480,7 +480,7 @@ impl Resonare {
             options.mode,
             input
         );
-        if let Some(error) = self.inner.negative.get(&key).await {
+        if let Some(error) = self.inner.negative.get(&key) {
             return Err(error);
         }
         let is_link = input.starts_with("http://") || input.starts_with("https://");
@@ -501,7 +501,7 @@ impl Resonare {
             Ok(resolution) => Ok(resolution.as_ref().clone()),
             Err(error) => {
                 if error.is_cacheable_negative() {
-                    self.inner.negative.insert(key, error.clone()).await;
+                    self.inner.negative.insert(key, error.clone());
                 }
                 Err(error)
             }
@@ -768,8 +768,7 @@ impl Resonare {
         let (track, _) = ranked.into_iter().next().ok_or(Error::NoVerifiedMatch)?;
         self.inner
             .metadata
-            .insert((track.provider, track.id.clone()), Arc::new(track.clone()))
-            .await;
+            .insert((track.provider, track.id.clone()), Arc::new(track.clone()));
         Ok(Resolution::Track(Box::new(track)))
     }
 
@@ -782,11 +781,11 @@ impl Resonare {
         let key = (id, track.id.clone());
         self.inner.streamed.total.add();
         let margin = Duration::from_secs(self.inner.config.cache.stream_expiry_margin_seconds);
-        if let Some(cached) = self.inner.stream.get(&key).await {
+        if let Some(cached) = self.inner.stream.get(&key) {
             if !cached.expires_within(margin) {
                 return Ok(cached.as_ref().clone());
             }
-            self.inner.stream.invalidate(&key).await;
+            self.inner.stream.invalidate(&key);
         }
         let source = self
             .inner
@@ -807,11 +806,10 @@ impl Resonare {
     }
 
     /// Drops a stream that failed during playback.
-    pub async fn invalidate_audio(&self, track: &TrackInfo) {
+    pub fn invalidate_audio(&self, track: &TrackInfo) {
         self.inner
             .stream
-            .invalidate(&(track.provider, track.id.clone()))
-            .await;
+            .invalidate(&(track.provider, track.id.clone()));
     }
 
     /// Resolves a stream for `track`, falling back to a verified equivalent
@@ -846,7 +844,7 @@ impl Resonare {
         }
 
         let key = (track.provider, track.id.clone());
-        if let Some(known) = self.inner.stand_ins.get(&key).await
+        if let Some(known) = self.inner.stand_ins.get(&key)
             && !exclude.contains(&known.provider)
             && self.is_available(known.provider, Operation::Audio)
         {
@@ -860,7 +858,7 @@ impl Resonare {
                 }
                 Err(error) => {
                     tracing::debug!(provider = known.provider.key(), %error, "known stand-in failed");
-                    self.inner.stand_ins.invalidate(&key).await;
+                    self.inner.stand_ins.invalidate(&key);
                 }
             }
         }
@@ -922,7 +920,7 @@ impl Resonare {
                 lane = lanes.next() => match lane {
                     Some((_, Some((found, Verdict::Same)))) => {
                         let known = Arc::new(found.track.clone());
-                        self.inner.stand_ins.insert(key, known).await;
+                        self.inner.stand_ins.insert(key, known);
                         return Ok(found);
                     }
                     Some((rank, Some((found, _)))) => {
@@ -1026,12 +1024,27 @@ impl Resonare {
     }
 
     /// Counts the cached entries.
-    pub async fn cache_stats(&self) -> CacheStats {
+    pub fn cache_stats(&self) -> CacheStats {
         CacheStats {
-            search: self.inner.search.entry_total().await,
-            metadata: self.inner.metadata.entry_total().await,
-            stream: self.inner.stream.entry_total().await,
-            negative: self.inner.negative.entry_total().await,
+            search: self.inner.search.len(),
+            metadata: self.inner.metadata.len(),
+            stream: self.inner.stream.len(),
+            negative: self.inner.negative.len(),
+        }
+    }
+
+    /// Drops everything cached that has expired. An expired entry is never
+    /// used, but otherwise stays in memory until it is asked for or its room is
+    /// needed, so a host that has gone quiet calls this now and then.
+    pub fn trim(&self) {
+        let inner = &self.inner;
+        inner.search.sweep();
+        inner.metadata.sweep();
+        inner.stream.sweep();
+        inner.negative.sweep();
+        inner.stand_ins.sweep();
+        for provider in &inner.providers {
+            provider.trim();
         }
     }
 
