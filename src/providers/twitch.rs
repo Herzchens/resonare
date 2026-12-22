@@ -63,8 +63,8 @@ pub struct Twitch {
 }
 
 #[derive(Deserialize)]
-struct Answer<T> {
-    data: Option<T>,
+struct Answer {
+    data: Option<Value>,
     #[serde(default)]
     errors: Vec<Problem>,
 }
@@ -192,11 +192,8 @@ impl Twitch {
     async fn ask<T: DeserializeOwned>(&self, query: String, variables: Value) -> Result<T> {
         let body = json!({"query": query, "variables": variables});
         let request = self.http.post(API).header("Client-Id", CLIENT_ID);
-        let answer: Answer<T> = self.http.json(ID, request.json(&body)).await?;
-        answer.data.ok_or_else(|| {
-            let problem = answer.errors.into_iter().next();
-            Error::unavailable(ID, problem.map_or("no answer".into(), |p| p.message))
-        })
+        let answer: Answer = self.http.json(ID, request.json(&body)).await?;
+        answer.data()
     }
 
     async fn channel(&self, login: &str) -> Result<Channel> {
@@ -226,6 +223,25 @@ impl Twitch {
             other => other?,
         };
         audio_playlist(&text).ok_or_else(|| Error::parse(ID, "playlist without a stream"))
+    }
+}
+
+impl Answer {
+    /// What was asked for. A refused query has data too, with nothing in it:
+    /// that is a failure, not the lack of a result.
+    fn data<T: DeserializeOwned>(self) -> Result<T> {
+        let empty = |data: &Value| {
+            let mut fields = data.as_object().into_iter().flatten();
+            fields.all(|(_, value)| value.is_null())
+        };
+        match (self.data, self.errors.into_iter().next()) {
+            (Some(data), None) => Some(data),
+            (Some(data), Some(_)) if !empty(&data) => Some(data),
+            (_, Some(problem)) => return Err(Error::unavailable(ID, problem.message)),
+            (None, None) => None,
+        }
+        .ok_or_else(|| Error::unavailable(ID, "no answer"))
+        .and_then(|data| serde_json::from_value(data).map_err(|_| Error::parse(ID, "answer")))
     }
 }
 
@@ -697,6 +713,24 @@ mod tests {
         ] {
             assert_eq!(link(url), None, "{url}");
         }
+    }
+
+    #[test]
+    fn a_refused_query_is_not_an_empty_result() {
+        let data = |answer: Value| {
+            let answer: Answer = serde_json::from_value(answer).unwrap();
+            answer.data::<Value>()
+        };
+        let refusal = json!([{"message": "failed integrity check", "path": ["live"]}]);
+        let refused = data(json!({"errors": refusal, "data": {"live": null, "recorded": null}}));
+        assert!(
+            matches!(&refused, Err(Error::Unavailable { reason, .. }) if reason.contains("integrity")),
+            "{refused:?}"
+        );
+        assert!(data(json!({"errors": refusal, "data": null})).is_err());
+        // Half an answer is one, and so is a channel that does not exist.
+        assert!(data(json!({"errors": refusal, "data": {"live": null, "recorded": {}}})).is_ok());
+        assert!(data(json!({"data": {"user": null}})).is_ok());
     }
 
     #[test]
