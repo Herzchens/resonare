@@ -361,8 +361,8 @@ async fn empty_searches_do_not_open_a_breaker_and_audio_faults_do_not_stop_searc
     let mut mute = Fake::new(YouTube, true, vec![track(YouTube, "a", "Song", "Artist")]);
     mute.fail_audio = true;
     let r = resolver(vec![Arc::new(empty), Arc::new(mute)]);
-    let song = track(YouTube, "a", "Song", "Artist");
-    for _ in 0..4 {
+    for id in ["a", "b", "c", "d"] {
+        let song = track(YouTube, id, "Song", "Artist");
         r.search("artist song", EntityKind::Track, &ResolveOptions::default())
             .await
             .unwrap();
@@ -677,6 +677,28 @@ async fn stations_keep_the_order_of_their_directory() {
         let picked = r.resolve(query, &ResolveOptions::default()).await;
         assert!(matches!(picked, Ok(Resolution::Track(t)) if t.id == "1"));
     }
+}
+
+/// One recording that cannot play, asked for again and again, says nothing
+/// about the others.
+#[tokio::test]
+async fn one_item_that_keeps_failing_does_not_close_its_provider() {
+    let mut mute = Fake::new(YouTube, true, vec![]);
+    mute.fail_audio = true;
+    let r = resolver(vec![Arc::new(mute)]);
+    let ask = async |id: &str| {
+        let song = track(YouTube, id, "Song", "Artist");
+        let answer = r.resolve_audio(&song, MatchMode::Strict, &[]).await;
+        assert!(answer.is_err());
+    };
+    for _ in 0..5 {
+        ask("broken").await;
+    }
+    assert!(r.is_available(YouTube, Operation::Audio));
+    for id in ["b", "c"] {
+        ask(id).await;
+    }
+    assert!(!r.is_available(YouTube, Operation::Audio));
 }
 
 /// The text of a query is kept with its answer and counts like it.
