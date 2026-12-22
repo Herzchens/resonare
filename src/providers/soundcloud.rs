@@ -351,10 +351,15 @@ fn parse_link(url: &Url) -> Option<Link> {
     }
     let segments: Vec<&str> = url.path_segments()?.filter(|s| !s.is_empty()).collect();
     let user = *segments.first()?;
-    if RESERVED.contains(&user) {
-        return None;
-    }
     let path = segments.join("/");
+    if RESERVED.contains(&user) {
+        // The playlists SoundCloud makes for a listener are the one kind of
+        // music under a reserved name. The API resolves them like any other.
+        return match segments.as_slice() {
+            ["discover", "sets", _] => Some(Link::new(EntityKind::Playlist, path)),
+            _ => None,
+        };
+    }
     match segments.as_slice() {
         [_] => Some(Link::new(EntityKind::Artist, path)),
         [_, "tracks" | "popular-tracks"] => Some(Link::new(EntityKind::Artist, user)),
@@ -617,7 +622,17 @@ mod tests {
             link("https://api.soundcloud.com/tracks/293"),
             Some(Link::new(EntityKind::Track, "293"))
         );
-        assert_eq!(link("https://soundcloud.com/discover/sets/x"), None);
+        // Playlists SoundCloud makes for a listener live under "discover".
+        let made = "discover/sets/personalized-tracks::someone:2402201151";
+        assert_eq!(
+            link(&format!(
+                "https://soundcloud.com/{made}?si=abc&utm_source=x"
+            )),
+            Some(Link::new(EntityKind::Playlist, made))
+        );
+        for page in ["discover", "discover/sets", "charts/top", "you/sets/mine"] {
+            assert_eq!(link(&format!("https://soundcloud.com/{page}")), None);
+        }
         assert_eq!(link("https://soundcloud.com/forss/likes"), None);
         assert_eq!(link("https://on.soundcloud.com/AbC"), None);
     }
