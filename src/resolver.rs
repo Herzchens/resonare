@@ -130,6 +130,16 @@ impl HealthState {
     }
 }
 
+/// Why a host took a provider out of service, and when.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct Offline {
+    /// What the host gave as the cause.
+    pub reason: String,
+    /// When it was first taken out.
+    pub since: Instant,
+}
+
 /// An initialised provider and how it is doing.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -140,6 +150,15 @@ pub struct ProviderStatus {
     pub capabilities: Capabilities,
     /// What real traffic showed.
     pub health: HealthState,
+    /// Set while the host keeps the provider out of service.
+    pub offline: Option<Offline>,
+}
+
+impl ProviderStatus {
+    /// Whether the provider is being asked at present.
+    pub fn is_available(&self) -> bool {
+        self.offline.is_none() && self.health.is_available()
+    }
 }
 
 /// Entries in each cache.
@@ -163,6 +182,7 @@ struct Inner {
     http: Http,
     providers: Vec<Arc<dyn Provider>>,
     health: Mutex<HashMap<(ProviderId, Operation), HealthState>>,
+    offline: Mutex<HashMap<ProviderId, Offline>>,
     search: Bounded<String, Arc<Resolution>>,
     metadata: Bounded<ItemKey, Arc<TrackInfo>>,
     stream: Bounded<ItemKey, Arc<MediaSource>>,
@@ -268,6 +288,7 @@ impl Resonare {
                 http,
                 providers,
                 health: Mutex::default(),
+                offline: Mutex::default(),
                 searched: Lookups::default(),
                 described: Lookups::default(),
                 streamed: Lookups::default(),
@@ -304,6 +325,7 @@ impl Resonare {
     /// Every initialised provider.
     pub fn status(&self) -> Vec<ProviderStatus> {
         let health = self.health_map();
+        let offline = self.offline_map();
         self.inner
             .providers
             .iter()
@@ -314,6 +336,7 @@ impl Resonare {
                     .iter()
                     .filter(|((id, _), _)| *id == p.id())
                     .fold(HealthState::default(), |all, (_, one)| all.merge(one)),
+                offline: offline.get(&p.id()).cloned(),
             })
             .collect()
     }
@@ -346,20 +369,53 @@ impl Resonare {
         }
     }
 
-    /// Leaves `id` out of every operation for `pause`, as an open breaker
-    /// would, for a provider known to be failing before traffic shows it.
-    /// After the pause real traffic tries it again.
-    pub fn suspend(&self, id: ProviderId, pause: Duration, reason: &str) {
-        let until = Instant::now() + pause;
-        let mut health = self.health_map();
-        for operation in [Operation::Search, Operation::Catalog, Operation::Audio] {
-            let state = health.entry((id, operation)).or_default();
-            state.open_until = Some(until);
-            state.last_error = Some(reason.to_owned());
+    fn offline_map(&self) -> MutexGuard<'_, HashMap<ProviderId, Offline>> {
+        self.inner
+            .offline
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Leaves `id` out of searches and fallbacks until
+    /// [`bring_back`](Self::bring_back), for a provider the host knows to be
+    /// failing. Unlike a breaker neither time nor traffic ends it. What a caller
+    /// asks of this very provider, such as a link to it, is still tried.
+    pub fn take_offline(&self, id: ProviderId, reason: impl Into<String>) {
+        let reason = reason.into();
+        self.offline_map()
+            .entry(id)
+            .and_modify(|known| known.reason.clone_from(&reason))
+            .or_insert_with(|| Offline {
+                reason,
+                since: Instant::now(),
+            });
+    }
+
+    /// Ends [`take_offline`](Self::take_offline), and closes the breakers that
+    /// opened meanwhile. Returns whether the provider was offline.
+    pub fn bring_back(&self, id: ProviderId) -> bool {
+        let was_offline = self.offline_map().remove(&id).is_some();
+        if was_offline {
+            for state in self
+                .health_map()
+                .iter_mut()
+                .filter_map(|((known, _), state)| (*known == id).then_some(state))
+            {
+                state.consecutive_failures = 0;
+                state.open_until = None;
+            }
         }
+        was_offline
+    }
+
+    fn is_offline(&self, id: ProviderId) -> bool {
+        self.offline_map().contains_key(&id)
     }
 
     fn is_available(&self, id: ProviderId, operation: Operation) -> bool {
+        if self.is_offline(id) {
+            return false;
+        }
         self.health_map()
             .get(&(id, operation))
             .is_none_or(HealthState::is_available)
@@ -522,6 +578,10 @@ impl Resonare {
             .filter(|p| supports(p.capabilities()))
             .cloned()
             .collect();
+        // One that is offline is only asked when there is no other.
+        if list.iter().any(|p| !self.is_offline(p.id())) {
+            list.retain(|p| !self.is_offline(p.id()));
+        }
         // Healthy providers first, configured order otherwise preserved.
         list.sort_by_key(|p| !self.is_available(p.id(), Operation::Search));
         if list.is_empty() {

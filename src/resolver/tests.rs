@@ -519,24 +519,56 @@ async fn the_host_tuning_shapes_the_client_requests_use() {
 }
 
 #[tokio::test]
-async fn a_suspended_provider_is_left_out_until_the_pause_ends() {
-    let youtube = Fake::new(YouTube, true, vec![track(YouTube, "a", "Song", "Artist")]);
-    let spotify = Fake::new(Spotify, false, vec![track(Spotify, "b", "Song", "Artist")]);
-    let r = resolver(vec![Arc::new(youtube), Arc::new(spotify)]);
-    r.suspend(YouTube, Duration::from_millis(200), "startup check failed");
-    for operation in [Operation::Search, Operation::Catalog, Operation::Audio] {
-        assert!(!r.is_available(YouTube, operation));
-        assert!(r.is_available(Spotify, operation));
-    }
-    let status = r.status().into_iter().find(|s| s.id == YouTube).unwrap();
-    assert_eq!(
-        status.health.last_error.as_deref(),
-        Some("startup check failed")
+async fn an_offline_provider_is_left_out_until_it_is_brought_back() {
+    let song = |id| vec![track(id, "a", "Song", "Artist")];
+    let youtube = Arc::new(Fake::new(YouTube, true, song(YouTube)));
+    let spotify = Arc::new(Fake::new(Spotify, false, song(Spotify)));
+    let r = resolver(vec![youtube.clone(), spotify]);
+    let status = |r: &Resonare| r.status().into_iter().find(|s| s.id == YouTube).unwrap();
+    r.take_offline(YouTube, "startup check failed");
+    let since = status(&r).offline.unwrap().since;
+    r.take_offline(YouTube, "still failing");
+
+    let options = ResolveOptions::default();
+    let hits = r.search("Song Artist", EntityKind::Track, &options).await;
+    assert_eq!(hits.unwrap().len(), 1);
+    assert_eq!(youtube.searches.load(Ordering::SeqCst), 0);
+    let missing = track(Spotify, "b", "Song", "Artist");
+    assert!(
+        r.resolve_audio(&missing, MatchMode::Exact, &[])
+            .await
+            .is_err()
     );
-    tokio::time::sleep(Duration::from_millis(250)).await;
-    for operation in [Operation::Search, Operation::Catalog, Operation::Audio] {
-        assert!(r.is_available(YouTube, operation));
-    }
+
+    // Traffic that names it still works, and does not bring it back.
+    let own = track(YouTube, "a", "Song", "Artist");
+    assert!(r.resolve_audio(&own, MatchMode::Strict, &[]).await.is_ok());
+    r.health_check(YouTube).await.unwrap();
+    let offline = status(&r).offline.unwrap();
+    assert_eq!(
+        (offline.reason.as_str(), offline.since),
+        ("still failing", since)
+    );
+    assert!(!status(&r).is_available());
+
+    assert!(r.bring_back(YouTube));
+    assert!(!r.bring_back(YouTube));
+    assert!(status(&r).is_available());
+    assert!(
+        r.resolve_audio(&missing, MatchMode::Exact, &[])
+            .await
+            .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn an_offline_provider_is_asked_when_there_is_no_other() {
+    let found = vec![track(YouTube, "a", "Song", "Artist")];
+    let r = resolver(vec![Arc::new(Fake::new(YouTube, true, found))]);
+    r.take_offline(YouTube, "startup check failed");
+    let options = ResolveOptions::default();
+    let hits = r.search("Song", EntityKind::Track, &options);
+    assert_eq!(hits.await.unwrap().len(), 1);
 }
 
 /// Whoever picks by hand sees what the provider found, also when none of it is
