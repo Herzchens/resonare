@@ -405,7 +405,7 @@ struct Cached {
     lifetime: Option<Duration>,
 }
 
-fn weigh(entry: &Arc<Cached>) -> usize {
+fn weigh<K>(_: &K, entry: &Arc<Cached>) -> usize {
     let Ok(lyrics) = &entry.result else {
         return 256;
     };

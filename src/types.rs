@@ -535,6 +535,21 @@ impl MediaSource {
         }
     }
 
+    /// Approximate heap footprint used by cache memory budgets.
+    pub(crate) fn weight(&self) -> usize {
+        let pair = |(name, value): &(String, String)| {
+            size_of::<(String, String)>() + name.len() + value.len()
+        };
+        size_of::<Self>()
+            + self.url.len()
+            + self.headers.iter().map(pair).sum::<usize>()
+            + self
+                .lighter
+                .iter()
+                .map(|r| size_of::<Rendition>() + r.url.len())
+                .sum::<usize>()
+    }
+
     /// The best of the lighter renditions within `max_bps`, as a source of its
     /// own; `None` when this one fits already or none of them does.
     pub fn within(&self, max_bps: u32) -> Option<Self> {
@@ -613,6 +628,10 @@ mod tests {
             })
             .into();
         assert!(!format!("{:?}", source.lighter).contains("SECRET"));
+
+        let bare = MediaSource::progressive(ProviderId::YouTube, "https://example.com/130");
+        let addresses: usize = source.lighter.iter().map(|r| r.url.len()).sum();
+        assert!(source.weight() >= bare.weight() + addresses);
 
         assert_eq!(source.within(130_000), None);
         assert_eq!(source.within(40_000), None);

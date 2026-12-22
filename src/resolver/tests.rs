@@ -679,6 +679,20 @@ async fn stations_keep_the_order_of_their_directory() {
     }
 }
 
+/// The text of a query is kept with its answer and counts like it.
+#[tokio::test]
+async fn long_queries_do_not_outgrow_the_cache_of_failures() {
+    let r = resolver(vec![Arc::new(Fake::new(YouTube, true, vec![]))]);
+    for i in 0..200 {
+        let query = format!("{i} {}", "x".repeat(1900));
+        let answer = r.resolve(&query, &ResolveOptions::default()).await;
+        assert!(answer.is_err());
+    }
+    let kept = r.cache_stats().negative;
+    let budget = r.config().cache.negative.memory_budget_bytes;
+    assert!(kept > 0 && kept * 1900 <= budget, "{kept} kept");
+}
+
 #[test]
 fn the_address_of_a_direct_link_is_not_printed_whole() {
     let url = "https://cdn.discordapp.com/a/b.mp3?ex=1&hm=hidden";
