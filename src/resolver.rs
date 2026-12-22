@@ -562,7 +562,7 @@ impl Resonare {
         if kind == EntityKind::Track {
             let mut options = options.clone();
             options.auto_select = false;
-            let (found, _) = self.ranked_tracks(query, &options).await?;
+            let (found, _) = self.ranked_tracks(query, &options, true).await?;
             return Ok(found
                 .into_iter()
                 .map(|(t, _)| SearchHit::track(t))
@@ -591,11 +591,13 @@ impl Resonare {
     }
 
     /// Scored, deduplicated track candidates for a text query, and whether the
-    /// first has a far more popular namesake.
+    /// first has a far more popular namesake. For someone who picks `by_hand`,
+    /// tracks that are not what the words ask for are better than none.
     async fn ranked_tracks(
         &self,
         text: &str,
         options: &ResolveOptions,
+        by_hand: bool,
     ) -> Result<(Vec<(TrackInfo, f64)>, bool)> {
         let query = Query::new(
             text,
@@ -617,6 +619,7 @@ impl Resonare {
         let providers = self.search_providers(options, EntityKind::Track)?;
 
         let mut scored: Vec<(TrackInfo, f64)> = Vec::new();
+        let mut others: Vec<(TrackInfo, f64)> = Vec::new();
         let mut first_error = None;
         for (round, batch) in providers.chunks(SEARCH_FAN_OUT).enumerate() {
             let results = join_all(batch.iter().map(|p| self.search_one(p, &request))).await;
@@ -624,21 +627,27 @@ impl Resonare {
                 // Earlier configured providers win near ties.
                 let priority = round * SEARCH_FAN_OUT + offset;
                 match result {
-                    Ok(hits) => scored.extend(
-                        hits.into_iter()
-                            .filter_map(SearchHit::into_track)
-                            .enumerate()
-                            .filter_map(|(rank, track)| {
-                                let score = matching::score_query(&query, &track, rank)?;
-                                Some((track, score - 0.004 * priority as f64))
-                            }),
-                    ),
+                    Ok(hits) => {
+                        let tracks = hits.into_iter().filter_map(SearchHit::into_track);
+                        for (rank, track) in tracks.enumerate() {
+                            match matching::score_query(&query, &track, rank) {
+                                Some(score) => {
+                                    scored.push((track, score - 0.004 * priority as f64))
+                                }
+                                None if by_hand => others.push((track, -(rank as f64))),
+                                None => {}
+                            }
+                        }
+                    }
                     Err(error) => first_error = first_error.or(Some(error)),
                 }
             }
             if scored.iter().any(|(_, score)| *score >= 0.75) {
                 break;
             }
+        }
+        if scored.is_empty() {
+            scored = others;
         }
         if scored.is_empty() {
             return Err(first_error.unwrap_or_else(|| Error::NotFound("no results".into())));
@@ -662,7 +671,7 @@ impl Resonare {
     }
 
     async fn resolve_query(&self, text: &str, options: &ResolveOptions) -> Result<Resolution> {
-        let (ranked, namesake) = self.ranked_tracks(text, options).await?;
+        let (ranked, namesake) = self.ranked_tracks(text, options, false).await?;
         let ambiguous = namesake
             || (ranked.len() > 1
                 && matching::is_ambiguous(
