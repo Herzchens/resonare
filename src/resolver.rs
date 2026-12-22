@@ -776,12 +776,7 @@ impl Resonare {
         // A copy by an uploader the query does not name may be a cover.
         // Unless it is far more watched than every other answer: views on
         // YouTube follow the original, plays on other platforms follow fans.
-        let dominant = ranked[0].0.provider == ProviderId::YouTube
-            && ranked[0].0.popularity.is_some_and(|own| {
-                ranked[1..]
-                    .iter()
-                    .all(|(other, _)| other.popularity.is_none_or(|theirs| own / 2 >= theirs))
-            });
+        let dominant = matching::is_dominant_upload(&ranked);
         let unattested = options.mode != MatchMode::Best
             && !dominant
             && matching::is_unattested_upload(text, &ranked[0].0);

@@ -450,6 +450,26 @@ pub(crate) fn has_popular_namesake(leader: (&TrackInfo, f64), others: &[(TrackIn
     })
 }
 
+/// True when the first of these is an upload to YouTube that is watched at
+/// least twice as much as any other: views there follow the original. It has to
+/// be compared with something, and with every other upload to YouTube, as those
+/// are what it could be a copy of.
+pub(crate) fn is_dominant_upload(ranked: &[(TrackInfo, f64)]) -> bool {
+    use ProviderId::{YouTube, YouTubeMusic};
+    let Some(((first, _), others)) = ranked.split_first() else {
+        return false;
+    };
+    let Some(own) = first.popularity.filter(|_| first.provider == YouTube) else {
+        return false;
+    };
+    let rival = |t: &TrackInfo| matches!(t.provider, YouTube | YouTubeMusic);
+    others.iter().any(|(t, _)| rival(t))
+        && others.iter().all(|(other, _)| match other.popularity {
+            Some(theirs) => own / 2 >= theirs,
+            None => !rival(other),
+        })
+}
+
 /// True when the credit of this recording only says who uploaded it: anyone may
 /// publish a copy there, and a cover or a lyric video looks like the song. A
 /// channel the platform marks as official is trusted.
