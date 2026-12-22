@@ -10,6 +10,7 @@ use serde_json::Value;
 use url::Url;
 
 use crate::error::{Error, Result};
+use crate::matching::language;
 use crate::net::Http;
 use crate::provider::{Capabilities, CollectionSummary, Link, Provider, SearchHit, SearchRequest};
 use crate::providers::ProviderContext;
@@ -154,27 +155,6 @@ fn parse_length(s: &str) -> Option<Duration> {
         .flatten()
 }
 
-fn language_code(value: &str) -> Option<String> {
-    let code = match value.to_ascii_lowercase().as_str() {
-        "eng" | "english" | "en" => "en",
-        "fre" | "fra" | "french" | "fr" => "fr",
-        "ger" | "deu" | "german" | "de" => "de",
-        "spa" | "spanish" | "es" => "es",
-        "ita" | "italian" | "it" => "it",
-        "por" | "portuguese" | "pt" => "pt",
-        "rus" | "russian" | "ru" => "ru",
-        "jpn" | "japanese" | "ja" => "ja",
-        "kor" | "korean" | "ko" => "ko",
-        "chi" | "zho" | "chinese" | "zh" => "zh",
-        "vie" | "vietnamese" | "vi" => "vi",
-        "ara" | "arabic" | "ar" => "ar",
-        "hin" | "hindi" | "hi" => "hi",
-        "lat" | "latin" | "la" => "la",
-        _ => return None,
-    };
-    Some(code.to_owned())
-}
-
 impl Item {
     fn parse(identifier: &str, value: &Value) -> Result<Self> {
         if value["is_dark"] == true {
@@ -226,7 +206,9 @@ impl Item {
             identifier: identifier.to_owned(),
             title: text(&metadata["title"]).unwrap_or_else(|| identifier.to_owned()),
             creator: text(&metadata["creator"]),
-            language: text(&metadata["language"]).and_then(|l| language_code(&l)),
+            language: text(&metadata["language"])
+                .and_then(|l| language::code(&l.to_ascii_lowercase()))
+                .map(str::to_owned),
             downloads: value["item"]["downloads"].as_u64(),
             restricted: metadata["access-restricted-item"] == "true",
             recordings,
