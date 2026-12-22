@@ -59,7 +59,7 @@ impl SoundCloud {
             config: ctx.config.clone(),
             // One that SoundCloud no longer accepts is replaced when it says so,
             // so this only saves reading the homepage again for a lookup.
-            client_id: Bounded::new(CacheSettings::new(24 * 3600, 1), String::len),
+            client_id: Bounded::new(CacheSettings::new(24 * 3600, 1), |_, v| v.len()),
         }
     }
 

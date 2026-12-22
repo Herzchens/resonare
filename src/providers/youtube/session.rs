@@ -11,7 +11,7 @@ use url::Url;
 use super::client::{self, BROWSER_USER_AGENT, Call, Cookie, Profile, WEB};
 use super::parse::str_at;
 use super::solver::{self, Challenge, JsEngine, PlayerScript, Solved};
-use crate::cache::Bounded;
+use crate::cache::{Bounded, json_weight};
 use crate::config::{CacheSettings, ResonareConfig};
 use crate::error::{Error, Result};
 use crate::net::Http;
@@ -87,14 +87,16 @@ impl Shared {
             http: ctx.http.clone(),
             region,
             cookie,
-            visitor: Bounded::new(CacheSettings::new(VISITOR_TTL, 1), String::len),
+            visitor: Bounded::new(CacheSettings::new(VISITOR_TTL, 1), |_, v| v.len()),
             replacing: tokio::sync::Mutex::default(),
-            player_id: Bounded::new(CacheSettings::new(PLAYER_ID_TTL, 1), String::len),
-            players: Bounded::new(CacheSettings::new(PLAYER_TTL, 2), |p| p.weight()),
+            player_id: Bounded::new(CacheSettings::new(PLAYER_ID_TTL, 1), |_, v| v.len()),
+            players: Bounded::new(CacheSettings::new(PLAYER_TTL, 2), |_, p| p.weight()),
             // A reply is some hundred kilobytes and wanted within seconds.
-            replies: Bounded::new(CacheSettings::new(60, 4), |_| 1),
-            solved_n: Bounded::new(CacheSettings::new(6 * 3600, 1024), String::len),
-            solved_signatures: Bounded::new(CacheSettings::new(6 * 3600, 1024), String::len),
+            replies: Bounded::new(CacheSettings::new(60, 4).within(8 << 20), |_, kept| {
+                json_weight(&kept.reply)
+            }),
+            solved_n: Bounded::new(CacheSettings::new(6 * 3600, 1024), |_, v| v.len()),
+            solved_signatures: Bounded::new(CacheSettings::new(6 * 3600, 1024), |_, v| v.len()),
             js: JsEngine::default(),
         }
     }

@@ -14,7 +14,7 @@ use reqwest::header::{COOKIE, HeaderValue, RANGE, REFERER, USER_AGENT};
 use serde_json::Value;
 use url::Url;
 
-use crate::cache::Bounded;
+use crate::cache::{Bounded, json_weight};
 use crate::config::{CacheSettings, ResonareConfig};
 use crate::error::{Error, Result};
 use crate::net::Http;
@@ -50,9 +50,12 @@ impl Bilibili {
             http: ctx.http.clone(),
             config: ctx.config.clone(),
             api: API.to_owned(),
-            wbi_key: Bounded::new(CacheSettings::new(3600, 1), String::len),
-            visitor: Bounded::new(CacheSettings::new(86_400, 1), String::len),
-            views: Bounded::new(CacheSettings::new(120, 32), |_| 1),
+            wbi_key: Bounded::new(CacheSettings::new(3600, 1), |_, v| v.len()),
+            visitor: Bounded::new(CacheSettings::new(86_400, 1), |_, v| v.len()),
+            // Those of a long series run to megabytes.
+            views: Bounded::new(CacheSettings::new(120, 32).within(4 << 20), |_, view| {
+                json_weight(view)
+            }),
         }
     }
 
@@ -948,6 +951,16 @@ mod tests {
                 assert_eq!(sent, "bytes=0-", "{path}");
             }
         }
+    }
+
+    #[test]
+    fn descriptions_kept_stay_within_their_budget() {
+        let provider = at("http://127.0.0.1:9");
+        let long = Arc::new(json!({"pages": vec![json!({"part": "x".repeat(1000)}); 1000]}));
+        for i in 0..32 {
+            provider.views.insert(i.to_string(), long.clone());
+        }
+        assert!((1..5).contains(&provider.views.len()));
     }
 
     #[tokio::test]

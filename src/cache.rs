@@ -11,19 +11,22 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
+#[cfg(any(feature = "youtube", feature = "bilibili"))]
+use serde_json::Value;
+
 use crate::config::CacheSettings;
 use crate::error::Result;
 
-type Weigh<V> = fn(&V) -> usize;
+type Weigh<K, V> = fn(&K, &V) -> usize;
 type Lifetime<V> = fn(&V) -> Option<Duration>;
 
 /// A cache that may be disabled, in which case it stores nothing.
 pub struct Bounded<K, V> {
-    limits: Option<Limits<V>>,
+    limits: Option<Limits<K, V>>,
     state: Mutex<State<K, V>>,
 }
 
-struct Limits<V> {
+struct Limits<K, V> {
     ttl: Duration,
     idle: Option<Duration>,
     /// What all entries may weigh together.
@@ -31,7 +34,7 @@ struct Limits<V> {
     /// The least one entry is charged. With a memory budget it is the share of
     /// one entry, so that the one bound enforces the entry limit as well.
     floor: u64,
-    weigh: Option<Weigh<V>>,
+    weigh: Option<Weigh<K, V>>,
     lifetime: Option<Lifetime<V>>,
 }
 
@@ -84,16 +87,20 @@ where
     K: Hash + Eq + Clone,
     V: Clone,
 {
-    pub fn new(settings: CacheSettings, weigh: Weigh<V>) -> Self {
+    pub fn new(settings: CacheSettings, weigh: Weigh<K, V>) -> Self {
         Self::build(settings, weigh, None)
     }
 
     /// `lifetime` may shorten, never extend, the configured TTL per value.
-    pub fn with_lifetime(settings: CacheSettings, weigh: Weigh<V>, lifetime: Lifetime<V>) -> Self {
+    pub fn with_lifetime(
+        settings: CacheSettings,
+        weigh: Weigh<K, V>,
+        lifetime: Lifetime<V>,
+    ) -> Self {
         Self::build(settings, weigh, Some(lifetime))
     }
 
-    fn build(settings: CacheSettings, weigh: Weigh<V>, lifetime: Option<Lifetime<V>>) -> Self {
+    fn build(settings: CacheSettings, weigh: Weigh<K, V>, lifetime: Option<Lifetime<V>>) -> Self {
         let budget = settings.memory_budget_bytes;
         let limits = (settings.capacity > 0 && settings.ttl_seconds > 0).then(|| Limits {
             ttl: Duration::from_secs(settings.ttl_seconds),
@@ -128,7 +135,7 @@ where
         Self::find(&mut self.state(), limits, key)
     }
 
-    fn find(state: &mut State<K, V>, limits: &Limits<V>, key: &K) -> Option<V> {
+    fn find(state: &mut State<K, V>, limits: &Limits<K, V>, key: &K) -> Option<V> {
         let now = Instant::now();
         if state.entries.get(key)?.is_over(now, limits.idle) {
             state.remove(key);
@@ -145,7 +152,7 @@ where
         let Some(limits) = &self.limits else { return };
         let weight = limits
             .weigh
-            .map_or(1, |weigh| (weigh(&value) as u64).max(limits.floor));
+            .map_or(1, |weigh| (weigh(&key, &value) as u64).max(limits.floor));
         let life = limits
             .lifetime
             .and_then(|lifetime| lifetime(&value))
@@ -269,6 +276,21 @@ impl<K: Hash + Eq, V> Drop for Asked<'_, K, V> {
     }
 }
 
+/// Approximate heap footprint of parsed JSON.
+#[cfg(any(feature = "youtube", feature = "bilibili"))]
+pub fn json_weight(value: &Value) -> usize {
+    size_of::<Value>()
+        + match value {
+            Value::String(text) => text.len(),
+            Value::Array(items) => items.iter().map(json_weight).sum(),
+            Value::Object(fields) => fields
+                .iter()
+                .map(|(name, value)| size_of::<String>() + name.len() + json_weight(value))
+                .sum(),
+            _ => 0,
+        }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -276,7 +298,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn small(ttl: u64, capacity: u64) -> Bounded<u32, u32> {
-        Bounded::new(CacheSettings::new(ttl, capacity), |_| 1)
+        Bounded::new(CacheSettings::new(ttl, capacity), |_, _| 1)
     }
 
     #[tokio::test]
@@ -339,8 +361,11 @@ mod tests {
             ..CacheSettings::new(25, 8)
         };
         // A value is its own lifetime in seconds.
-        let cache: Bounded<u32, u32> =
-            Bounded::with_lifetime(settings, |_| 1, |v| Some(Duration::from_secs((*v).into())));
+        let cache: Bounded<u32, u32> = Bounded::with_lifetime(
+            settings,
+            |_, _| 1,
+            |v| Some(Duration::from_secs((*v).into())),
+        );
         let after = |s| tokio::time::advance(Duration::from_secs(s));
         for (key, life) in [(1, 100), (2, 5), (3, 100), (4, 0)] {
             cache.insert(key, life);
@@ -410,7 +435,7 @@ mod tests {
             ..CacheSettings::new(60, 10)
         };
         // A value is its own weight; none counts less than a tenth of all.
-        let cache: Bounded<u32, u32> = Bounded::new(settings, |v| *v as usize);
+        let cache: Bounded<u32, u32> = Bounded::new(settings, |_, v| *v as usize);
         (0..50).for_each(|i| cache.insert(i, 25));
         assert_eq!(cache.len(), 4);
         (0..50).for_each(|i| cache.insert(i, 1));

@@ -76,7 +76,7 @@ struct ClientToken {
     device_id: String,
 }
 
-fn token_weight(token: &Token) -> usize {
+fn token_weight((): &(), token: &Token) -> usize {
     token.access.len() + token.client_id.len()
 }
 
@@ -568,7 +568,7 @@ impl Spotify {
                 token_weight,
                 token_lifetime,
             ),
-            client_token: Bounded::new(CacheSettings::new(3600, 1), |t| t.token.len()),
+            client_token: Bounded::new(CacheSettings::new(3600, 1), |_, t| t.token.len()),
             app_token_url: APP_TOKEN_URL.to_owned(),
         }
     }

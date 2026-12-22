@@ -270,20 +270,19 @@ impl Resonare {
         let cache = config.cache;
         Self {
             inner: Arc::new(Inner {
-                search: Bounded::new(cache.search, resolution_weight),
-                metadata: Bounded::new(cache.metadata, |t| t.weight()),
+                search: Bounded::new(cache.search, |key, found| {
+                    key.len() + resolution_weight(found)
+                }),
+                metadata: Bounded::new(cache.metadata, |(_, id), t| id.len() + t.weight()),
                 stream: Bounded::with_lifetime(
                     cache.stream,
-                    |s| {
-                        let headers = s.headers.iter().map(|(name, value)| {
-                            size_of::<(String, String)>() + name.len() + value.len()
-                        });
-                        size_of::<MediaSource>() + s.url.len() + headers.sum::<usize>()
-                    },
+                    |(_, id), source| id.len() + source.weight(),
                     stream_lifetime,
                 ),
-                negative: Bounded::new(cache.negative, |_| size_of::<Error>() + 64),
-                stand_ins: Bounded::new(cache.metadata, |t| t.weight()),
+                negative: Bounded::new(cache.negative, |key, _| {
+                    key.len() + size_of::<Error>() + 64
+                }),
+                stand_ins: Bounded::new(cache.metadata, |(_, id), t| id.len() + t.weight()),
                 config,
                 http,
                 providers,
