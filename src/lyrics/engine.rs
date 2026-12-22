@@ -15,7 +15,7 @@ use super::{
     FailureKind, Line, Lyrics, LyricsError, LyricsFormat, LyricsProvider, MatchedRecording,
     ProviderFailure, RequestedFormat,
 };
-use crate::matching::{self, Verdict, language, text};
+use crate::matching::{self, Identity, Verdict, language, text};
 use crate::types::TrackInfo;
 
 /// Largest duration difference at which another catalog's timestamps are still
@@ -266,10 +266,11 @@ fn interleaved(lines: &[Line]) -> bool {
 
 /// Verified candidates, best first: usable timestamps, score, duration gap.
 fn verified(reference: &TrackInfo, candidates: Vec<Candidate>) -> Vec<(f64, Candidate)> {
+    let wanted = Identity::new(reference);
     let mut out: Vec<(f64, Candidate)> = candidates
         .into_iter()
         .filter_map(|candidate| {
-            let assessment = matching::verify(reference, &candidate.track);
+            let assessment = wanted.assess(&Identity::new(&candidate.track));
             let accepted = assessment.verdict == Verdict::Same
                 && (identical(reference, &candidate.track)
                     || performer_listed(reference, &candidate.track));

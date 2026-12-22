@@ -198,6 +198,10 @@ impl Identity {
         }
     }
 
+    pub(crate) fn into_track(self) -> TrackInfo {
+        self.track
+    }
+
     /// Whether [`verify`] finds `candidate` to be the [`Same`](Verdict::Same)
     /// recording. What rules that out is looked at first, cheapest first.
     pub fn is_same(&self, candidate: &Self) -> bool {
