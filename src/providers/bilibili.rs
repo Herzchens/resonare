@@ -220,6 +220,7 @@ impl Bilibili {
                 Ok(_) => {
                     let mut chosen = stream(&url);
                     chosen.bitrate_bps = source.bitrate_bps;
+                    chosen.content_length = source.content_length;
                     return Ok(chosen);
                 }
                 Err(error) => refused = Some(error),
@@ -238,7 +239,14 @@ impl Bilibili {
         let data = self
             .api(&format!("{AUDIO_API}/url"), &[("sid", sid)])
             .await?;
-        media_from_zone(&data)
+        self.zone_source(&data).await
+    }
+
+    async fn zone_source(&self, data: &Value) -> Result<MediaSource> {
+        let others = data["cdns"].as_array().into_iter().flatten().skip(1);
+        let others = others.filter_map(|u| u.as_str().map(str::to_owned));
+        let source = media_from_zone(data)?;
+        self.streamable(source, others.collect()).await
     }
 }
 
@@ -951,6 +959,16 @@ mod tests {
                 assert_eq!(sent, "bytes=0-", "{path}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_song_is_played_from_the_first_server_that_delivers_it() {
+        let (base, _) = site("200 OK");
+        let data = json!({"type": 0, "size": 9,
+            "cdns": [format!("{base}/bounded-only"), format!("{base}/open")]});
+        let source = at(&base).zone_source(&data).await.unwrap();
+        assert!(source.url.ends_with("/open"), "{}", source.url);
+        assert_eq!(source.content_length, Some(9));
     }
 
     #[test]
