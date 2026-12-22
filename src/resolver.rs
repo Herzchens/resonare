@@ -483,7 +483,11 @@ impl Resonare {
         if let Some(error) = self.inner.negative.get(&key) {
             return Err(error);
         }
-        let is_link = input.starts_with("http://") || input.starts_with("https://");
+        let is_link = ["http://", "https://"].iter().any(|scheme| {
+            input
+                .get(..scheme.len())
+                .is_some_and(|start| start.eq_ignore_ascii_case(scheme))
+        });
         self.inner.searched.total.add();
         let result = self
             .inner

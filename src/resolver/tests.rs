@@ -169,6 +169,25 @@ async fn metadata_only_track_falls_back_to_verified_recording_only() {
     assert!(excluded.is_err());
 }
 
+/// Phones write the first letter of a message in upper case.
+#[tokio::test]
+async fn a_link_is_one_however_its_scheme_is_written() {
+    let youtube = Arc::new(Fake::new(
+        YouTube,
+        true,
+        vec![track(YouTube, "abc", "Song", "Artist")],
+    ));
+    let r = resolver(vec![youtube.clone()]);
+    for link in ["Https://youtube.test/abc", "<HTTP://youtube.test/abc>"] {
+        let found = r.resolve(link, &ResolveOptions::default()).await.unwrap();
+        assert!(
+            matches!(&found, Resolution::Track(t) if t.id == "abc"),
+            "{found:?}"
+        );
+    }
+    assert_eq!(youtube.searches.load(Ordering::SeqCst), 0);
+}
+
 #[tokio::test]
 async fn stream_is_cached_until_invalidated() {
     let youtube = Arc::new(Fake::new(YouTube, true, vec![]));
