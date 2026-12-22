@@ -186,4 +186,8 @@ pub trait Provider: Send + Sync {
 
     /// Performs a real, minimal capability check against the service.
     async fn health(&self) -> Result<()>;
+
+    /// Drops what this provider keeps and can no longer use, such as expired
+    /// tokens. See [`Resonare::trim`](crate::Resonare::trim).
+    fn trim(&self) {}
 }

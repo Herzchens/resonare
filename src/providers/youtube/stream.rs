@@ -117,7 +117,7 @@ pub(super) async fn resolve(
             }
             Err(Failure::Refused(Playability::BotCheck)) => {
                 tracing::warn!(client = profile.name, "YouTube bot check");
-                shared.forget_visitor().await;
+                shared.forget_visitor();
                 challenged = true;
                 if shared.cookie.is_none() || profile.cookies {
                     break;
@@ -177,7 +177,7 @@ async fn attempt(
 ) -> Result<MediaSource, Failure> {
     // The description of a link was read from this client's reply moments ago.
     let kept = match profile.name == VISIONOS.name {
-        true => shared.take_reply(id, visitor.as_deref()).await,
+        true => shared.take_reply(id, visitor.as_deref()),
         false => None,
     };
     let (response, answered) = match kept {

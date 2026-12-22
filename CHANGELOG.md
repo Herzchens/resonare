@@ -12,4 +12,5 @@ First release. For those who used the crate from Git:
 - `net::guarded_client_builder`, `net::Http::client` and `ClientTuning::new` need the feature `http-client`. Nothing else shows types of `reqwest`.
 - `net::Http::fetch` downloads a link that came from a user.
 - The default configuration leaves out providers that are not built. It used to be refused unless all of them were.
+- `Resonare::trim`, `LyricsService::trim` and `Provider::trim` drop what has expired, for a host that has gone quiet. `Resonare::cache_stats` and `Resonare::invalidate_audio` are no longer `async`.
 - `Resonare::suspend` is replaced by `take_offline` and `bring_back`: a provider stays offline until the host has seen it work again, and `ProviderStatus::offline` says why and since when.

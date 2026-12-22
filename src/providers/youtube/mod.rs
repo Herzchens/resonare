@@ -86,6 +86,10 @@ macro_rules! youtube_provider {
 
         #[async_trait]
         impl Provider for $name {
+            fn trim(&self) {
+                self.shared.trim();
+            }
+
             fn id(&self) -> ProviderId {
                 $id
             }

@@ -99,6 +99,15 @@ impl Shared {
         }
     }
 
+    pub fn trim(&self) {
+        self.visitor.sweep();
+        self.player_id.sweep();
+        self.players.sweep();
+        self.replies.sweep();
+        self.solved_n.sweep();
+        self.solved_signatures.sweep();
+    }
+
     /// An InnerTube request. `authed` attaches the configured cookie where the
     /// client accepts one.
     pub async fn call(
@@ -142,37 +151,33 @@ impl Shared {
             .ok()
     }
 
-    pub async fn keep_reply(&self, id: &str, visitor: Option<String>, reply: Value) {
+    pub fn keep_reply(&self, id: &str, visitor: Option<String>, reply: Value) {
         let kept = Kept {
             reply: Arc::new(reply),
             answered: Instant::now(),
             visitor,
         };
-        self.replies.insert(id.to_owned(), kept).await;
+        self.replies.insert(id.to_owned(), kept);
     }
 
     /// Used once: a second resolution means the first address failed. The
     /// reply to another visitor is dropped: that one has been replaced.
-    pub async fn take_reply(
-        &self,
-        id: &str,
-        visitor: Option<&str>,
-    ) -> Option<(Arc<Value>, Instant)> {
+    pub fn take_reply(&self, id: &str, visitor: Option<&str>) -> Option<(Arc<Value>, Instant)> {
         let key = id.to_owned();
-        let kept = self.replies.get(&key).await?;
-        self.replies.invalidate(&key).await;
+        let kept = self.replies.get(&key)?;
+        self.replies.invalidate(&key);
         (kept.visitor.as_deref() == visitor).then_some((kept.reply, kept.answered))
     }
 
-    pub async fn forget_visitor(&self) {
-        self.visitor.invalidate(&()).await;
+    pub fn forget_visitor(&self) {
+        self.visitor.invalidate(&());
     }
 
     /// Forgets `used` unless another request has already replaced it.
     pub async fn replace_visitor(&self, used: &str) {
         let _replacing = self.replacing.lock().await;
-        if self.visitor.get(&()).await.as_deref() == Some(used) {
-            self.forget_visitor().await;
+        if self.visitor.get(&()).as_deref() == Some(used) {
+            self.forget_visitor();
         }
     }
 
@@ -231,13 +236,13 @@ impl Shared {
         let mut solved = Solved::default();
         let mut missing = Challenge::default();
         if let Some(key) = &n_key {
-            solved.n = self.solved_n.get(key).await;
+            solved.n = self.solved_n.get(key);
             if solved.n.is_none() {
                 missing.n.clone_from(&challenge.n);
             }
         }
         if let Some(key) = &signature_key {
-            solved.signature = self.solved_signatures.get(key).await;
+            solved.signature = self.solved_signatures.get(key);
             if solved.signature.is_none() {
                 missing.signature.clone_from(&challenge.signature);
             }
@@ -246,16 +251,16 @@ impl Shared {
             return Ok(solved);
         }
         let whole = async {
-            self.players.invalidate(&script.id).await;
+            self.players.invalidate(&script.id);
             self.player(provider).await
         };
         let fresh = self.solve_missing(provider, script, missing, whole).await?;
         if let (Some(key), Some(n)) = (n_key, &fresh.n) {
-            self.solved_n.insert(key, n.clone()).await;
+            self.solved_n.insert(key, n.clone());
             solved.n = fresh.n;
         }
         if let (Some(key), Some(signature)) = (signature_key, &fresh.signature) {
-            self.solved_signatures.insert(key, signature.clone()).await;
+            self.solved_signatures.insert(key, signature.clone());
             solved.signature = fresh.signature;
         }
         Ok(solved)
@@ -358,13 +363,13 @@ mod tests {
         });
         let (me, reply) = (Some("me"), serde_json::json!({"x": 1}));
         let keep = || shared.keep_reply("a", me.map(str::to_owned), reply.clone());
-        keep().await;
-        assert!(shared.take_reply("b", me).await.is_none());
-        assert_eq!(shared.take_reply("a", me).await.unwrap().0["x"], 1);
-        assert!(shared.take_reply("a", me).await.is_none());
+        keep();
+        assert!(shared.take_reply("b", me).is_none());
+        assert_eq!(shared.take_reply("a", me).unwrap().0["x"], 1);
+        assert!(shared.take_reply("a", me).is_none());
         // Its addresses were made for a visitor since replaced.
-        keep().await;
-        assert!(shared.take_reply("a", Some("next")).await.is_none());
+        keep();
+        assert!(shared.take_reply("a", Some("next")).is_none());
     }
 
     #[tokio::test]
@@ -373,11 +378,11 @@ mod tests {
             http: Http::new(std::time::Duration::from_secs(1), 1, 16, false).unwrap(),
             config: Arc::new(crate::config::ResonareConfig::default()),
         });
-        shared.visitor.insert((), "new".into()).await;
+        shared.visitor.insert((), "new".into());
         shared.replace_visitor("old").await;
-        assert_eq!(shared.visitor.get(&()).await.as_deref(), Some("new"));
+        assert_eq!(shared.visitor.get(&()).as_deref(), Some("new"));
         shared.replace_visitor("new").await;
-        assert_eq!(shared.visitor.get(&()).await, None);
+        assert_eq!(shared.visitor.get(&()), None);
     }
 
     #[tokio::test]

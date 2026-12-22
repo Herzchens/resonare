@@ -170,12 +170,12 @@ async fn player_metadata(shared: &Shared, provider: ProviderId, id: &str) -> Res
         )
         .await?;
     if let Some(track) = player::track(provider, id, &response) {
-        shared.keep_reply(id, visitor, response).await;
+        shared.keep_reply(id, visitor, response);
         return Ok(track);
     }
     let playability = Playability::of(&response);
     if playability == Playability::BotCheck {
-        shared.forget_visitor().await;
+        shared.forget_visitor();
     }
     Err(playability
         .error(provider)

@@ -178,7 +178,7 @@ async fn stream_is_cached_until_invalidated() {
         r.resolve_audio(&t, MatchMode::Exact, &[]).await.unwrap();
     }
     assert_eq!(youtube.audio_calls.load(Ordering::SeqCst), 1);
-    r.invalidate_audio(&t).await;
+    r.invalidate_audio(&t);
     r.resolve_audio(&t, MatchMode::Exact, &[]).await.unwrap();
     assert_eq!(youtube.audio_calls.load(Ordering::SeqCst), 2);
 }
