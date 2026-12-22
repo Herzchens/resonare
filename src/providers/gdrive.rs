@@ -191,8 +191,11 @@ impl GoogleDrive {
             return Err(page_error(&host, &String::from_utf8_lossy(&head)));
         }
         let name = name.ok_or_else(|| Error::parse(ID, "download without a file name"))?;
-        let (container, codec) = audio_format(&content_type, &name)
-            .ok_or_else(|| Error::Unsupported(format!("{ID}: the file is not audio")))?;
+        let (container, codec) =
+            audio_format(&content_type, &name).ok_or_else(|| Error::NotPlayable {
+                provider: ID,
+                found: format!("a file of type {content_type:?}"),
+            })?;
         Ok(Probe {
             name,
             container,
