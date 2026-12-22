@@ -40,6 +40,8 @@ enum Last {
     Value,
     /// A punctuator: `)`, `]` and `}` end a value, others do not.
     Punct(u8),
+    /// The `)` after the condition of an `if` or a loop.
+    Condition,
 }
 
 fn ident_byte(b: u8) -> bool {
@@ -47,7 +49,7 @@ fn ident_byte(b: u8) -> bool {
 }
 
 /// The `{` and `}` offsets of every `function (..) {` and `=> {` body, in
-/// source order, or `None` where the source does not scan.
+/// source order, or `None` where the source does not scan for certain.
 pub(super) fn function_bodies(source: &str) -> Option<Vec<(usize, usize)>> {
     let s = source.as_bytes();
     let mut i = 0;
@@ -58,7 +60,8 @@ pub(super) fn function_bodies(source: &str) -> Option<Vec<(usize, usize)>> {
     let mut templates: Vec<usize> = Vec::new();
     // After `function`: the depth of its parameter list once inside it.
     let mut function_parens: Option<usize> = None;
-    let mut parens = 0usize;
+    // Parentheses open, each flagged when it holds a condition.
+    let mut parens: Vec<bool> = Vec::new();
     let mut bodies = Vec::new();
     let mut open_at: Vec<usize> = Vec::new();
     while i < s.len() {
@@ -87,12 +90,15 @@ pub(super) fn function_bodies(source: &str) -> Option<Vec<(usize, usize)>> {
                 i = skip_template(s, i + 1, &mut templates, braces.len())?;
                 last = Last::Value;
             }
+            // After a block it starts a regex, after an object it divides.
+            b'/' if last == Last::Punct(b'}') => return None,
             b'/' if regex_allowed(s, last) => {
                 i = skip_regex(s, i)?;
                 last = Last::Value;
             }
             b'{' => {
-                let body = matches!(last, Last::Punct(b')')) && function_parens == Some(parens)
+                let body = matches!(last, Last::Punct(b')'))
+                    && function_parens == Some(parens.len())
                     || arrow_before(s, i);
                 if body {
                     function_parens = None;
@@ -110,13 +116,16 @@ pub(super) fn function_bodies(source: &str) -> Option<Vec<(usize, usize)>> {
                 i += 1;
             }
             b'(' => {
-                parens += 1;
+                parens.push(matches!(last, Last::Word(start, end)
+                    if matches!(&s[start..end], b"if" | b"while" | b"for" | b"with")));
                 last = Last::Punct(b'(');
                 i += 1;
             }
             b')' => {
-                parens = parens.checked_sub(1)?;
-                last = Last::Punct(b')');
+                last = match parens.pop()? {
+                    true => Last::Condition,
+                    false => Last::Punct(b')'),
+                };
                 i += 1;
             }
             _ if ident_byte(b) && !b.is_ascii_digit() => {
@@ -124,10 +133,15 @@ pub(super) fn function_bodies(source: &str) -> Option<Vec<(usize, usize)>> {
                 while i < s.len() && ident_byte(s[i]) {
                     i += 1;
                 }
-                if &s[start..i] == b"function" {
-                    function_parens = Some(parens);
+                // The name of a property is no keyword.
+                let property = last == Last::Punct(b'.') && !s[..start].ends_with(b"...");
+                if &s[start..i] == b"function" && !property {
+                    function_parens = Some(parens.len());
                 }
-                last = Last::Word(start, i);
+                last = match property {
+                    true => Last::Value,
+                    false => Last::Word(start, i),
+                };
             }
             _ if b.is_ascii_digit()
                 || b == b'.' && s.get(i + 1).is_some_and(u8::is_ascii_digit) =>
@@ -145,13 +159,18 @@ pub(super) fn function_bodies(source: &str) -> Option<Vec<(usize, usize)>> {
                 }
                 last = Last::Value;
             }
+            // What follows `++` and `--` is an operand or divides one.
+            b'+' | b'-' if s.get(i + 1) == Some(&b) => {
+                last = Last::Value;
+                i += 2;
+            }
             _ => {
                 last = Last::Punct(b);
                 i += 1;
             }
         }
     }
-    (braces.is_empty() && templates.is_empty() && parens == 0).then_some(())?;
+    (braces.is_empty() && templates.is_empty() && parens.is_empty()).then_some(())?;
     bodies.sort_unstable();
     Some(bodies)
 }
@@ -163,9 +182,9 @@ fn arrow_before(s: &[u8], at: usize) -> bool {
 
 fn regex_allowed(s: &[u8], last: Last) -> bool {
     match last {
-        Last::Start => true,
+        Last::Start | Last::Condition => true,
         Last::Value => false,
-        Last::Punct(p) => !matches!(p, b')' | b']' | b'}'),
+        Last::Punct(p) => !matches!(p, b')' | b']'),
         Last::Word(start, end) => REGEX_AFTER_WORD.contains(&&s[start..end]),
     }
 }
@@ -342,6 +361,24 @@ mod tests {
     fn division_is_not_a_regex() {
         let source = "f=function(a){return a[0]/2+(a.b)/3},g=function(){return 1}";
         assert_eq!(bodies_text(source), ["return a[0]/2+(a.b)/3", "return 1"]);
+    }
+
+    #[test]
+    fn a_regex_after_a_condition_does_not_shift_the_strings() {
+        let source = r#"f=function(a){if(a)/"/.test(a);var s="=>{",t="}",u=/"/.test(a)}"#;
+        assert_eq!(bodies_text(source).len(), 1);
+        for source in [
+            r#"f=function(i){return i++/g("/")}"#,
+            r#"f=function(o){return o.return/g("/")}"#,
+        ] {
+            assert_eq!(
+                function_bodies(source).map(|b| b.len()),
+                Some(1),
+                "{source}"
+            );
+        }
+        // A block or an object: a regex or a division.
+        assert!(function_bodies("f=function(){}/2").is_none());
     }
 
     #[test]

@@ -11,6 +11,7 @@
 use std::cell::Cell;
 use std::io::{Read, Write};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
@@ -116,6 +117,8 @@ pub(super) struct PlayerScript {
     pub sts: u32,
     code: Mutex<Code>,
     weight: usize,
+    /// Its answers are known to be those of the player as YouTube sends it.
+    proven: AtomicBool,
 }
 
 #[derive(Debug, Clone)]
@@ -132,6 +135,23 @@ enum Code {
 impl PlayerScript {
     pub fn weight(&self) -> usize {
         self.weight
+    }
+
+    /// This player as YouTube sends it, to be neither counted nor cut.
+    pub fn untouched(self) -> Self {
+        if let Code::Whole(code) = self.code() {
+            self.set_code(Code::Uncut(code));
+        }
+        self.prove();
+        self
+    }
+
+    pub fn is_proven(&self) -> bool {
+        self.proven.load(Ordering::Relaxed)
+    }
+
+    pub fn prove(&self) {
+        self.proven.store(true, Ordering::Relaxed);
     }
 
     fn code(&self) -> Code {
@@ -173,6 +193,12 @@ pub(super) fn missed(reason: &str) -> bool {
 pub(super) struct Challenge {
     pub signature: Option<String>,
     pub n: Option<String>,
+}
+
+impl Challenge {
+    pub fn is_empty(&self) -> bool {
+        self.signature.is_none() && self.n.is_none()
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -279,6 +305,7 @@ pub(super) fn prepare(id: &str, source: &str) -> Result<PlayerScript, &'static s
         id: id.to_owned(),
         sts,
         weight: code.len(),
+        proven: AtomicBool::new(false),
         code: Mutex::new(Code::Whole(code.into())),
     })
 }
@@ -485,8 +512,8 @@ fn probe((signature, n): (&str, &str)) -> Challenge {
 }
 
 /// Replaces the script of a player that has been counted with its cut copy,
-/// once the copy solves the challenge exactly as the whole player did. The
-/// copy is kept loaded; on any doubt the whole player stays. A player that is
+/// once the copy solves the challenge and the probes exactly as the whole
+/// player did. The copy is kept loaded; on any doubt the whole player stays. A player that is
 /// not counted is returned as it is.
 fn cut_player(
     script: &Arc<PlayerScript>,
@@ -497,10 +524,9 @@ fn cut_player(
     let Some(Counting { whole, bodies }) = player.counting.take() else {
         return Some(player);
     };
-    for challenge in PROBES.map(probe) {
-        // A probe the player refuses still marks the bodies it ran.
-        let _ = solve(&player, &challenge);
-    }
+    // A probe the player refuses still marks the bodies it ran.
+    let probes = PROBES.map(probe);
+    let answers = probes.each_ref().map(|probe| solve(&player, probe).ok());
     let ran = player.context.with(|ctx| ctx.eval::<String, _>(RAN).ok());
     drop(player);
     let Some(ran) = ran else {
@@ -514,9 +540,10 @@ fn cut_player(
         }
     }
     let code = slice::cut(&whole, &bodies, &marks);
-    let checked = load(script, code.as_bytes())
-        .ok()
-        .filter(|checked| solve(checked, challenge).ok().as_ref() == Some(solved));
+    let checked = load(script, code.as_bytes()).ok().filter(|checked| {
+        solve(checked, challenge).ok().as_ref() == Some(solved)
+            && probes.each_ref().map(|probe| solve(checked, probe).ok()) == answers
+    });
     let Some(checked) = checked else {
         tracing::debug!(player = %script.id, "the cut player differs; keeping it whole");
         script.set_code(Code::Uncut(whole));
@@ -812,6 +839,22 @@ pub(super) mod tests {
         assert!(!script.is_cut());
     }
 
+    /// Where a line of code stands differs between a player and its copies.
+    pub(in super::super) const POSITION: &str = r"new Error().stack.replace(/\D/g,'')";
+
+    #[tokio::test]
+    async fn a_player_whose_cut_copy_differs_on_a_probe_stays_whole() {
+        let first = format!("if(this.m.n.length>15)this.m.n+={POSITION};");
+        let player = player_with("var unused=function(){return 1};", &first);
+        let engine = JsEngine::default();
+        let script = Arc::new(prepare("probed", &player).unwrap());
+        for _ in 0..2 {
+            let solved = engine.solve(script.clone(), challenge(None, "ab")).await;
+            solved.unwrap();
+        }
+        assert!(!script.is_cut());
+    }
+
     #[tokio::test]
     async fn a_function_whose_source_is_read_is_not_cut() {
         // `clone` never runs; its source is read once while the player loads.
@@ -871,7 +914,7 @@ pub(super) mod tests {
     }
 
     /// `first` runs at the start of the function that transforms `n`.
-    fn player_with(helpers: &str, first: &str) -> String {
+    pub(in super::super) fn player_with(helpers: &str, first: &str) -> String {
         PLAYER.replace(
             "Ur.prototype.nf=function(){",
             &format!("{helpers}Ur.prototype.nf=function(){{{first}"),
@@ -906,7 +949,8 @@ pub(super) mod tests {
             let solved = engine.solve(script.clone(), challenge(None, "n")).await;
             answers.push(solved.unwrap().n.unwrap());
         }
-        assert_eq!(answers, ["1n_x", "2n_x", "3n_x", "4n_x"]);
+        // The cut copy answered the first one again and then both probes.
+        assert_eq!(answers, ["1n_x", "4n_x", "5n_x", "6n_x"]);
     }
 
     #[tokio::test]
