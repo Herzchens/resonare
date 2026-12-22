@@ -20,7 +20,7 @@ all-providers = [
     "bilibili", "niconico", "audius", "jamendo", "audiomack", "bandcamp", "hearthis",
     "archive", "gdrive", "twitch", "radio", "direct",
 ]
-youtube = ["dep:rquickjs", "dep:sha1"]
+youtube = ["dep:flate2", "dep:rquickjs", "dep:sha1"]
 spotify = ["dep:hmac", "dep:sha1", "dep:base64"]
 soundcloud = []
 apple = []
@@ -66,6 +66,7 @@ tracing = "0.1.44"
 unicode-normalization = "0.1.26"
 url = "2.5.9"
 
+flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"], optional = true }
 hmac = { version = "0.13", optional = true }
 sha1 = { version = "0.11", optional = true }
 md-5 = { version = "0.11", optional = true }

@@ -184,7 +184,7 @@ async fn attempt(
         Some(kept) => kept,
         None => {
             let sts = match profile.needs_player {
-                true => Some(shared.player(provider).await?.sts),
+                true => Some(shared.player_ahead(provider).await?.sts),
                 false => None,
             };
             let response = shared

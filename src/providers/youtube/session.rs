@@ -207,6 +207,14 @@ impl Shared {
             .await
     }
 
+    /// The current player script, evaluated while the caller asks for a reply
+    /// that needs it.
+    pub async fn player_ahead(&self, provider: ProviderId) -> Result<Arc<PlayerScript>> {
+        let script = self.player(provider).await?;
+        self.js.warm(&script);
+        Ok(script)
+    }
+
     pub async fn solve(
         &self,
         provider: ProviderId,
