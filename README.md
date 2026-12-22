@@ -32,6 +32,10 @@ A runnable version:
 cargo run --example resolve -- "artist title"
 ```
 
+A host that goes quiet can call `Resonare::trim` now and then: expired cache entries are never used, but otherwise stay in memory until they are asked for.
+
+Rust 1.96 or later. The build needs a C compiler and CMake for `aws-lc-rs`, and for QuickJS with `youtube`.
+
 ## Providers
 
 Each provider is a Cargo feature, and `all-providers` (default) enables all of them: `youtube` (also YouTube Music), `spotify`, `soundcloud`, `apple`, `deezer`, `netease`, `qqmusic`, `bilibili`, `niconico`, `audius`, `jamendo`, `audiomack`, `bandcamp`, `hearthis`, `archive`, `gdrive`, `twitch`, `radio`, `direct`. `lyrics` adds the lyrics engine. To build only what you need:
@@ -48,7 +52,7 @@ Providers are third-party services without compatibility promises, and their ter
 
 ## Selection precision
 
-`cargo run --release --example precision -- eval/auto_select.tsv` resolves labeled queries with automatic selection on.
+In the repository, `cargo run --release --example precision -- eval/auto_select.tsv` resolves labeled queries with automatic selection on.
 
 Measured 2026-12-05 from one residential connection in Vietnam, default configuration: 50 queries (English, Korean, Japanese, Chinese, Vietnamese), 49 picked automatically, 1 offered as a menu. The checker accepted 46 picks. The other 3 were read by hand and are the intended recordings under another credit or spelling. Two of the picks are video uploads, which may not match the released audio exactly.
 
