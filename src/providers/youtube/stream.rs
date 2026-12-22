@@ -217,7 +217,19 @@ async fn attempt(
     let alternative = formats.iter().find(|f| f.codec != formats[0].codec);
     let mut last = Failure::Delivery("no stream address".into());
     for format in formats.first().into_iter().chain(alternative) {
-        match progressive(shared, provider, profile, format, ready_at).await {
+        let mut result = progressive(shared, provider, profile, format, ready_at).await;
+        if let Err(Failure::Withheld(_)) = &result {
+            // Perhaps for a wrong answer to its challenge.
+            let (url, cipher) = (format.url.as_deref(), format.cipher.as_deref());
+            match shared.was_mistaken(provider, url, cipher).await {
+                Ok(true) => {
+                    result = progressive(shared, provider, profile, format, ready_at).await;
+                }
+                Ok(false) => {}
+                Err(error) => tracing::debug!(%error, "the player could not be checked"),
+            }
+        }
+        match result {
             Ok(mut source) => {
                 source.lighter = lighter(shared, provider, format, &formats).await;
                 return Ok(source);

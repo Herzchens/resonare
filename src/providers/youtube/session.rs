@@ -37,6 +37,8 @@ pub(super) struct Shared {
     replies: Bounded<String, Kept>,
     solved_n: Bounded<(String, String), String>,
     solved_signatures: Bounded<(String, String), String>,
+    /// Held while a player is compared with its copy.
+    proving: tokio::sync::Mutex<()>,
     js: JsEngine,
 }
 
@@ -97,6 +99,7 @@ impl Shared {
             }),
             solved_n: Bounded::new(CacheSettings::new(6 * 3600, 1024), |_, v| v.len()),
             solved_signatures: Bounded::new(CacheSettings::new(6 * 3600, 1024), |_, v| v.len()),
+            proving: tokio::sync::Mutex::default(),
             js: JsEngine::default(),
         }
     }
@@ -205,13 +208,15 @@ impl Shared {
             .await?;
         self.players
             .get_or_try(id.clone(), async {
-                let url = format!("https://www.youtube.com/s/player/{id}/{PLAYER_PATH}");
-                let source = self.asset(provider, &url).await?;
-                solver::prepare(&id, &source)
-                    .map(Arc::new)
-                    .map_err(|reason| Error::parse(provider, reason))
+                self.fetch_player(provider, &id).await.map(Arc::new)
             })
             .await
+    }
+
+    async fn fetch_player(&self, provider: ProviderId, id: &str) -> Result<PlayerScript> {
+        let url = format!("https://www.youtube.com/s/player/{id}/{PLAYER_PATH}");
+        let source = self.asset(provider, &url).await?;
+        solver::prepare(id, &source).map_err(|reason| Error::parse(provider, reason))
     }
 
     /// The current player script, evaluated while the caller asks for a reply
@@ -249,7 +254,7 @@ impl Shared {
                 missing.signature.clone_from(&challenge.signature);
             }
         }
-        if missing.n.is_none() && missing.signature.is_none() {
+        if missing.is_empty() {
             return Ok(solved);
         }
         let whole = async {
@@ -285,6 +290,60 @@ impl Shared {
         .map_err(|reason| Error::parse(provider, reason))
     }
 
+    /// For an address that was refused although unlocked: has the player as
+    /// YouTube sends it solve the same challenge, once for each player. `true`
+    /// if it finds something else than its copy did, whose place it then takes.
+    pub async fn was_mistaken(
+        &self,
+        provider: ProviderId,
+        url: Option<&str>,
+        cipher: Option<&str>,
+    ) -> Result<bool> {
+        let Locked { challenge, .. } = Locked::parse(provider, url, cipher)?;
+        if challenge.is_empty() {
+            return Ok(false);
+        }
+        let used = self.player(provider).await?;
+        if used.is_proven() {
+            return Ok(false);
+        }
+        let _proving = self.proving.lock().await;
+        if !Arc::ptr_eq(&used, &self.player(provider).await?) {
+            return Ok(true);
+        }
+        if used.is_proven() {
+            return Ok(false);
+        }
+        // Once, whatever comes of it: the player is megabytes.
+        used.prove();
+        let whole = self.fetch_player(provider, &used.id).await?.untouched();
+        self.compare(provider, &used, Arc::new(whole), challenge)
+            .await
+    }
+
+    async fn compare(
+        &self,
+        provider: ProviderId,
+        used: &Arc<PlayerScript>,
+        whole: Arc<PlayerScript>,
+        challenge: Challenge,
+    ) -> Result<bool> {
+        let given = self.solve(provider, used, challenge.clone()).await?;
+        let right = self
+            .js
+            .solve(whole.clone(), challenge)
+            .await
+            .map_err(|reason| Error::parse(provider, reason))?;
+        if given == right {
+            return Ok(false);
+        }
+        tracing::warn!(player = %used.id, "the copy of the player was wrong; using it whole");
+        self.players.insert(whole.id.clone(), whole);
+        self.solved_n.clear();
+        self.solved_signatures.clear();
+        Ok(true)
+    }
+
     /// Applies the player challenges of one format address.
     pub async fn unlock(
         &self,
@@ -292,6 +351,42 @@ impl Shared {
         url: Option<&str>,
         cipher: Option<&str>,
     ) -> Result<Url> {
+        let Locked {
+            url: mut parsed,
+            signature_param,
+            challenge,
+        } = Locked::parse(provider, url, cipher)?;
+        if challenge.is_empty() {
+            return Ok(parsed);
+        }
+        let script = self.player(provider).await?;
+        let solved = self.solve(provider, &script, challenge).await?;
+        let mut pairs: Vec<(String, String)> = parsed
+            .query_pairs()
+            .map(|(key, value)| (key.into_owned(), value.into_owned()))
+            .collect();
+        if let Some(n) = solved.n {
+            for pair in pairs.iter_mut().filter(|(key, _)| key == "n") {
+                pair.1.clone_from(&n);
+            }
+        }
+        if let Some(signature) = solved.signature {
+            pairs.push((signature_param, signature));
+        }
+        parsed.query_pairs_mut().clear().extend_pairs(pairs);
+        Ok(parsed)
+    }
+}
+
+/// The address of a format and what stands between it and its stream.
+struct Locked {
+    url: Url,
+    signature_param: String,
+    challenge: Challenge,
+}
+
+impl Locked {
+    fn parse(provider: ProviderId, url: Option<&str>, cipher: Option<&str>) -> Result<Self> {
         let bad = || Error::parse(provider, "malformed stream address");
         let mut signature = None;
         let mut signature_param = "signature".to_owned();
@@ -311,7 +406,7 @@ impl Shared {
             }
             (None, None) => return Err(bad()),
         };
-        let mut parsed = Url::parse(&address).map_err(|_| bad())?;
+        let parsed = Url::parse(&address).map_err(|_| bad())?;
         if parsed.scheme() != "https" {
             return Err(bad());
         }
@@ -319,27 +414,11 @@ impl Shared {
             .query_pairs()
             .find(|(key, _)| key == "n")
             .map(|(_, value)| value.into_owned());
-        if signature.is_none() && n.is_none() {
-            return Ok(parsed);
-        }
-        let script = self.player(provider).await?;
-        let solved = self
-            .solve(provider, &script, Challenge { signature, n })
-            .await?;
-        let mut pairs: Vec<(String, String)> = parsed
-            .query_pairs()
-            .map(|(key, value)| (key.into_owned(), value.into_owned()))
-            .collect();
-        if let Some(n) = solved.n {
-            for pair in pairs.iter_mut().filter(|(key, _)| key == "n") {
-                pair.1.clone_from(&n);
-            }
-        }
-        if let Some(signature) = solved.signature {
-            pairs.push((signature_param, signature));
-        }
-        parsed.query_pairs_mut().clear().extend_pairs(pairs);
-        Ok(parsed)
+        Ok(Self {
+            url: parsed,
+            signature_param,
+            challenge: Challenge { signature, n },
+        })
     }
 }
 
@@ -458,6 +537,40 @@ mod tests {
             .unwrap();
         assert_eq!(solved.n.as_deref(), Some("zzz_x"));
         assert!(fetched.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn a_wrong_answer_is_replaced_by_that_of_the_player_as_it_is_sent() {
+        use solver::tests::{POSITION, player_with};
+        let shared = Shared::new(&ProviderContext {
+            http: Http::new(std::time::Duration::from_secs(1), 1, 16, false).unwrap(),
+            config: Arc::new(crate::config::ResonareConfig::default()),
+        });
+        let yt = ProviderId::YouTube;
+        let n = || Challenge {
+            signature: None,
+            n: Some("ab".into()),
+        };
+        let prepared = |player: &str| solver::prepare("abc", player).unwrap();
+        let whole = |player: &str| Arc::new(prepared(player).untouched());
+
+        // Counting moves the code, and this player looks where it stands.
+        let shifty = player_with("", &format!("this.m.n+={POSITION};"));
+        let used = Arc::new(prepared(&shifty));
+        let wrong = shared.solve(yt, &used, n()).await.unwrap();
+        let compared = shared.compare(yt, &used, whole(&shifty), n()).await;
+        assert!(compared.unwrap());
+        let now = shared.players.get(&"abc".to_owned()).unwrap();
+        let right = shared.solve(yt, &now, n()).await.unwrap();
+        assert_ne!(right, wrong);
+        assert!(now.is_proven() && !now.is_cut());
+
+        // One that was right stays, and is not looked at twice.
+        let plain = solver::tests::PLAYER;
+        let used = Arc::new(solver::prepare("def", plain).unwrap());
+        let compared = shared.compare(yt, &used, whole(plain), n()).await;
+        assert!(!compared.unwrap());
+        assert!(shared.players.get(&"def".to_owned()).is_none());
     }
 
     #[test]
