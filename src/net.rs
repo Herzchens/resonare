@@ -19,6 +19,13 @@ use crate::types::ProviderId;
 
 const MAX_REDIRECTS: usize = 5;
 
+/// The text of a header. Some servers put a name there in plain UTF-8, which
+/// `HeaderValue::to_str` refuses.
+#[cfg(any(feature = "direct", feature = "gdrive"))]
+pub(crate) fn header_text(value: &reqwest::header::HeaderValue) -> String {
+    String::from_utf8_lossy(value.as_bytes()).into_owned()
+}
+
 /// True for globally routable unicast addresses only.
 pub(crate) fn is_public_ip(ip: IpAddr) -> bool {
     match ip {
