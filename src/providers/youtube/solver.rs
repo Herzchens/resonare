@@ -9,8 +9,9 @@
 //! challenge a player is cut down to the functions that ran (see `slice`).
 
 use std::cell::Cell;
+use std::io::{Read, Write};
 use std::rc::Rc;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -27,10 +28,10 @@ const STACK_LIMIT: usize = 8 * 1024 * 1024;
 const THREAD_STACK: usize = 16 * 1024 * 1024;
 const LOAD_BUDGET: Duration = Duration::from_secs(20);
 const CALL_BUDGET: Duration = Duration::from_secs(5);
-/// The evaluated player is dropped after this long without work. Building it
-/// again takes well under a second.
+/// The evaluated player is dropped after this long without work. Evaluating it
+/// again takes some 60 ms, which pass while YouTube answers (see `warm`).
 #[cfg(not(test))]
-const IDLE_RELEASE: Duration = Duration::from_secs(60);
+const IDLE_RELEASE: Duration = Duration::from_secs(10);
 #[cfg(test)]
 const IDLE_RELEASE: Duration = Duration::from_millis(100);
 const QUEUE_DEPTH: usize = 32;
@@ -123,8 +124,9 @@ enum Code {
     Whole(Arc<str>),
     /// The whole player, which could not be cut.
     Uncut(Arc<str>),
-    /// Only the bodies that ran; the others throw `__resonare_missed`.
-    Cut(Arc<str>),
+    /// Only the bodies that ran; the others throw `__resonare_missed`. It is
+    /// kept for a day and read seldom, so it is kept compressed.
+    Cut(Arc<[u8]>),
 }
 
 impl PlayerScript {
@@ -147,6 +149,18 @@ impl PlayerScript {
     pub fn is_cut(&self) -> bool {
         matches!(self.code(), Code::Cut(_))
     }
+}
+
+fn compress(code: &str) -> std::io::Result<Arc<[u8]>> {
+    let mut out = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+    out.write_all(code.as_bytes())?;
+    Ok(out.finish()?.into())
+}
+
+fn decompress(code: &[u8]) -> std::io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    flate2::read::DeflateDecoder::new(code).read_to_end(&mut out)?;
+    Ok(out)
 }
 
 /// Whether a challenge failed because it needed a body the cut player lacks.
@@ -269,9 +283,17 @@ pub(super) fn prepare(id: &str, source: &str) -> Result<PlayerScript, &'static s
     })
 }
 
+/// The whole player a counted copy was made from, and its bodies.
+struct Counting {
+    whole: Arc<str>,
+    bodies: Vec<(usize, usize)>,
+}
+
 struct Loaded {
     /// The very script this came from: one fetched again has the same ID.
     script: Weak<PlayerScript>,
+    /// A counted copy, to be cut once it has solved a challenge.
+    counting: Option<Counting>,
     context: Context,
     runtime: Runtime,
     deadline: Rc<Cell<Instant>>,
@@ -318,6 +340,7 @@ fn load(script: &Arc<PlayerScript>, code: impl Into<Vec<u8>>) -> Result<Loaded, 
     })?;
     Ok(Loaded {
         script: Arc::downgrade(script),
+        counting: None,
         context,
         runtime,
         deadline,
@@ -356,8 +379,53 @@ fn solve(loaded: &Loaded, challenge: &Challenge) -> Result<Solved, String> {
     Ok(Solved { signature, n })
 }
 
+/// Evaluates what is left of `script`: the whole player with its bodies
+/// counted, or the copy already cut.
+fn open(script: &Arc<PlayerScript>) -> Result<Loaded, String> {
+    let whole = match script.code() {
+        Code::Cut(code) => {
+            let code = decompress(&code).map_err(|e| format!("cut player: {e}"))?;
+            return load(script, code);
+        }
+        Code::Uncut(code) => return load(script, code.as_bytes()),
+        Code::Whole(code) => code,
+    };
+    let counted = slice::function_bodies(&whole)
+        .and_then(|bodies| Some((slice::instrument(&whole, &bodies)?, bodies)));
+    let Some((counted, bodies)) = counted else {
+        script.set_code(Code::Uncut(whole.clone()));
+        return load(script, whole.as_bytes());
+    };
+    // The counted copy goes to QuickJS by value: a copy of a player is about
+    // 3 MiB, at the peak of the first challenge.
+    let mut loaded = load(script, counted.into_bytes())?;
+    loaded.counting = Some(Counting { whole, bodies });
+    Ok(loaded)
+}
+
+/// The player of `script`, evaluated now unless `loaded` holds it already.
+fn ready<'a>(
+    loaded: &'a mut Option<Loaded>,
+    script: &Arc<PlayerScript>,
+) -> Result<&'a Loaded, String> {
+    if !loaded
+        .as_ref()
+        .is_some_and(|l| std::ptr::eq(l.script.as_ptr(), Arc::as_ptr(script)))
+    {
+        // Release the previous player before building the next one.
+        *loaded = None;
+        *loaded = Some(open(script)?);
+    }
+    loaded.as_ref().ok_or_else(|| "no player".to_owned())
+}
+
 struct Job {
     script: Arc<PlayerScript>,
+    /// Without a question the player is only made ready for the next one.
+    question: Option<Question>,
+}
+
+struct Question {
     challenge: Challenge,
     reply: oneshot::Sender<Result<Solved, String>>,
 }
@@ -368,55 +436,19 @@ struct Job {
 /// that comes back only when its thread exits.
 fn worker(jobs: Receiver<Job>) {
     let mut loaded: Option<Loaded> = None;
-    loop {
-        let job = match jobs.recv_timeout(IDLE_RELEASE) {
-            Ok(job) => job,
-            Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => return,
+    while let Ok(Job { script, question }) = jobs.recv_timeout(IDLE_RELEASE) {
+        let Some(Question { challenge, reply }) = question else {
+            if let Err(reason) = ready(&mut loaded, &script) {
+                // The challenge that follows reports it to its caller.
+                tracing::debug!(player = %script.id, %reason, "player not ready ahead");
+            }
+            continue;
         };
         // The caller gave up while the job was queued.
-        if job.reply.is_closed() {
+        if reply.is_closed() {
             continue;
         }
-        let current = |l: &Loaded| std::ptr::eq(l.script.as_ptr(), Arc::as_ptr(&job.script));
-        if !loaded.as_ref().is_some_and(current) {
-            // Release the previous player before building the next one.
-            loaded = None;
-        }
-        let mut counting = None;
-        let result = match &loaded {
-            Some(current) => solve(current, &job.challenge),
-            None => {
-                // The counted copy goes to QuickJS by value: a copy of a
-                // player is about 3 MiB, at the peak of the first challenge.
-                let mut counted = None;
-                let code = match job.script.code() {
-                    Code::Whole(code) => match slice::function_bodies(&code)
-                        .and_then(|bodies| Some((slice::instrument(&code, &bodies)?, bodies)))
-                    {
-                        Some((copy, bodies)) => {
-                            counted = Some(copy);
-                            counting = Some((code.clone(), bodies));
-                            code
-                        }
-                        None => {
-                            job.script.set_code(Code::Uncut(code.clone()));
-                            code
-                        }
-                    },
-                    Code::Uncut(code) | Code::Cut(code) => code,
-                };
-                let source = match counted {
-                    Some(counted) => counted.into_bytes(),
-                    None => code.as_bytes().to_vec(),
-                };
-                drop(code);
-                load(&job.script, source).and_then(|fresh| {
-                    let result = solve(&fresh, &job.challenge);
-                    loaded = Some(fresh);
-                    result
-                })
-            }
-        };
+        let result = ready(&mut loaded, &script).and_then(|player| solve(player, &challenge));
         // A failed runtime may be out of memory or interrupted mid-update.
         if result.is_err() {
             loaded = None;
@@ -425,46 +457,54 @@ fn worker(jobs: Receiver<Job>) {
         }
         let solved = result.clone().ok();
         // The receiver may have been dropped, which needs no handling.
-        let _ = job.reply.send(result);
+        let _ = reply.send(result);
         // Cutting waits until the caller has its answer.
-        if let (Some((whole, bodies)), Some(solved)) = (counting, solved)
-            && let Some(counted) = loaded.take()
+        if let Some(solved) = solved
+            && let Some(current) = loaded.take()
         {
-            loaded = cut_player(
-                &job.script,
-                counted,
-                &whole,
-                &bodies,
-                &job.challenge,
-                &solved,
-            );
+            loaded = cut_player(&script, current, &challenge, &solved);
         }
+    }
+    // Made ready for a challenge that never came. The script stays cached for
+    // a day, and cut it is a fraction of its size.
+    if let Some(player) = loaded.filter(|l| l.counting.is_some())
+        && let Some(script) = player.script.upgrade()
+    {
+        let probe = probe(PROBES[0]);
+        if let Ok(solved) = solve(&player, &probe) {
+            cut_player(&script, player, &probe, &solved);
+        }
+    }
+}
+
+fn probe((signature, n): (&str, &str)) -> Challenge {
+    Challenge {
+        signature: Some(signature.to_owned()),
+        n: Some(n.to_owned()),
     }
 }
 
 /// Replaces the script of a player that has been counted with its cut copy,
 /// once the copy solves the challenge exactly as the whole player did. The
-/// copy is kept loaded; on any doubt the whole player stays.
+/// copy is kept loaded; on any doubt the whole player stays. A player that is
+/// not counted is returned as it is.
 fn cut_player(
     script: &Arc<PlayerScript>,
-    counted: Loaded,
-    whole: &Arc<str>,
-    bodies: &[(usize, usize)],
+    mut player: Loaded,
     challenge: &Challenge,
     solved: &Solved,
 ) -> Option<Loaded> {
-    for (signature, n) in PROBES {
-        let probe = Challenge {
-            signature: Some(signature.to_owned()),
-            n: Some(n.to_owned()),
-        };
+    let Some(Counting { whole, bodies }) = player.counting.take() else {
+        return Some(player);
+    };
+    for challenge in PROBES.map(probe) {
         // A probe the player refuses still marks the bodies it ran.
-        let _ = solve(&counted, &probe);
+        let _ = solve(&player, &challenge);
     }
-    let ran = counted.context.with(|ctx| ctx.eval::<String, _>(RAN).ok());
-    drop(counted);
+    let ran = player.context.with(|ctx| ctx.eval::<String, _>(RAN).ok());
+    drop(player);
     let Some(ran) = ran else {
-        script.set_code(Code::Uncut(whole.clone()));
+        script.set_code(Code::Uncut(whole));
         return None;
     };
     let mut marks = vec![false; bodies.len()];
@@ -473,13 +513,13 @@ fn cut_player(
             *mark = true;
         }
     }
-    let code: Arc<str> = slice::cut(whole, bodies, &marks).into();
+    let code = slice::cut(&whole, &bodies, &marks);
     let checked = load(script, code.as_bytes())
         .ok()
         .filter(|checked| solve(checked, challenge).ok().as_ref() == Some(solved));
     let Some(checked) = checked else {
         tracing::debug!(player = %script.id, "the cut player differs; keeping it whole");
-        script.set_code(Code::Uncut(whole.clone()));
+        script.set_code(Code::Uncut(whole));
         return None;
     };
     checked.runtime.run_gc();
@@ -489,7 +529,13 @@ fn cut_player(
         cut = code.len(),
         "player cut to the functions its challenges ran"
     );
-    script.set_code(Code::Cut(code));
+    match compress(&code) {
+        Ok(code) => script.set_code(Code::Cut(code)),
+        Err(error) => {
+            tracing::warn!(%error, "the cut player could not be compressed");
+            script.set_code(Code::Uncut(code.into()));
+        }
+    }
     Some(checked)
 }
 
@@ -538,6 +584,23 @@ impl JsEngine {
         }
     }
 
+    /// Has `script` evaluated by the time its first challenge comes. The
+    /// request that brings the challenge takes longer than that.
+    pub fn warm(&self, script: &Arc<PlayerScript>) {
+        for _ in 0..2 {
+            let Ok(sender) = self.sender() else { return };
+            let job = Job {
+                script: script.clone(),
+                question: None,
+            };
+            match sender.try_send(job) {
+                // A full queue has a player at work already.
+                Ok(()) | Err(TrySendError::Full(_)) => return,
+                Err(TrySendError::Disconnected(_)) => self.ended(&sender),
+            }
+        }
+    }
+
     pub async fn solve(
         &self,
         script: Arc<PlayerScript>,
@@ -552,8 +615,10 @@ impl JsEngine {
             let (reply, answer) = oneshot::channel();
             let job = Job {
                 script: script.clone(),
-                challenge: challenge.clone(),
-                reply,
+                question: Some(Question {
+                    challenge: challenge.clone(),
+                    reply,
+                }),
             };
             match sender.try_send(job) {
                 Ok(()) => {}
@@ -705,6 +770,33 @@ pub(super) mod tests {
         let whole = Arc::new(prepare("cut", &branching).unwrap());
         let solved = engine.solve(whole, challenge("zz")).await.unwrap();
         assert_eq!(solved.n.as_deref(), Some("zzz_x"));
+    }
+
+    #[tokio::test]
+    async fn a_player_made_ready_ahead_solves_and_is_cut_even_without_a_challenge() {
+        let engine = JsEngine::default();
+        let used = Arc::new(prepare("used", PLAYER).unwrap());
+        engine.warm(&used);
+        let solved = engine.solve(used, challenge(Some("abc=def"), "ab")).await;
+        let solved = solved.unwrap();
+        assert_eq!(solved.signature.as_deref(), Some("fed=cba"));
+        assert_eq!(solved.n.as_deref(), Some("ba_x"));
+
+        // Loaded on a thread that then ends without a question.
+        let unused = Arc::new(prepare("unused", PLAYER).unwrap());
+        engine.warm(&unused);
+        tokio::time::sleep(IDLE_RELEASE * 5).await;
+        assert!(unused.is_cut());
+        let solved = engine.solve(unused, challenge(None, "cd")).await;
+        assert_eq!(solved.unwrap().n.as_deref(), Some("dc_x"));
+        assert_eq!(engine.threads.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // One that cannot be loaded leaves the thread fit for the next.
+        let bad = Arc::new(prepare("bad", &PLAYER.replace("var Ur", "var var Ur")).unwrap());
+        engine.warm(&bad);
+        assert!(engine.solve(bad, challenge(None, "ab")).await.is_err());
+        let good = Arc::new(prepare("good", PLAYER).unwrap());
+        assert!(engine.solve(good, challenge(None, "ab")).await.is_ok());
     }
 
     #[tokio::test]
