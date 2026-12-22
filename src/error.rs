@@ -12,6 +12,15 @@ pub enum Error {
     /// The input, or the capability asked for, is not supported.
     #[error("unsupported input or capability: {0}")]
     Unsupported(String),
+    /// The link leads to something without sound that can be played, such as
+    /// a web page, a picture or a file of another kind.
+    #[error("{provider}: not playable: {found}")]
+    NotPlayable {
+        /// The provider it happened on.
+        provider: ProviderId,
+        /// What is there instead.
+        found: String,
+    },
     /// Nothing matches, or the item does not exist.
     #[error("not found: {0}")]
     NotFound(String),

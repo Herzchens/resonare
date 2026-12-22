@@ -240,7 +240,12 @@ fn container(content_type: &str, name: &str, head: &[u8]) -> Result<Format> {
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
-    let refused = |reason: &str| Err(Error::Unsupported(format!("{ID}: {reason}")));
+    let refused = |found: &str| {
+        Err(Error::NotPlayable {
+            provider: ID,
+            found: found.into(),
+        })
+    };
     if matches!(mime.as_str(), "text/html" | "application/xhtml+xml") {
         return refused("the link is a web page, not audio");
     }
@@ -547,7 +552,11 @@ mod tests {
             ("image/png", "a.png"),
             ("application/octet-stream", "setup.exe"),
         ] {
-            assert!(classify(mime, name, b"MZ").is_err(), "{mime} {name}");
+            let refused = classify(mime, name, b"MZ");
+            assert!(
+                matches!(refused, Err(Error::NotPlayable { .. })),
+                "{mime} {name}"
+            );
         }
     }
 
@@ -708,7 +717,7 @@ mod live {
         assert!(!response.chunk().await.unwrap().unwrap().is_empty());
         assert!(matches!(
             p.track("https://example.com/").await,
-            Err(Error::Unsupported(_))
+            Err(Error::NotPlayable { .. })
         ));
     }
 }
