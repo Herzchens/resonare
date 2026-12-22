@@ -21,6 +21,8 @@ struct Fake {
     delay: Duration,
     answer: Answer,
     searches: Arc<AtomicUsize>,
+    /// What the reference itself has here.
+    own: Option<&'static str>,
 }
 
 #[derive(Clone)]
@@ -38,6 +40,7 @@ impl Fake {
             delay: Duration::ZERO,
             answer: Answer::Records(vec![(record(id, "Song", "Singer", 200), body)]),
             searches: Arc::default(),
+            own: None,
         }
     }
 
@@ -60,6 +63,11 @@ impl Fake {
         self
     }
 
+    fn own(mut self, body: &'static str) -> Self {
+        self.own = Some(body);
+        self
+    }
+
     fn max(mut self, max: LyricsFormat) -> Self {
         self.max = max;
         self
@@ -76,6 +84,10 @@ impl Source for Fake {
         self.max
     }
 
+    fn native(&self, reference: &TrackInfo) -> Option<Candidate> {
+        self.own.map(|body| candidate(reference, body))
+    }
+
     async fn search(&self, _: &SearchQuery) -> std::result::Result<Vec<Candidate>, FailureKind> {
         self.searches.fetch_add(1, Ordering::SeqCst);
         tokio::time::sleep(self.delay).await;
@@ -83,15 +95,7 @@ impl Source for Fake {
             Answer::Fail(kind) => Err(kind.clone()),
             Answer::Records(records) => Ok(records
                 .iter()
-                .map(|(track, body)| Candidate {
-                    track: track.clone(),
-                    payload: Payload::Inline {
-                        lyricsfile: None,
-                        synced: Some((*body).to_owned()),
-                        plain: None,
-                        instrumental: *body == "instrumental",
-                    },
-                })
+                .map(|(track, body)| candidate(track, body))
                 .collect()),
         }
     }
@@ -115,6 +119,18 @@ impl Source for Fake {
             parsed.plain = parse::plain(body).unwrap();
         }
         Ok(Some(parsed))
+    }
+}
+
+fn candidate(track: &TrackInfo, body: &str) -> Candidate {
+    Candidate {
+        track: track.clone(),
+        payload: Payload::Inline {
+            lyricsfile: None,
+            synced: Some(body.to_owned()),
+            plain: None,
+            instrumental: body == "instrumental",
+        },
     }
 }
 
@@ -603,5 +619,45 @@ mod live {
             }
         }
         assert!(unhealthy.is_empty(), "{unhealthy:?}");
+    }
+}
+
+/// The entry of the reference itself is certain to be the recording, but the
+/// catalog may have the same one again with better timing.
+#[tokio::test]
+async fn an_entry_of_its_own_does_not_hide_a_richer_one() {
+    for poor in [PLAIN, LINES, "instrumental"] {
+        let found = run(
+            vec![Fake::new(NetEase, WORDS).own(poor)],
+            RequestedFormat::Auto,
+        )
+        .await;
+        assert_eq!(found.unwrap().format, LyricsFormat::Word, "{poor}");
+    }
+
+    // Nothing better to find: no search.
+    for (own, format) in [
+        (WORDS, RequestedFormat::Auto),
+        (PLAIN, RequestedFormat::Plain),
+    ] {
+        let fake = Fake::new(NetEase, WORDS).own(own);
+        let searches = fake.searches.clone();
+        run(vec![fake], format).await.unwrap();
+        assert_eq!(searches.load(Ordering::SeqCst), 0);
+    }
+
+    // A search that is no better, fails or hangs does not lose it.
+    for fake in [
+        Fake::new(NetEase, PLAIN),
+        Fake::failing(NetEase, FailureKind::Timeout),
+        Fake::new(NetEase, WORDS).after(3_600_000),
+    ] {
+        tokio::time::pause();
+        let found = run(vec![fake.own(LINES)], RequestedFormat::Auto)
+            .await
+            .unwrap();
+        assert_eq!(found.format, LyricsFormat::Line);
+        assert_eq!(found.matched.id, wanted().id);
+        tokio::time::resume();
     }
 }
