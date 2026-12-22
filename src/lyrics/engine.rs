@@ -290,6 +290,14 @@ fn verified(reference: &TrackInfo, candidates: Vec<Candidate>) -> Vec<(f64, Cand
     out
 }
 
+/// The rank that no answer of `source` to `request` exceeds.
+fn ceiling(source: &dyn Source, request: RequestedFormat) -> u8 {
+    match request {
+        RequestedFormat::Plain => 1,
+        _ => format_rank(source.max_format()),
+    }
+}
+
 /// Downloads from verified candidates and keeps the richest result.
 async fn collect(
     source: &dyn Source,
@@ -297,11 +305,7 @@ async fn collect(
     candidates: Vec<(f64, Candidate)>,
     request: RequestedFormat,
 ) -> Outcome {
-    let ceiling = if request == RequestedFormat::Plain {
-        1
-    } else {
-        format_rank(source.max_format())
-    };
+    let ceiling = ceiling(source, request);
     let mut best: Option<Lyrics> = None;
     let mut wrong_format = false;
     let mut failure = None;
@@ -366,18 +370,43 @@ async fn collect(
     }
 }
 
+/// Asks one provider, for `limit` at most. Its entry of the reference itself is
+/// certain to be the recording; the catalog may still have it a second time in
+/// a richer format, so that entry is only the answer if nothing beats it.
 pub(crate) async fn query_source(
     source: &dyn Source,
     query: &SearchQuery,
     request: RequestedFormat,
+    limit: Duration,
 ) -> Outcome {
-    let reference = &query.reference;
-    if let Some(candidate) = source.native(reference) {
-        let outcome = collect(source, reference, vec![(1.0, candidate)], request).await;
-        if matches!(outcome, Outcome::Found(_)) {
-            return outcome;
+    let deadline = Instant::now() + limit;
+    let mut own = None;
+    if let Some(candidate) = source.native(&query.reference) {
+        let work = collect(source, &query.reference, vec![(1.0, candidate)], request);
+        match tokio::time::timeout_at(deadline, work).await {
+            Ok(Outcome::Found(lyrics)) if rank(&lyrics) >= ceiling(source, request) => {
+                return Outcome::Found(lyrics);
+            }
+            Ok(Outcome::Found(lyrics)) => own = Some(lyrics),
+            Ok(_) => {}
+            Err(_) => return Outcome::Failed(FailureKind::Timeout),
         }
     }
+    let found = tokio::time::timeout_at(deadline, search_source(source, query, request))
+        .await
+        .unwrap_or(Outcome::Failed(FailureKind::Timeout));
+    match (own, found) {
+        (Some(own), Outcome::Found(other)) if rank(&other) > rank(&own) => Outcome::Found(other),
+        (Some(own), _) => Outcome::Found(own),
+        (None, found) => found,
+    }
+}
+
+async fn search_source(
+    source: &dyn Source,
+    query: &SearchQuery,
+    request: RequestedFormat,
+) -> Outcome {
     let candidates = match source.search(query).await {
         Ok(candidates) => candidates,
         Err(kind) => return Outcome::Failed(kind),
@@ -385,11 +414,11 @@ pub(crate) async fn query_source(
     if candidates.is_empty() {
         return Outcome::NotFound;
     }
-    let accepted = verified(reference, candidates);
+    let accepted = verified(&query.reference, candidates);
     if accepted.is_empty() {
         return Outcome::Unverified;
     }
-    collect(source, reference, accepted, request).await
+    collect(source, &query.reference, accepted, request).await
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -416,13 +445,7 @@ pub(crate) async fn resolve(
 ) -> Resolved {
     let potential: Vec<u8> = sources
         .iter()
-        .map(|s| {
-            if request == RequestedFormat::Plain {
-                1
-            } else {
-                format_rank(s.max_format())
-            }
-        })
+        .map(|s| ceiling(s.as_ref(), request))
         .collect();
     let jobs: Vec<_> = sources
         .iter()
@@ -431,10 +454,8 @@ pub(crate) async fn resolve(
         .map(|(index, source)| {
             let query = Arc::clone(&query);
             async move {
-                let work = query_source(source.as_ref(), &query, request);
-                let outcome = tokio::time::timeout(limits.provider_timeout, work)
-                    .await
-                    .unwrap_or(Outcome::Failed(FailureKind::Timeout));
+                let limit = limits.provider_timeout;
+                let outcome = query_source(source.as_ref(), &query, request, limit).await;
                 (index, source.id(), outcome)
             }
         })

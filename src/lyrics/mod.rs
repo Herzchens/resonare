@@ -534,10 +534,9 @@ impl LyricsService {
         let source = self.select(Some(provider))?.remove(0);
         let query = SearchQuery::new(&probe(provider));
         let started = Instant::now();
-        let work = engine::query_source(source.as_ref(), &query, RequestedFormat::Auto);
-        let outcome = tokio::time::timeout(self.limits.provider_timeout, work)
-            .await
-            .unwrap_or(Outcome::Failed(FailureKind::Timeout));
+        let limit = self.limits.provider_timeout;
+        let outcome =
+            engine::query_source(source.as_ref(), &query, RequestedFormat::Auto, limit).await;
         let failures = Vec::new();
         match outcome {
             Outcome::Found(lyrics) if !lyrics.instrumental => Ok(LyricsHealth {
