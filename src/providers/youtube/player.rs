@@ -52,7 +52,9 @@ impl Playability {
     pub fn error(&self, provider: ProviderId) -> Option<Error> {
         Some(match self {
             Self::Ok => return None,
-            Self::BotCheck => Error::auth(provider, "YouTube asked to confirm this is not a bot"),
+            Self::BotCheck => {
+                Error::unavailable(provider, "YouTube asked to confirm this is not a bot")
+            }
             Self::AgeRestricted => Error::denied(provider, "age restricted"),
             Self::SignInRequired(reason) => Error::denied(provider, reason.clone()),
             Self::Missing(reason) => Error::NotFound(format!("{provider}: {reason}")),
@@ -452,6 +454,11 @@ mod tests {
             of("LOGIN_REQUIRED", "Sign in to confirm you’re not a bot"),
             Playability::BotCheck
         );
+        // It says nothing about an account, and passes by itself.
+        assert!(matches!(
+            Playability::BotCheck.error(ProviderId::YouTube),
+            Some(Error::Unavailable { .. })
+        ));
         assert_eq!(
             of("LOGIN_REQUIRED", "Sign in to confirm your age"),
             Playability::AgeRestricted
