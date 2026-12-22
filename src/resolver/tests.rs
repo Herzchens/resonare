@@ -721,3 +721,26 @@ fn the_address_of_a_direct_link_is_not_printed_whole() {
     let printed = format!("{:?}", TrackInfo::new(ProviderId::Direct, url, url, "b"));
     assert!(!printed.contains("hidden"), "{printed}");
 }
+
+/// Views only show that an upload is the original next to those of others.
+#[tokio::test]
+async fn an_upload_without_known_rivals_is_not_dominant() {
+    let upload = |id: &str, by: &str, views: Option<u64>| {
+        let mut t = track(YouTube, id, "Zen Zen Zense", by);
+        t.duration = Some(std::time::Duration::from_secs(
+            200 + 40 * u64::from(id.as_bytes()[0] - b'a'),
+        ));
+        t.popularity = views;
+        t
+    };
+    let picked = async |results: Vec<TrackInfo>| {
+        let r = resolver(vec![Arc::new(Fake::new(YouTube, true, results))]);
+        let found = r.resolve("zen zen zense", &ResolveOptions::default()).await;
+        matches!(found.unwrap(), Resolution::Track(_))
+    };
+    let first = |views| upload("a", "Someone", Some(views));
+    assert!(!picked(vec![first(12)]).await);
+    assert!(!picked(vec![first(12), upload("b", "Other", None)]).await);
+    assert!(!picked(vec![first(900), upload("b", "Other", Some(800))]).await);
+    assert!(picked(vec![first(90_000_000), upload("b", "Other", Some(800))]).await);
+}
