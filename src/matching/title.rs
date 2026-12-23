@@ -228,6 +228,16 @@ const FILLER: &[&str] = &[
     "session",
     "sessions",
     "performance",
+    "stereo",
+    "mono",
+    "explicit",
+    "clean",
+    "deluxe",
+    "standard",
+    "movie",
+    "film",
+    "soundtrack",
+    "ost",
 ];
 
 /// After one of these, a word that could be a label belongs to a phrase: "Run
@@ -247,6 +257,11 @@ pub struct ParsedTitle {
     pub versions: Vec<Version>,
     pub language: Option<&'static str>,
     pub featured: Vec<String>,
+    /// What a version that is none of [`Version`] is called: "taylors" of
+    /// "Taylor's Version".
+    pub edition: Option<String>,
+    /// The name with what a bracket after it says, where that may belong to it.
+    pub whole: Option<String>,
 }
 
 impl ParsedTitle {
@@ -484,6 +499,18 @@ pub(super) fn ordinary_version(word: &str) -> Option<Version> {
     known(SCOPED).filter(|_| known(GLOBAL).is_none())
 }
 
+/// What a label calls a version that nothing else here knows.
+fn edition(label: &str) -> Option<String> {
+    let label = without_noise(label);
+    let name = [" version", " ver"]
+        .iter()
+        .find_map(|word| label.strip_suffix(word))?;
+    let words = name.split(' ').filter(|w| !ORDINARY_NOISE.contains(w));
+    let name = words.collect::<Vec<_>>().join(" ");
+    let last = name.rsplit(' ').next()?;
+    (!name.is_empty() && !LEADS_ON.contains(&last)).then_some(name)
+}
+
 fn featured_artists(text: &str) -> Option<&str> {
     ["featuring ", "feat ", "ft "]
         .iter()
@@ -518,6 +545,11 @@ pub fn parse_by(title: &str, performers: &[String]) -> ParsedTitle {
             parsed.featured.push(names.to_owned());
             continue;
         }
+        let guest = norm.strip_prefix("with ");
+        if let Some(guest) = guest.filter(|g| performers.iter().any(|p| p == g)) {
+            parsed.featured.push(guest.to_owned());
+            continue;
+        }
         let text = without_noise(&norm);
         let versioned = if quoted {
             scan_label(&text, &mut parsed.versions)
@@ -529,6 +561,10 @@ pub fn parse_by(title: &str, performers: &[String]) -> ParsedTitle {
             && !GLOBAL.iter().any(|(w, _)| contains_phrase(&norm, w))
             && !LANGUAGES.iter().any(|(w, _)| contains_phrase(&norm, w))
         {
+            if let Some(name) = edition(&norm) {
+                parsed.edition = Some(name);
+                continue;
+            }
             aliases.push(name_in(&norm));
             quotes_name |= quoted;
         }
@@ -578,6 +614,10 @@ pub fn parse_by(title: &str, performers: &[String]) -> ParsedTitle {
             if versioned || is_label(segment) || credits(segment) {
                 continue;
             }
+            if let Some(name) = edition(segment) {
+                parsed.edition = Some(name);
+                continue;
+            }
         } else if segments.len() > 1 && without_noise(segment).is_empty() {
             continue;
         }
@@ -591,6 +631,9 @@ pub fn parse_by(title: &str, performers: &[String]) -> ParsedTitle {
     } else {
         names.join(" ")
     };
+    if let ([name], [rest]) = (names.as_slice(), aliases.as_slice()) {
+        parsed.whole = (!quotes_name).then(|| format!("{name} {rest}"));
+    }
     if names.len() > 1 {
         aliases.extend(names);
     }

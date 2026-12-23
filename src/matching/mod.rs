@@ -123,13 +123,18 @@ impl Folded {
     }
 }
 
+fn without_article(name: &str) -> &str {
+    name.strip_prefix("the ").unwrap_or(name)
+}
+
 /// `title` is the folded title of the candidate that `names` perform.
 fn artist_matches(wanted: &[Folded], names: &[Folded], title: &str) -> bool {
     wanted.iter().any(|wanted| {
-        names
-            .iter()
-            .any(|name| name.compact == wanted.compact || contains_phrase(&name.name, &wanted.name))
-            || (wanted.compact.len() >= 3 && contains_phrase(title, &wanted.name))
+        names.iter().any(|name| {
+            name.compact == wanted.compact
+                || without_article(&name.name) == without_article(&wanted.name)
+                || contains_phrase(&name.name, &wanted.name)
+        }) || (wanted.compact.len() >= 3 && contains_phrase(title, &wanted.name))
     })
 }
 
@@ -159,6 +164,11 @@ fn title_similarity(reference: &ParsedTitle, candidate: &ParsedTitle, artists: &
                 alike = alike.min(BESIDE);
             }
             best = best.max(alike);
+        }
+    }
+    for (whole, other) in [(reference, candidate), (candidate, reference)] {
+        if let Some(whole) = &whole.whole {
+            best = best.max(similarity(whole, &other.core));
         }
     }
     best
@@ -243,6 +253,22 @@ impl Identity {
             &candidate.folded_artists,
             &candidate.folded_title,
         )
+    }
+
+    /// Whether somebody else performs this with those of `other`, as its title
+    /// says.
+    fn has_as_guest(&self, other: &Self) -> bool {
+        let own = &other.folded_artists;
+        let guest = |artist: &Folded| {
+            let mut guests = self.title.featured.iter();
+            guests.any(|name| contains_phrase(&fold(name), &artist.name))
+        };
+        let host = |artist: &Folded| !own.iter().any(|a| a.compact == artist.compact);
+        !own.is_empty()
+            && own.iter().all(guest)
+            && !self.title.featured.is_empty()
+            && other.title.featured.is_empty()
+            && self.folded_artists.iter().any(host)
     }
 
     /// Whether the two name different performers. Names in different scripts may
@@ -332,6 +358,12 @@ impl Identity {
             return Assessment::new(Different, 0.0, "vocal language differs");
         }
 
+        if let (Some(a), Some(b)) = (&want.edition, &have.edition)
+            && fold(a) != fold(b)
+        {
+            return Assessment::new(Different, 0.0, "version differs");
+        }
+
         let artists = &self.performers;
         let title = title_similarity(want, have, artists);
         if title < 0.70 {
@@ -372,6 +404,12 @@ impl Identity {
                 Different
             };
             return Assessment::new(verdict, score, "performer not confirmed");
+        }
+        if want.edition.is_some() != have.edition.is_some() {
+            return Assessment::new(Uncertain, score, "only one names its version");
+        }
+        if other.has_as_guest(self) {
+            return Assessment::new(Uncertain, score, "the performer is only a guest");
         }
         if (title >= 0.95 && near) || (title >= 0.90 && tight) {
             Assessment::new(Same, score, "title, performer and duration agree")

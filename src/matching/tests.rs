@@ -813,3 +813,112 @@ fn concerts_of_different_years_are_different_recordings() {
         assert_ne!(verdict(a, b), Verdict::Different, "{a} / {b}");
     }
 }
+
+fn between(a: (&str, &str), b: (&str, &str)) -> Verdict {
+    verify(&reference(a.0, a.1, 250), &track(b.0, b.1, 251)).verdict
+}
+
+#[test]
+fn a_version_with_a_name_is_not_the_song_itself() {
+    for (a, b) in [
+        ("Love Story", "Love Story (Taylor's Version)"),
+        (
+            "Love Story",
+            "Artist - Love Story (Taylor\u{2019}s Version) [Official Lyric Video]",
+        ),
+        (
+            "Livin' la Vida Loca",
+            "Livin' La Vida Loca (Spanish Version)",
+        ),
+        ("No Scrubs", "No Scrubs - TLC Version"),
+        ("Mưa", "Mưa (storm version)"),
+        ("Mưa (acoustic version)", "Mưa (storm version)"),
+        ("Song (Storm Version)", "Song (Sunny Version)"),
+    ] {
+        assert_ne!(
+            between((a, "Artist"), (b, "Artist")),
+            Verdict::Same,
+            "{a} / {b}"
+        );
+        assert_ne!(
+            between((b, "Artist"), (a, "Artist")),
+            Verdict::Same,
+            "{b} / {a}"
+        );
+    }
+    for (a, b) in [
+        (
+            "Love Story (Taylor's Version)",
+            "Love Story - Taylor's Version",
+        ),
+        (
+            "Love Story (Taylor\u{2019}s Version)",
+            "Love Story (Taylors Ver.) [Lyrics]",
+        ),
+        ("Song", "Song (Album Version)"),
+        ("Song", "Song (Original Version)"),
+        ("Song (Explicit Version)", "Song"),
+        ("Song - 2011 Version", "Song"),
+        ("Song (Movie Version)", "Song"),
+        ("Song (Lyrics Version)", "Song"),
+        ("Version of Me", "Version of Me (Official Audio)"),
+    ] {
+        assert_eq!(
+            between((a, "Artist"), (b, "Artist")),
+            Verdict::Same,
+            "{a} / {b}"
+        );
+    }
+}
+
+#[test]
+fn a_song_somebody_else_sings_with_the_performer_is_another() {
+    let own = ("Christmas (Baby Please Come Home)", "Darlene Love");
+    let mut later = track(
+        "Christmas (Baby, Please Come Home) [with Darlene Love]",
+        "Cher",
+        251,
+    );
+    later.artists.push("Darlene Love".to_owned());
+    let own = reference(own.0, own.1, 250);
+    assert_ne!(verify(&own, &later).verdict, Verdict::Same);
+    // Both name the guest, wherever.
+    let mut duet = reference("Christmas (Baby Please Come Home)", "Cher", 250);
+    duet.artists.push("Darlene Love".to_owned());
+    assert_eq!(verify(&duet, &later).verdict, Verdict::Same);
+}
+
+#[test]
+fn small_words_and_brackets_do_not_part_a_song() {
+    for (a, b) in [
+        (
+            ("We Got the Beat", "The Go-Go's"),
+            ("We Got the Beat", "Go\u{2010}Go\u{2019}s"),
+        ),
+        (
+            ("We Got the Beat", "Go-Go's"),
+            ("We Got the Beat", "The Go-Go's"),
+        ),
+        (
+            ("Seek & Destroy (Remastered)", "Metallica"),
+            ("Seek and Destroy", "Metallica"),
+        ),
+        (
+            (
+                "Saturday Night\u{2019}s Alright (For Fighting) (Remastered 2014)",
+                "Elton John",
+            ),
+            ("Saturday Night\u{2019}s Alright for Fighting", "Elton John"),
+        ),
+    ] {
+        assert_eq!(between(a, b), Verdict::Same, "{a:?} / {b:?}");
+        assert_eq!(between(b, a), Verdict::Same, "{b:?} / {a:?}");
+    }
+    for (a, b) in [
+        (("Song", "The Band"), ("Song", "Dave Band")),
+        (("Song (Goodbye)", "Artist"), ("Song Goodnight", "Artist")),
+        (("Love and Hate", "Artist"), ("Love Hates", "Artist")),
+    ] {
+        assert_ne!(between(a, b), Verdict::Same, "{a:?} / {b:?}");
+    }
+}

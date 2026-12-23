@@ -114,6 +114,14 @@ pub fn similarity(a: &str, b: &str) -> f64 {
         // actually carry accents ("má" and "ma" are different words).
         return if fa == a || fb == b { 0.96 } else { 0.80 };
     }
+    // "Seek & Destroy" has lost its sign by now.
+    let spoken = |text: &str| {
+        let words = tokens(text).into_iter();
+        words.filter(|word| *word != "and").collect::<String>()
+    };
+    if fa.contains(" and ") != fb.contains(" and ") && spoken(&fa) == spoken(&fb) {
+        return 0.97;
+    }
     let ta = tokens(&fa);
     let mut tb = tokens(&fb);
     let total = ta.len() + tb.len();
