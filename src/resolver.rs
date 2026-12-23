@@ -230,8 +230,12 @@ fn stream_lifetime(source: &Arc<MediaSource>) -> Option<Duration> {
 /// What one provider has for a track that cannot be played where it is from.
 enum Lane {
     Plays(Box<AudioResolution>, Verdict),
-    /// Nothing that plays, but these may be the same, with their likeness.
-    Similar(Vec<(TrackInfo, f64)>),
+    Silent {
+        /// These may be the same, with their likeness.
+        similar: Vec<(TrackInfo, f64)>,
+        /// Why the provider could not say, or not play, what it has.
+        fault: Option<Error>,
+    },
 }
 
 /// The most alike first, and of those the ones that last about as long.
@@ -978,22 +982,27 @@ impl Resonare {
             limit: SEARCH_LIMIT,
             language: track.language.clone(),
         };
+        // Without an answer from everyone there may be one that has it.
+        let mut fault = None;
         let eligible: Vec<(ProviderId, &Arc<dyn Provider>)> = self
             .inner
             .config
             .audio_order
             .iter()
             .copied()
-            .filter(|&id| {
-                id != track.provider
-                    && !exclude.contains(&id)
-                    && self.is_available(id, Operation::Search)
-                    && self.is_available(id, Operation::Audio)
-            })
+            .filter(|&id| id != track.provider && !exclude.contains(&id))
             .filter_map(|id| self.provider(id).ok().map(|p| (id, p)))
             .filter(|(_, p)| {
                 let capabilities = p.capabilities();
                 capabilities.search && capabilities.audio
+            })
+            .filter(|&(id, _)| {
+                let available = self.is_available(id, Operation::Search)
+                    && self.is_available(id, Operation::Audio);
+                if !available {
+                    fault = Some(Error::unavailable(id, "out of service for now"));
+                }
+                available
             })
             .collect();
 
@@ -1033,11 +1042,15 @@ impl Resonare {
                             uncertain = Some((rank, *found));
                         }
                     }
-                    Some((_, Lane::Similar(tracks))) => similar.extend(tracks),
+                    Some((_, Lane::Silent { similar: found, fault: why })) => {
+                        similar.extend(found);
+                        fault = why.or(fault);
+                    }
                     None => break,
                 },
                 () = &mut deadline => {
                     tracing::debug!(provider = track.provider.key(), "fallback deadline reached");
+                    fault = Some(Error::Timeout);
                     break;
                 }
             }
@@ -1048,9 +1061,10 @@ impl Resonare {
         }
         // Keep the informative cause when the original could have played.
         Err(match original {
-            Error::Unsupported(_) if similar.is_empty() => Error::NoVerifiedMatch,
+            Error::Unsupported(_) if similar.is_empty() => fault.unwrap_or(Error::NoVerifiedMatch),
             Error::Unsupported(_) => Error::OnlySimilar {
                 candidates: closest(track, similar),
+                complete: fault.is_none(),
             },
             other => other,
         })
@@ -1067,9 +1081,16 @@ impl Resonare {
         mode: MatchMode,
         request: &SearchRequest,
     ) -> Lane {
-        let Ok(hits) = self.search_one(provider, request).await else {
-            return Lane::Similar(Vec::new());
+        let hits = match self.search_one(provider, request).await {
+            Ok(hits) => hits,
+            Err(error) => {
+                return Lane::Silent {
+                    similar: Vec::new(),
+                    fault: Some(error).filter(Error::is_provider_fault),
+                };
+            }
         };
+        let mut fault = None;
         let wanted = Identity::new(track);
         let (mut candidates, similar): (Vec<_>, Vec<_>) = hits
             .into_iter()
@@ -1100,10 +1121,14 @@ impl Resonare {
                 }
                 Err(error) => {
                     tracing::debug!(provider = id.key(), %error, "fallback candidate failed");
+                    fault = Some(error).filter(Error::is_provider_fault).or(fault);
                 }
             }
         }
-        Lane::Similar(similar.into_iter().map(|(t, a)| (t, a.score)).collect())
+        Lane::Silent {
+            similar: similar.into_iter().map(|(t, a)| (t, a.score)).collect(),
+            fault,
+        }
     }
 
     /// Provider-native continuation of a seed track.

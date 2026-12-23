@@ -76,7 +76,8 @@ pub enum Error {
     /// A time limit passed.
     #[error("operation timed out")]
     Timeout,
-    /// No other provider has a recording that was verified to be the same.
+    /// No other provider has a recording that was verified to be the same, and
+    /// each of them answered. One that did not is reported instead.
     #[error("no verified matching recording")]
     NoVerifiedMatch,
     /// As [`NoVerifiedMatch`](Self::NoVerifiedMatch), but these recordings are
@@ -85,6 +86,9 @@ pub enum Error {
     OnlySimilar {
         /// The closest first.
         candidates: Vec<TrackInfo>,
+        /// Whether every provider answered. If not, the recording itself may
+        /// be found when asked again.
+        complete: bool,
     },
     /// The provider is not configured, or was not built.
     #[error("provider disabled or not configured: {0}")]

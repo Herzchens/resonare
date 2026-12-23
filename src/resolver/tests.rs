@@ -187,7 +187,7 @@ async fn recordings_that_may_be_the_same_are_offered_and_not_played() {
     let wanted = lasting(track(Spotify, "s1", "Song", "Artist"), 200);
 
     let exact = r.resolve_audio(&wanted, MatchMode::Exact, &[]).await;
-    let Err(Error::OnlySimilar { candidates }) = exact else {
+    let Err(Error::OnlySimilar { candidates, .. }) = exact else {
         panic!("{exact:?}");
     };
     let ids: Vec<&str> = candidates.iter().map(|t| t.id.as_str()).collect();
@@ -196,6 +196,57 @@ async fn recordings_that_may_be_the_same_are_offered_and_not_played() {
 
     let best = r.resolve_audio(&wanted, MatchMode::Best, &[]).await;
     assert!(best.unwrap().substituted);
+}
+
+/// "There is none" is final for a host; "one could not say" is worth asking
+/// again.
+#[tokio::test]
+async fn a_match_is_missing_only_when_every_provider_answered() {
+    let asked = async |youtube: Fake, music: Fake| {
+        let spotify = Arc::new(Fake::new(Spotify, false, vec![]));
+        let mut config = resolver(vec![spotify.clone()]).config().clone();
+        config.audio_order = vec![YouTube, ProviderId::YouTubeMusic];
+        let providers: Vec<Arc<dyn Provider>> = vec![spotify, Arc::new(youtube), Arc::new(music)];
+        let r = Resonare::with_providers(config, providers).unwrap();
+        let wanted = track(Spotify, "s1", "Song", "Artist");
+        let result = r.resolve_audio(&wanted, MatchMode::Exact, &[]).await;
+        result.map(|audio| audio.track.id)
+    };
+    let has = |id, results| Fake::new(id, true, results);
+    let music = || has(ProviderId::YouTubeMusic, vec![]);
+    let mut longer = track(YouTube, "near", "Song", "Artist");
+    longer.duration = Some(Duration::from_secs(211));
+
+    let none = asked(has(YouTube, vec![]), music()).await;
+    assert!(matches!(none, Err(Error::NoVerifiedMatch)), "{none:?}");
+    let near = asked(has(YouTube, vec![longer.clone()]), music()).await;
+    assert!(
+        matches!(near, Err(Error::OnlySimilar { complete: true, .. })),
+        "{near:?}"
+    );
+
+    let mut silent = music();
+    silent.fail_search = true;
+    let unsaid = asked(has(YouTube, vec![]), silent).await;
+    assert!(matches!(unsaid, Err(Error::Timeout)), "{unsaid:?}");
+    let mut silent = music();
+    silent.fail_search = true;
+    let near = asked(has(YouTube, vec![longer]), silent).await;
+    assert!(
+        matches!(
+            near,
+            Err(Error::OnlySimilar {
+                complete: false,
+                ..
+            })
+        ),
+        "{near:?}"
+    );
+    // The recording is there, and its audio is not for the moment.
+    let mut broken = has(YouTube, vec![track(YouTube, "real", "Song", "Artist")]);
+    broken.fail_audio = true;
+    let unplayed = asked(broken, music()).await;
+    assert!(matches!(unplayed, Err(Error::Timeout)), "{unplayed:?}");
 }
 
 /// Phones write the first letter of a message in upper case.
