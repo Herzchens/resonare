@@ -744,3 +744,43 @@ async fn an_upload_without_known_rivals_is_not_dominant() {
     assert!(!picked(vec![first(900), upload("b", "Other", Some(800))]).await);
     assert!(picked(vec![first(90_000_000), upload("b", "Other", Some(800))]).await);
 }
+
+/// Regression: a search took as long as its slowest provider, up to the whole
+/// timeout, even when another had the song at once.
+#[tokio::test(start_paused = true)]
+async fn a_slow_provider_does_not_hold_back_a_good_answer() {
+    let found = |id| vec![track(id, "real", "Song", "Artist")];
+    let took = async |fast: Vec<TrackInfo>, slow_ms| {
+        let slow = Fake::new(Spotify, false, found(Spotify)).slow(slow_ms, 0);
+        let slow = Arc::new(slow);
+        let r = resolver(vec![Arc::new(Fake::new(YouTube, true, fast)), slow.clone()]);
+        let start = tokio::time::Instant::now();
+        let answer = r.resolve("Artist - Song", &ResolveOptions::default()).await;
+        answer.unwrap();
+        start.elapsed()
+    };
+    assert_eq!(took(found(YouTube), 3000).await, SEARCH_GRACE);
+    // One that is only a little later still has its say.
+    assert_eq!(took(found(YouTube), 300).await, Duration::from_millis(300));
+    // Without a good answer there is nothing better to do than wait.
+    let other = vec![track(YouTube, "x", "Something else", "Nobody")];
+    assert_eq!(took(other, 3000).await, Duration::from_secs(3));
+}
+
+/// A provider that is always late would otherwise be asked every time.
+#[tokio::test(start_paused = true)]
+async fn a_search_nobody_waits_for_still_counts_for_the_breaker() {
+    let mut slow = Fake::new(Spotify, false, vec![]).slow(3000, 0);
+    slow.fail_search = true;
+    let found = vec![track(YouTube, "real", "Song", "Artist")];
+    let r = resolver(vec![
+        Arc::new(Fake::new(YouTube, true, found)),
+        Arc::new(slow),
+    ]);
+    for n in 0..10 {
+        let query = format!("Artist - Song {}", " ".repeat(n) + "official");
+        let _ = r.resolve(&query, &ResolveOptions::default()).await;
+        tokio::time::sleep(Duration::from_secs(4)).await;
+    }
+    assert!(!r.is_available(Spotify, Operation::Search));
+}
