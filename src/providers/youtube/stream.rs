@@ -304,14 +304,10 @@ async fn progressive(
 
     // Some clients serve the first range and refuse later ones, so both ends
     // of the resource must answer.
-    let head = probe(shared, provider, profile, &url, 0, PROBE_BYTES - 1).await?;
-    let length = format.content_length.or(head.total);
-    if let Some(length) = length
-        && length > PROBE_BYTES
-    {
-        let start = length - PROBE_BYTES;
-        probe(shared, provider, profile, &url, start, length - 1).await?;
-    }
+    let ends = both_ends(format.content_length, |start, end| {
+        probe(shared, provider, profile, &url, start, end)
+    });
+    let (head, length) = ends.await?;
     if !head.partial {
         return Err(Failure::Delivery("stream ignores range requests".into()));
     }
@@ -325,6 +321,26 @@ async fn progressive(
     source.sample_rate = format.sample_rate;
     source.content_length = length;
     Ok(source)
+}
+
+/// Reads the start and the end, at once when the length is known.
+async fn both_ends<R: Future<Output = Result<Probe, Failure>>>(
+    known: Option<u64>,
+    read: impl Fn(u64, u64) -> R,
+) -> Result<(Probe, Option<u64>), Failure> {
+    let head = read(0, PROBE_BYTES - 1);
+    let tail = |length: u64| read(length - PROBE_BYTES, length - 1);
+    let long = |length: &u64| *length > PROBE_BYTES;
+    if let Some(length) = known.filter(long) {
+        let (head, _) = tokio::try_join!(head, tail(length))?;
+        return Ok((head, known));
+    }
+    let head = head.await?;
+    let length = known.or(head.total);
+    if let Some(length) = length.filter(long) {
+        tail(length).await?;
+    }
+    Ok((head, length))
 }
 
 struct Probe {
@@ -493,6 +509,46 @@ mod tests {
             throttling("https://r1.example.com/videoplayback?a=1&n=xyz").as_deref(),
             Some("xyz")
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn both_ends_are_read_at_once_when_the_length_is_known() {
+        let read = async |known, total, refused: Option<u64>| {
+            let began = Instant::now();
+            let asked = std::cell::RefCell::new(Vec::new());
+            let ends = both_ends(known, |start, end| {
+                asked.borrow_mut().push((start, end));
+                async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    if refused == Some(start) {
+                        return Err(Failure::Withheld("refused".into()));
+                    }
+                    Ok(Probe {
+                        partial: true,
+                        total,
+                        first_byte: 0,
+                    })
+                }
+            });
+            let length = ends.await.map(|(_, length)| length).ok();
+            (length, asked.into_inner(), began.elapsed().as_millis())
+        };
+        let size = PROBE_BYTES * 10;
+        let both = vec![(0, PROBE_BYTES - 1), (size - PROBE_BYTES, size - 1)];
+        assert_eq!(
+            read(Some(size), None, None).await,
+            (Some(Some(size)), both.clone(), 50)
+        );
+        // Only the first answer tells it here.
+        assert_eq!(
+            read(None, Some(size), None).await,
+            (Some(Some(size)), both.clone(), 100)
+        );
+        let small = vec![(0, PROBE_BYTES - 1)];
+        assert_eq!(read(Some(9), None, None).await, (Some(Some(9)), small, 50));
+        for end in [0, size - PROBE_BYTES] {
+            assert_eq!(read(Some(size), None, Some(end)).await.0, None);
+        }
     }
 
     #[tokio::test]
