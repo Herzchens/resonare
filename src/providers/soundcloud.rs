@@ -23,6 +23,9 @@ use crate::types::{
 const ID: ProviderId = ProviderId::SoundCloud;
 const API: &str = "https://api-v2.soundcloud.com";
 const HOME: &str = "https://soundcloud.com";
+/// SoundCloud says so when it no longer accepts an id, and only then is reading
+/// the homepage again worth the second or more it takes.
+const CLIENT_ID_TTL: u64 = 30 * 24 * 3600;
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0 Safari/537.36";
 const BULK: usize = 50;
 /// First path segments that are site pages rather than user names.
@@ -50,6 +53,7 @@ pub struct SoundCloud {
     http: Http,
     config: Arc<ResonareConfig>,
     api: String,
+    home: String,
     client_id: Bounded<(), String>,
     /// How to play the tracks that were described and not yet played.
     described: Bounded<String, Arc<Value>>,
@@ -61,9 +65,8 @@ impl SoundCloud {
             http: ctx.http.clone(),
             config: ctx.config.clone(),
             api: API.to_owned(),
-            // One that SoundCloud no longer accepts is replaced when it says so,
-            // so this only saves reading the homepage again for a lookup.
-            client_id: Bounded::new(CacheSettings::new(24 * 3600, 1), |_, v| v.len()),
+            home: HOME.to_owned(),
+            client_id: Bounded::new(CacheSettings::new(CLIENT_ID_TTL, 1), |_, v| v.len()),
             described: Bounded::new(CacheSettings::new(120, 32).within(256 << 10), |_, v| {
                 json_weight(v)
             }),
@@ -86,7 +89,7 @@ impl SoundCloud {
             .get_or_try((), async {
                 let request = self
                     .http
-                    .get(HOME)
+                    .get(&self.home)
                     .header(reqwest::header::USER_AGENT, USER_AGENT);
                 let html = self.http.text(ID, request).await?;
                 hydrated_client_id(&html)
@@ -442,6 +445,10 @@ fn parse_link(url: &Url) -> Option<Link> {
 
 #[async_trait]
 impl Provider for SoundCloud {
+    async fn warm_up(&self) -> Result<()> {
+        self.client_id().await.map(drop)
+    }
+
     fn trim(&self) {
         self.client_id.sweep();
         self.described.sweep();
@@ -683,45 +690,64 @@ mod tests {
         assert_eq!(link("https://on.soundcloud.com/AbC"), None);
     }
 
-    #[tokio::test]
-    async fn a_link_is_described_and_played_from_one_reply() {
+    const PAGE: &str = r#"<script>window.__sc_hydration = [{"hydratable":"apiClient","data":{"id":"abc123"}}];</script>"#;
+
+    /// A provider asking a stand-in for SoundCloud, and what was asked. The
+    /// stand-in refuses the first request with an id once `refused` is given.
+    fn stand_in(
+        id: Option<&str>,
+        refused: bool,
+    ) -> (SoundCloud, Arc<std::sync::Mutex<Vec<String>>>) {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let (asked, own) = (Arc::new(std::sync::Mutex::new(Vec::new())), base.clone());
         let seen = asked.clone();
         std::thread::spawn(move || {
+            let mut refused = refused;
             for mut socket in listener.incoming().flatten() {
                 let mut buffer = [0; 4096];
                 let read = socket.read(&mut buffer).unwrap_or(0);
                 let request = String::from_utf8_lossy(&buffer[..read]).to_string();
                 let path = request.split_whitespace().nth(1).unwrap_or_default();
                 let path = path.split('?').next().unwrap_or_default().to_owned();
-                let body = if path == "/stream" {
-                    json!({"url": "https://cdn.example/a.mp3"})
-                } else {
-                    json!({"kind": "track", "id": 7, "title": "t",
+                let mut status = "200 OK";
+                let body = match path.as_str() {
+                    "/" => PAGE.to_owned(),
+                    _ if std::mem::take(&mut refused) => {
+                        status = "401 Unauthorized";
+                        String::new()
+                    }
+                    "/stream" => json!({"url": "https://cdn.example/a.mp3"}).to_string(),
+                    _ => json!({"kind": "track", "id": 7, "title": "t",
                         "track_authorization": "a", "media": {"transcodings": [{
                             "url": format!("{own}/stream"), "snipped": false,
                             "preset": "mp3_1_0",
                             "format": {"protocol": "progressive", "mime_type": "audio/mpeg"}}]}})
-                }
-                .to_string();
+                    .to_string(),
+                };
                 seen.lock().unwrap().push(path);
                 let _ = write!(
                     socket,
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
             }
         });
         let mut config = ResonareConfig::default();
-        config.credentials.soundcloud_client_id = Some("id".into());
+        config.credentials.soundcloud_client_id = id.map(Into::into);
         let mut provider = SoundCloud::new(&ProviderContext {
             http: Http::new(Duration::from_secs(5), 2, 1 << 16, true).unwrap(),
             config: Arc::new(config),
         });
-        provider.api = base;
+        provider.api.clone_from(&base);
+        provider.home = base;
+        (provider, asked)
+    }
+
+    #[tokio::test]
+    async fn a_link_is_described_and_played_from_one_reply() {
+        let (provider, asked) = stand_in(Some("id"), false);
         let track = provider.track("artist/t").await.unwrap();
         provider.resolve_audio(&track).await.unwrap();
         assert_eq!(*asked.lock().unwrap(), ["/resolve", "/stream"]);
@@ -730,10 +756,30 @@ mod tests {
         assert_eq!(asked.lock().unwrap()[2..], ["/tracks/7", "/stream"]);
     }
 
+    #[tokio::test]
+    async fn the_client_id_is_there_before_the_first_lookup() {
+        let (provider, asked) = stand_in(None, false);
+        provider.warm_up().await.unwrap();
+        assert_eq!(*asked.lock().unwrap(), ["/"]);
+        provider.track("artist/t").await.unwrap();
+        assert_eq!(asked.lock().unwrap()[1..], ["/resolve"]);
+    }
+
+    #[tokio::test]
+    async fn the_client_id_is_kept_until_it_is_refused() {
+        let (provider, asked) = stand_in(None, true);
+        provider.warm_up().await.unwrap();
+        // Only here: a paused clock runs out while a reply is waited for.
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(20 * 24 * 3600)).await;
+        tokio::time::resume();
+        provider.track("artist/t").await.unwrap();
+        assert_eq!(*asked.lock().unwrap(), ["/", "/resolve", "/", "/resolve"]);
+    }
+
     #[test]
     fn extracts_client_id() {
-        let html = r#"<script>window.__sc_hydration = [{"hydratable":"apiClient","data":{"id":"abc123"}}];</script>"#;
-        assert_eq!(hydrated_client_id(html).as_deref(), Some("abc123"));
+        assert_eq!(hydrated_client_id(PAGE).as_deref(), Some("abc123"));
         assert_eq!(hydrated_client_id("<html></html>"), None);
     }
 

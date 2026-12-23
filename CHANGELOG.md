@@ -13,6 +13,7 @@ First release. For those who used the crate from Git:
 - `net::Http::fetch` downloads a link that came from a user.
 - The default configuration leaves out providers that are not built. It used to be refused unless all of them were.
 - `Resonare::trim`, `LyricsService::trim` and `Provider::trim` drop what has expired, for a host that has gone quiet. `Resonare::cache_stats` and `Resonare::invalidate_audio` are no longer `async`.
+- `Resonare::warm_up` fetches what the first lookup would wait for.
 - `Resonare::suspend` is replaced by `take_offline` and `bring_back`: a provider stays offline until the host has seen it work again, and `ProviderStatus::offline` says why and since when.
 - A query answered about as well by the same song from two performers returns `Resolution::Choices`, also when both recordings last as long.
 - One provider holds at most three quarters of `max_concurrent_requests`.
