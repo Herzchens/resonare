@@ -24,6 +24,11 @@ use crate::types::{Collection, EntityKind, MediaSource, ProviderId, TrackInfo};
 
 /// Providers queried together in the first search round.
 const SEARCH_FAN_OUT: usize = 3;
+/// How long the other providers may take once one has a good answer. Theirs
+/// tell namesakes and covers apart, and mostly come within half a second.
+const SEARCH_GRACE: Duration = Duration::from_millis(800);
+/// Score of an answer that is good enough to ask no further providers.
+const GOOD_SCORE: f64 = 0.75;
 const SEARCH_LIMIT: usize = 8;
 const FALLBACK_CANDIDATES: usize = 3;
 /// The whole fallback ends by then, losers included. It equals the longest a
@@ -619,6 +624,47 @@ impl Resonare {
         Ok(list)
     }
 
+    /// Results of `providers` by their place among them. Those that take much
+    /// longer than one that `is_good` are left out.
+    async fn search_each(
+        &self,
+        providers: &[Arc<dyn Provider>],
+        request: &SearchRequest,
+        is_good: impl Fn(&[SearchHit]) -> bool,
+    ) -> Vec<(usize, Result<Vec<SearchHit>>)> {
+        let mut running: FuturesUnordered<_> = providers
+            .iter()
+            .enumerate()
+            .map(|(place, provider)| {
+                let (this, provider, request) = (self.clone(), provider.clone(), request.clone());
+                async move { (place, this.search_one(&provider, &request).await) }
+            })
+            .collect();
+        let mut results = Vec::with_capacity(providers.len());
+        let mut grace = None;
+        loop {
+            let next = running.next();
+            let next = match grace {
+                None => next.await,
+                Some(end) => match tokio::time::timeout_at(end, next).await {
+                    Ok(next) => next,
+                    Err(_) => {
+                        // To its end, so that the breaker learns how it went.
+                        tokio::spawn(async move { while running.next().await.is_some() {} });
+                        break;
+                    }
+                },
+            };
+            let Some((place, result)) = next else { break };
+            if grace.is_none() && result.as_ref().is_ok_and(|hits| is_good(hits)) {
+                grace = Some(tokio::time::Instant::now() + SEARCH_GRACE);
+            }
+            results.push((place, result));
+        }
+        results.sort_by_key(|(place, _)| *place);
+        results
+    }
+
     async fn search_one(
         &self,
         provider: &Arc<dyn Provider>,
@@ -711,12 +757,21 @@ impl Resonare {
         };
         let providers = self.search_providers(options, EntityKind::Track)?;
 
+        let is_good = |hits: &[SearchHit]| {
+            let tracks = hits.iter().filter_map(|hit| match hit {
+                SearchHit::Track(track) => Some(track),
+                SearchHit::Collection(_) => None,
+            });
+            let tracks = tracks.enumerate();
+            let mut scores = tracks.filter_map(|(rank, t)| matching::score_query(&query, t, rank));
+            scores.any(|score| score >= GOOD_SCORE)
+        };
         let mut scored: Vec<(TrackInfo, f64)> = Vec::new();
         let mut others: Vec<(TrackInfo, f64)> = Vec::new();
         let mut first_error = None;
         for (round, batch) in providers.chunks(SEARCH_FAN_OUT).enumerate() {
-            let results = join_all(batch.iter().map(|p| self.search_one(p, &request))).await;
-            for (offset, result) in results.into_iter().enumerate() {
+            let results = self.search_each(batch, &request, |hits| !by_hand && is_good(hits));
+            for (offset, result) in results.await {
                 // Earlier configured providers win near ties.
                 let priority = round * SEARCH_FAN_OUT + offset;
                 match result {
@@ -735,7 +790,7 @@ impl Resonare {
                     Err(error) => first_error = first_error.or(Some(error)),
                 }
             }
-            if scored.iter().any(|(_, score)| *score >= 0.75) {
+            if scored.iter().any(|(_, score)| *score >= GOOD_SCORE) {
                 break;
             }
         }
