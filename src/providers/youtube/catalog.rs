@@ -333,6 +333,9 @@ pub(super) async fn collection(
         if let Some(alert) = parse::alert(&first) {
             return Err(Error::NotFound(format!("{provider}: {alert}")));
         }
+        if parse::is_empty(&first) {
+            return Err(Error::NotFound(format!("{provider}: an empty page")));
+        }
     }
     let header = parse::header(&first);
 
