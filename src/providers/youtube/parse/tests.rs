@@ -361,6 +361,15 @@ fn reports_error_alerts() {
     assert_eq!(alert(&json!({})), None);
 }
 
+/// What YouTube Music answers for a playlist that is private or not there.
+#[test]
+fn a_page_without_contents_shows_nothing() {
+    let value = json!({"responseContext": {}, "trackingParams": "x",
+        "microformat": {"microformatDataRenderer": {"noindex": true}}});
+    assert!(is_empty(&value));
+    assert!(!is_empty(&json!({"contents": {"unknownRenderer": {}}})));
+}
+
 #[test]
 fn parses_clocks_and_counts_without_overflow() {
     assert_eq!(parse_clock("0:07"), secs(7));

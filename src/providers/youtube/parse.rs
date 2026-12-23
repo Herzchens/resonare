@@ -781,6 +781,11 @@ pub(super) fn header(root: &Value) -> Header {
     out
 }
 
+/// Whether a page has nothing to show, not even something unknown.
+pub(super) fn is_empty(root: &Value) -> bool {
+    root.get("contents").is_none()
+}
+
 /// The text of an error alert such as "The playlist does not exist."
 pub(super) fn alert(root: &Value) -> Option<String> {
     root.get("alerts")?.as_array()?.iter().find_map(|entry| {
