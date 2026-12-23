@@ -8,7 +8,7 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/Herzchens/resonare"
 keywords = ["music", "audio", "youtube", "lyrics", "metadata"]
 categories = ["multimedia::audio", "api-bindings"]
-exclude = ["/.github", "/eval", "/examples/precision.rs", "/examples/recording_pairs.rs", "/deny.toml"]
+exclude = ["/.github", "/eval", "/deny.toml"]
 
 [package.metadata.docs.rs]
 all-features = true
