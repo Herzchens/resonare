@@ -317,6 +317,33 @@ fn scan(table: &[(&str, Version)], text: &str, into: &mut Vec<Version>) -> bool 
     into.len() > before
 }
 
+/// The years a title names, except those of a remaster. Two digits are one of
+/// the last century, as in "Live '92".
+fn years(title: &str) -> Vec<u16> {
+    let title = normalize(title);
+    let words = tokens(&title);
+    let remaster = |word: &&str| word.starts_with("remaster");
+    let mut years = Vec::new();
+    for (n, word) in words.iter().enumerate() {
+        let beside = &words[n.saturating_sub(2)..(n + 3).min(words.len())];
+        let year = match word.parse::<u16>() {
+            Ok(year @ 50..=99) if word.len() == 2 => 1900 + year,
+            Ok(year @ 1950..=2099) => year,
+            _ => continue,
+        };
+        if !beside.iter().any(remaster) {
+            years.push(year);
+        }
+    }
+    years
+}
+
+/// Whether each title names a year that the other does not.
+pub fn differ_in_year(a: &str, b: &str) -> bool {
+    let (a, b) = (years(a), years(b));
+    a.iter().any(|year| !b.contains(year)) && b.iter().any(|year| !a.contains(year))
+}
+
 /// The kind of copy a title sells the song as.
 pub fn sold_as(title: &str) -> Option<Version> {
     let title = normalize(title);
