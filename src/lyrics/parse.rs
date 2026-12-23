@@ -4,8 +4,7 @@
 
 use std::time::Duration;
 
-use yaml_rust2::parser::{Event, Parser};
-use yaml_rust2::scanner::TScalarStyle;
+use granit_parser::{Event, Parser, ScalarStyle, StrInput};
 
 use super::{Line, Word};
 
@@ -458,31 +457,31 @@ impl Node {
 /// Builds a bounded tree from YAML events. Aliases are refused so a document
 /// cannot expand beyond its own size.
 struct YamlReader<'a> {
-    parser: Parser<std::str::Chars<'a>>,
+    parser: Parser<'a, StrInput<'a>>,
     nodes: usize,
 }
 
-impl YamlReader<'_> {
-    fn next(&mut self) -> Result<Event, ParseError> {
-        self.parser
-            .next_token()
-            .map(|(event, _)| event)
-            .map_err(|_| ParseError::Malformed)
+impl<'a> YamlReader<'a> {
+    fn next(&mut self) -> Result<Event<'a>, ParseError> {
+        match self.parser.next_event() {
+            Some(Ok((event, _))) => Ok(event),
+            Some(Err(_)) | None => Err(ParseError::Malformed),
+        }
     }
 
-    fn node(&mut self, event: Event, depth: usize) -> Result<Node, ParseError> {
+    fn node(&mut self, event: Event<'a>, depth: usize) -> Result<Node, ParseError> {
         self.nodes += 1;
         if self.nodes > MAX_YAML_NODES || depth > MAX_YAML_DEPTH {
             return Err(ParseError::TooLarge);
         }
         match event {
             Event::Scalar(value, style, _, _) => Ok(
-                if style == TScalarStyle::Plain
-                    && matches!(value.as_str(), "" | "~" | "null" | "Null" | "NULL")
+                if style == ScalarStyle::Plain
+                    && matches!(&*value, "" | "~" | "null" | "Null" | "NULL")
                 {
                     Node::Null
                 } else {
-                    Node::Scalar(value)
+                    Node::Scalar(value.into_owned())
                 },
             ),
             Event::SequenceStart(..) => {
@@ -499,7 +498,7 @@ impl YamlReader<'_> {
                 loop {
                     let key = match self.next()? {
                         Event::MappingEnd => return Ok(Node::Map(entries)),
-                        Event::Scalar(key, ..) => key,
+                        Event::Scalar(key, ..) => key.into_owned(),
                         _ => return Err(ParseError::Malformed),
                     };
                     let event = self.next()?;
@@ -513,7 +512,7 @@ impl YamlReader<'_> {
     fn document(&mut self) -> Result<Node, ParseError> {
         loop {
             match self.next()? {
-                Event::StreamStart | Event::DocumentStart | Event::Nothing => {}
+                Event::StreamStart | Event::DocumentStart(..) => {}
                 event => return self.node(event, 0),
             }
         }
@@ -537,7 +536,10 @@ fn language_tag(value: &str) -> Option<String> {
 pub(crate) fn lyricsfile(input: &str) -> Result<Parsed, ParseError> {
     let input = check_input(input)?;
     let root = YamlReader {
-        parser: Parser::new(input.chars()),
+        parser: Parser::new_from_str_with_options(
+            input,
+            granit_parser::options! { emit_comments: false },
+        ),
         nodes: 0,
     }
     .document()?;
@@ -893,6 +895,17 @@ mod tests {
             let line = file(partial);
             assert_eq!((line.text.as_str(), line.words.len()), ("Oh hello", 0));
         }
+    }
+
+    #[test]
+    fn comments_are_not_part_of_the_lyrics() {
+        let parsed = lyricsfile(
+            "# made by hand\nmetadata: # about\n  language: en\nlines: # timed\n  # first\n  - text: Oh # hm\n    start_ms: 1\n  # last\n",
+        )
+        .unwrap();
+        assert_eq!(parsed.language.as_deref(), Some("en"));
+        assert_eq!(parsed.lines.len(), 1);
+        assert_eq!(parsed.lines[0].text, "Oh");
     }
 
     #[test]
