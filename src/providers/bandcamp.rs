@@ -10,6 +10,8 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 use url::Url;
 
+use crate::cache::Bounded;
+use crate::config::CacheSettings;
 use crate::error::{Error, Result};
 use crate::html::unescape;
 use crate::net::Http;
@@ -27,6 +29,9 @@ const RESERVED: &[&str] = &["www", "daily", "blog", "get", "help", "status", "m"
 
 pub struct Bandcamp {
     http: Http,
+    /// The streams of tracks that were described and not yet played: both are
+    /// on the same page.
+    described: Bounded<String, MediaSource>,
 }
 
 /// The `data-tralbum` attribute of a track or album page.
@@ -106,6 +111,9 @@ impl Bandcamp {
     pub fn new(ctx: &ProviderContext) -> Self {
         Self {
             http: ctx.http.clone(),
+            described: Bounded::new(CacheSettings::new(120, 32), |id, source| {
+                id.len() + source.url.len()
+            }),
         }
     }
 
@@ -118,6 +126,24 @@ impl Bandcamp {
         let page = attribute(&html, "data-tralbum")?
             .ok_or_else(|| Error::NotFound(format!("{ID}: not a release")))?;
         Ok((page, html))
+    }
+
+    fn describe(&self, id: &str, page: Page, html: &str) -> Result<TrackInfo> {
+        let item = page
+            .trackinfo
+            .first()
+            .filter(|_| id.contains("/track/"))
+            .ok_or_else(|| Error::NotFound(format!("{ID}: not a track")))?;
+        let mut track =
+            track_from(item, &page).ok_or_else(|| Error::NotFound(format!("{ID}: not a track")))?;
+        if let Ok(source) = stream(item) {
+            self.described.insert(track.id.clone(), source);
+        }
+        track.isrc = text(page.current.and_then(|c| c.isrc));
+        track.album = attribute::<Embed>(html, "data-embed")?
+            .and_then(|embed| embed.album_embed_data)
+            .and_then(|album| text(album.album_title));
+        Ok(track)
     }
 
     async fn discography(&self, id: &str, limit: usize) -> Result<Collection> {
@@ -387,6 +413,10 @@ fn hit(hit: Hit) -> Option<SearchHit> {
 
 #[async_trait]
 impl Provider for Bandcamp {
+    fn trim(&self) {
+        self.described.sweep();
+    }
+
     fn id(&self) -> ProviderId {
         ID
     }
@@ -431,17 +461,7 @@ impl Provider for Bandcamp {
 
     async fn track(&self, id: &str) -> Result<TrackInfo> {
         let (page, html) = self.page(id).await?;
-        let mut track = page
-            .trackinfo
-            .first()
-            .filter(|_| id.contains("/track/"))
-            .and_then(|item| track_from(item, &page))
-            .ok_or_else(|| Error::NotFound(format!("{ID}: not a track")))?;
-        track.isrc = text(page.current.and_then(|c| c.isrc));
-        track.album = attribute::<Embed>(&html, "data-embed")?
-            .and_then(|embed| embed.album_embed_data)
-            .and_then(|album| text(album.album_title));
-        Ok(track)
+        self.describe(id, page, &html)
     }
 
     async fn collection(&self, link: &Link, limit: usize) -> Result<Collection> {
@@ -453,6 +473,10 @@ impl Provider for Bandcamp {
     }
 
     async fn resolve_audio(&self, track: &TrackInfo) -> Result<MediaSource> {
+        // Used once: a second resolution means the first address failed.
+        if let Some(source) = self.described.take(&track.id) {
+            return Ok(source);
+        }
         let (page, _) = self.page(&track.id).await?;
         let item = page
             .trackinfo
@@ -471,6 +495,8 @@ impl Provider for Bandcamp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::ResonareConfig;
+    use std::sync::Arc;
 
     fn link(url: &str) -> Option<Link> {
         parse_link(&Url::parse(url).unwrap())
@@ -562,6 +588,25 @@ mod tests {
             Some("https://f4.bcbits.com/img/a0000000042_10.jpg")
         );
         assert_eq!((two.artists[0].as_str(), two.duration), ("Other", None));
+    }
+
+    #[tokio::test]
+    async fn a_track_is_described_and_played_from_one_page() {
+        // Nothing may be asked for: every request fails.
+        let provider = Bandcamp::new(&ProviderContext {
+            http: Http::new(Duration::from_nanos(1), 1, 1 << 16, false).unwrap(),
+            config: Arc::new(ResonareConfig::default()),
+        });
+        let html = html(
+            r#"{"url":"https://a.bandcamp.com/track/one","artist":"Band","trackinfo":[
+            {"title":"One","title_link":"/track/one","file":{"mp3-128":"https://t4.bcbits.com/s"}}]}"#,
+        );
+        let page: Page = attribute(&html, "data-tralbum").unwrap().unwrap();
+        let track = provider.describe("a/track/one", page, &html).unwrap();
+        let source = provider.resolve_audio(&track).await.unwrap();
+        assert_eq!(source.url, "https://t4.bcbits.com/s");
+        // Asked again, its address did not work: the page is read anew.
+        assert!(provider.resolve_audio(&track).await.is_err());
     }
 
     #[test]

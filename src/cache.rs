@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
-#[cfg(any(feature = "youtube", feature = "bilibili"))]
+#[cfg(any(feature = "youtube", feature = "bilibili", feature = "soundcloud"))]
 use serde_json::Value;
 
 use crate::config::CacheSettings;
@@ -185,6 +185,14 @@ where
         state.entries.insert(key, entry);
     }
 
+    /// Gives the value away, for one that is good for a single use.
+    #[cfg(any(feature = "youtube", feature = "soundcloud", feature = "bandcamp"))]
+    pub fn take(&self, key: &K) -> Option<V> {
+        let value = self.get(key);
+        self.invalidate(key);
+        value
+    }
+
     pub fn invalidate(&self, key: &K) {
         self.state().remove(key);
     }
@@ -277,7 +285,7 @@ impl<K: Hash + Eq, V> Drop for Asked<'_, K, V> {
 }
 
 /// Approximate heap footprint of parsed JSON.
-#[cfg(any(feature = "youtube", feature = "bilibili"))]
+#[cfg(any(feature = "youtube", feature = "bilibili", feature = "soundcloud"))]
 pub fn json_weight(value: &Value) -> usize {
     size_of::<Value>()
         + match value {

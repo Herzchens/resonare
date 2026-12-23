@@ -7,10 +7,10 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use serde_json::Value;
+use serde_json::{Value, json};
 use url::Url;
 
-use crate::cache::Bounded;
+use crate::cache::{Bounded, json_weight};
 use crate::config::{CacheSettings, ResonareConfig};
 use crate::error::{Error, Result};
 use crate::net::Http;
@@ -49,7 +49,10 @@ const RESERVED: &[&str] = &[
 pub struct SoundCloud {
     http: Http,
     config: Arc<ResonareConfig>,
+    api: String,
     client_id: Bounded<(), String>,
+    /// How to play the tracks that were described and not yet played.
+    described: Bounded<String, Arc<Value>>,
 }
 
 impl SoundCloud {
@@ -57,9 +60,13 @@ impl SoundCloud {
         Self {
             http: ctx.http.clone(),
             config: ctx.config.clone(),
+            api: API.to_owned(),
             // One that SoundCloud no longer accepts is replaced when it says so,
             // so this only saves reading the homepage again for a lookup.
             client_id: Bounded::new(CacheSettings::new(24 * 3600, 1), |_, v| v.len()),
+            described: Bounded::new(CacheSettings::new(120, 32).within(256 << 10), |_, v| {
+                json_weight(v)
+            }),
         }
     }
 
@@ -119,12 +126,13 @@ impl SoundCloud {
     /// Resolves a permalink path such as `artist/track`.
     async fn resolve(&self, path: &str) -> Result<Value> {
         let url = format!("{HOME}/{path}");
-        self.api(&format!("{API}/resolve"), &[("url", &url)]).await
+        self.api(&format!("{}/resolve", self.api), &[("url", &url)])
+            .await
     }
 
     async fn raw_track(&self, id: &str) -> Result<Value> {
         let value = if is_numeric(id) {
-            self.api(&format!("{API}/tracks/{id}"), &[]).await?
+            self.api(&format!("{}/tracks/{id}", self.api), &[]).await?
         } else {
             self.resolve(id).await?
         };
@@ -133,6 +141,56 @@ impl SoundCloud {
         } else {
             Err(Error::NotFound(format!("{ID}: not a track")))
         }
+    }
+
+    /// Keeps what playing `track` needs, so that it is not asked for again.
+    fn remember(&self, track: &Value) {
+        if let Some(id) = track["id"].as_u64() {
+            let needed = json!({
+                "policy": track["policy"],
+                "media": track["media"],
+                "track_authorization": track["track_authorization"],
+            });
+            self.described.insert(id.to_string(), Arc::new(needed));
+        }
+    }
+
+    async fn source(&self, track: &Value) -> Result<MediaSource> {
+        let candidates = playable(track)?;
+        let authorization = track["track_authorization"].as_str().unwrap_or("");
+        let mut last = Error::unavailable(ID, "no transcoding resolved");
+        for candidate in candidates.into_iter().take(3) {
+            // The client id is only ever sent to the API host.
+            if !is_api_url(&self.api, candidate.url) {
+                last = Error::parse(ID, "unexpected transcoding host");
+                continue;
+            }
+            let query: &[(&str, &str)] = &[("track_authorization", authorization)];
+            let stream = match self.api(candidate.url, query).await {
+                Ok(stream) => stream,
+                Err(error) => {
+                    last = error;
+                    continue;
+                }
+            };
+            let Some(url) = stream["url"].as_str() else {
+                last = Error::parse(ID, "stream response without url");
+                continue;
+            };
+            let mut source = MediaSource::progressive(ID, url);
+            source.delivery = candidate.delivery;
+            source.container = candidate.container;
+            source.codec = candidate.codec;
+            source.bitrate_bps = candidate.bitrate_bps;
+            source.expires_at = expiry(url);
+            source.headers = vec![
+                ("User-Agent".into(), USER_AGENT.into()),
+                ("Referer".into(), format!("{HOME}/")),
+                ("Origin".into(), HOME.into()),
+            ];
+            return Ok(source);
+        }
+        Err(last)
     }
 
     /// Expands the id-only stubs playlists return, preserving order.
@@ -145,7 +203,9 @@ impl SoundCloud {
         let mut full = std::collections::HashMap::new();
         for chunk in stubs.chunks(BULK) {
             let ids = chunk.join(",");
-            let value = self.api(&format!("{API}/tracks"), &[("ids", &ids)]).await?;
+            let value = self
+                .api(&format!("{}/tracks", self.api), &[("ids", &ids)])
+                .await?;
             for item in value.as_array().into_iter().flatten() {
                 if let Some(id) = item["id"].as_u64() {
                     full.insert(id, item.clone());
@@ -327,9 +387,12 @@ fn expiry(url: &str) -> Option<SystemTime> {
         .and_then(|secs| UNIX_EPOCH.checked_add(Duration::from_secs(secs)))
 }
 
-fn is_api_url(url: &str) -> bool {
-    Url::parse(url)
-        .is_ok_and(|u| u.scheme() == "https" && u.host_str() == Some("api-v2.soundcloud.com"))
+/// Whether `url` is on the host of `api`.
+fn is_api_url(api: &str, url: &str) -> bool {
+    match (Url::parse(api), Url::parse(url)) {
+        (Ok(api), Ok(url)) => api.origin() == url.origin(),
+        _ => false,
+    }
 }
 
 fn is_short_host(host: &str) -> bool {
@@ -381,6 +444,7 @@ fn parse_link(url: &Url) -> Option<Link> {
 impl Provider for SoundCloud {
     fn trim(&self) {
         self.client_id.sweep();
+        self.described.sweep();
     }
 
     fn id(&self) -> ProviderId {
@@ -426,7 +490,7 @@ impl Provider for SoundCloud {
         let limit = request.limit.clamp(1, BULK).to_string();
         let value = self
             .api(
-                &format!("{API}/search/{path}"),
+                &format!("{}/search/{path}", self.api),
                 &[("q", &request.query), ("limit", &limit)],
             )
             .await?;
@@ -449,6 +513,7 @@ impl Provider for SoundCloud {
 
     async fn track(&self, id: &str) -> Result<TrackInfo> {
         let value = self.raw_track(id).await?;
+        self.remember(&value);
         track_from(&value).ok_or_else(|| Error::parse(ID, "incomplete track"))
     }
 
@@ -459,7 +524,8 @@ impl Provider for SoundCloud {
             } else {
                 "playlists"
             };
-            self.api(&format!("{API}/{kind}/{}", link.id), &[]).await?
+            self.api(&format!("{}/{kind}/{}", self.api, link.id), &[])
+                .await?
         } else {
             self.resolve(&link.id).await?
         };
@@ -498,7 +564,7 @@ impl Provider for SoundCloud {
                 let count = limit.clamp(1, BULK).to_string();
                 let top = self
                     .api(
-                        &format!("{API}/users/{user}/toptracks"),
+                        &format!("{}/users/{user}/toptracks", self.api),
                         &[("limit", &count)],
                     )
                     .await?;
@@ -529,42 +595,13 @@ impl Provider for SoundCloud {
     }
 
     async fn resolve_audio(&self, track: &TrackInfo) -> Result<MediaSource> {
-        let value = self.raw_track(&track.id).await?;
-        let candidates = playable(&value)?;
-        let authorization = value["track_authorization"].as_str().unwrap_or("");
-        let mut last = Error::unavailable(ID, "no transcoding resolved");
-        for candidate in candidates.into_iter().take(3) {
-            // The client id is only ever sent to the API host.
-            if !is_api_url(candidate.url) {
-                last = Error::parse(ID, "unexpected transcoding host");
-                continue;
-            }
-            let query: &[(&str, &str)] = &[("track_authorization", authorization)];
-            let stream = match self.api(candidate.url, query).await {
-                Ok(stream) => stream,
-                Err(error) => {
-                    last = error;
-                    continue;
-                }
-            };
-            let Some(url) = stream["url"].as_str() else {
-                last = Error::parse(ID, "stream response without url");
-                continue;
-            };
-            let mut source = MediaSource::progressive(ID, url);
-            source.delivery = candidate.delivery;
-            source.container = candidate.container;
-            source.codec = candidate.codec;
-            source.bitrate_bps = candidate.bitrate_bps;
-            source.expires_at = expiry(url);
-            source.headers = vec![
-                ("User-Agent".into(), USER_AGENT.into()),
-                ("Referer".into(), format!("{HOME}/")),
-                ("Origin".into(), HOME.into()),
-            ];
+        // Used once: a second resolution means the first address failed.
+        if let Some(described) = self.described.take(&track.id)
+            && let Ok(source) = self.source(&described).await
+        {
             return Ok(source);
         }
-        Err(last)
+        self.source(&self.raw_track(&track.id).await?).await
     }
 
     async fn related(&self, seed: &TrackInfo, limit: usize) -> Result<Vec<TrackInfo>> {
@@ -575,7 +612,10 @@ impl Provider for SoundCloud {
         };
         let count = limit.clamp(1, BULK).to_string();
         let value = self
-            .api(&format!("{API}/tracks/{id}/related"), &[("limit", &count)])
+            .api(
+                &format!("{}/tracks/{id}/related", self.api),
+                &[("limit", &count)],
+            )
             .await?;
         Ok(value["collection"]
             .as_array()
@@ -589,7 +629,7 @@ impl Provider for SoundCloud {
 
     async fn health(&self) -> Result<()> {
         self.api(
-            &format!("{API}/search/tracks"),
+            &format!("{}/search/tracks", self.api),
             &[("q", "test"), ("limit", "1")],
         )
         .await
@@ -643,6 +683,53 @@ mod tests {
         assert_eq!(link("https://on.soundcloud.com/AbC"), None);
     }
 
+    #[tokio::test]
+    async fn a_link_is_described_and_played_from_one_reply() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (asked, own) = (Arc::new(std::sync::Mutex::new(Vec::new())), base.clone());
+        let seen = asked.clone();
+        std::thread::spawn(move || {
+            for mut socket in listener.incoming().flatten() {
+                let mut buffer = [0; 4096];
+                let read = socket.read(&mut buffer).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buffer[..read]).to_string();
+                let path = request.split_whitespace().nth(1).unwrap_or_default();
+                let path = path.split('?').next().unwrap_or_default().to_owned();
+                let body = if path == "/stream" {
+                    json!({"url": "https://cdn.example/a.mp3"})
+                } else {
+                    json!({"kind": "track", "id": 7, "title": "t",
+                        "track_authorization": "a", "media": {"transcodings": [{
+                            "url": format!("{own}/stream"), "snipped": false,
+                            "preset": "mp3_1_0",
+                            "format": {"protocol": "progressive", "mime_type": "audio/mpeg"}}]}})
+                }
+                .to_string();
+                seen.lock().unwrap().push(path);
+                let _ = write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        let mut config = ResonareConfig::default();
+        config.credentials.soundcloud_client_id = Some("id".into());
+        let mut provider = SoundCloud::new(&ProviderContext {
+            http: Http::new(Duration::from_secs(5), 2, 1 << 16, true).unwrap(),
+            config: Arc::new(config),
+        });
+        provider.api = base;
+        let track = provider.track("artist/t").await.unwrap();
+        provider.resolve_audio(&track).await.unwrap();
+        assert_eq!(*asked.lock().unwrap(), ["/resolve", "/stream"]);
+        // Asked again, its address did not work: nothing old is used.
+        provider.resolve_audio(&track).await.unwrap();
+        assert_eq!(asked.lock().unwrap()[2..], ["/tracks/7", "/stream"]);
+    }
+
     #[test]
     fn extracts_client_id() {
         let html = r#"<script>window.__sc_hydration = [{"hydratable":"apiClient","data":{"id":"abc123"}}];</script>"#;
@@ -692,7 +779,7 @@ mod tests {
         ] {
             assert!(matches!(playable(&track), Err(Error::AccessDenied { .. })));
         }
-        assert!(!is_api_url("https://evil.example/x"));
+        assert!(!is_api_url(API, "https://evil.example/x"));
         assert!(expiry("https://c/x?expires=100").is_some());
     }
 }

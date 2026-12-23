@@ -168,9 +168,7 @@ impl Shared {
     /// Used once: a second resolution means the first address failed. The
     /// reply to another visitor is dropped: that one has been replaced.
     pub fn take_reply(&self, id: &str, visitor: Option<&str>) -> Option<(Arc<Value>, Instant)> {
-        let key = id.to_owned();
-        let kept = self.replies.get(&key)?;
-        self.replies.invalidate(&key);
+        let kept = self.replies.take(&id.to_owned())?;
         (kept.visitor.as_deref() == visitor).then_some((kept.reply, kept.answered))
     }
 
