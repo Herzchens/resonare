@@ -677,3 +677,102 @@ fn performers_that_only_the_length_connects_cannot_be_told_apart() {
         &track("晴天", "Jay Chou", 269)
     ));
 }
+
+/// Karaoke labels sell the song without its vocals, or sung by someone else,
+/// under its own name and with the performer in the title.
+#[test]
+fn a_karaoke_label_does_not_have_the_recording_of_the_performer() {
+    let mut wanted = reference("Danza Kuduro", "Lucenzo", 196);
+    wanted.artists.push("Don Omar".into());
+    let by = |title, artist: &str, album: Option<&str>| {
+        let mut made = track(title, artist, 197);
+        made.album = album.map(str::to_owned);
+        made.official = true;
+        made
+    };
+    for copy in [
+        by(
+            "Danza Kuduro (By Don Omar) (feat. Lucenzo)",
+            "ZZang KARAOKE",
+            None,
+        ),
+        by(
+            "Danza Kuduro (Made Popular By Don Omar & Lucenzo) [Vocal Version]",
+            "Party Tyme",
+            None,
+        ),
+        by(
+            "Danza Kuduro (In the Style of Don Omar)",
+            "Some Singers",
+            None,
+        ),
+        by(
+            "Danza Kuduro (Originally Performed by Don Omar)",
+            "Some Singers",
+            None,
+        ),
+        by(
+            "Danza Kuduro (As Made Famous by Don Omar)",
+            "Some Singers",
+            None,
+        ),
+        by(
+            "Danza Kuduro (feat. Don Omar)",
+            "Latin Stars",
+            Some("Karaoke Latino, Vol. 3"),
+        ),
+        by(
+            "Danza Kuduro (feat. Don Omar)",
+            "Lucenzo",
+            Some("Danza Kuduro (Instrumental)"),
+        ),
+        by(
+            "Danza Kuduro (feat. Don Omar)",
+            "Lucenzo",
+            Some("Danza Kuduro - Instrumentals"),
+        ),
+    ] {
+        let found = verify(&wanted, &copy);
+        assert_eq!(found.verdict, Verdict::Different, "{copy:?}: {found:?}");
+        assert!(!Identity::new(&wanted).is_same(&Identity::new(&copy)));
+    }
+
+    // A release that comes with instrumentals still has the song itself, and an
+    // album may be called anything.
+    for (own, theirs) in [
+        (None, "Danza Kuduro (Deluxe Edition with Instrumentals)"),
+        (Some("Karaoke"), "Karaoke"),
+        (Some("Karaoke"), "Danza Kuduro"),
+    ] {
+        wanted.album = own.map(str::to_owned);
+        let release = by("Danza Kuduro (feat. Don Omar)", "Lucenzo", Some(theirs));
+        assert_eq!(verify(&wanted, &release).verdict, Verdict::Same, "{theirs}");
+    }
+
+    // Who asked for the one of the label gets it.
+    let label = by("Danza Kuduro (By Don Omar)", "ZZang KARAOKE", None);
+    let mut asked = label.clone();
+    asked.provider = ProviderId::Spotify;
+    assert_eq!(verify(&asked, &label).verdict, Verdict::Same);
+}
+
+#[test]
+fn a_search_finds_a_karaoke_label_only_when_asked_for_it() {
+    let label = track(
+        "Danza Kuduro (By Don Omar) (feat. Lucenzo)",
+        "ZZang KARAOKE",
+        199,
+    );
+    let score = |text| score_query(&Query::new(text, None, None), &label, 0);
+    assert_eq!(score("Don Omar Danza Kuduro"), None);
+    assert!(score("Danza Kuduro karaoke").is_some());
+    assert!(score("ZZang Karaoke Danza Kuduro").is_some());
+
+    let titled = "Danza Kuduro (Karaoke Version) [Originally Performed By Don Omar]";
+    for artist in ["Party Tyme Karaoke", "Party Tyme"] {
+        let named = track(titled, artist, 197);
+        let score = |text| score_query(&Query::new(text, None, None), &named, 0);
+        assert!(score("Danza Kuduro karaoke").is_some());
+        assert_eq!(score("Don Omar Danza Kuduro"), None);
+    }
+}
