@@ -70,6 +70,25 @@ pub(crate) fn parsed(track: &TrackInfo) -> ParsedTitle {
     p
 }
 
+/// What is known of a recording from who made it, from `album` and from how it
+/// is sold, when the versions its title names do not say it. Karaoke labels
+/// keep the name of the song and may only say who they are.
+fn implied_versions(track: &TrackInfo, named: &[Version], album: Option<&str>) -> Vec<Version> {
+    let mut makers = track.artists.iter().map(String::as_str).chain(album);
+    let mut implied = Vec::new();
+    if makers.any(title::names_karaoke) {
+        implied.push(Version::Karaoke);
+    }
+    if album.is_some_and(title::is_instrumental_album) {
+        implied.push(Version::Instrumental);
+    }
+    if named.is_empty() && implied.is_empty() {
+        implied.extend(title::sold_as(&track.title));
+    }
+    implied.retain(|version| !named.contains(version));
+    implied
+}
+
 /// Normalised artist names including bracketed aliases and channel suffixes.
 fn artist_names(track: &TrackInfo) -> Vec<String> {
     let mut out = Vec::new();
@@ -167,6 +186,8 @@ pub struct Identity {
     folded_title: String,
     /// The folded names of the title: their tokens, and without spaces.
     names: Vec<(Vec<String>, String)>,
+    /// See [`implied_versions`].
+    implied: Vec<Version>,
 }
 
 impl Identity {
@@ -192,6 +213,7 @@ impl Identity {
                     (words.collect(), compact(&name))
                 })
                 .collect(),
+            implied: implied_versions(&track, &title.versions, track.album.as_deref()),
             track,
             title,
             performers,
@@ -288,6 +310,12 @@ impl Identity {
 
         let (want, have) = (&self.title, &other.title);
         if want.versions != have.versions {
+            return Assessment::new(Different, 0.0, "version differs");
+        }
+        // Not the other way round: that the album asked for has the word in its
+        // name says nothing about a candidate that names no album.
+        let known = |v: &Version| want.versions.contains(v) || self.implied.contains(v);
+        if !other.implied.iter().all(known) {
             return Assessment::new(Different, 0.0, "version differs");
         }
         if want.language != have.language && (want.language.is_some() || have.language.is_some()) {
@@ -401,7 +429,9 @@ pub(crate) fn score_query(query: &Query, candidate: &TrackInfo, rank: usize) -> 
     if candidate.provider == ProviderId::Radio {
         return Some(0.95 - 0.02 * rank as f64);
     }
-    let have = parsed(candidate);
+    let mut have = parsed(candidate);
+    let implied = implied_versions(candidate, &have.versions, None);
+    have.versions.extend(implied);
     let wanted = query.wanted_versions(&have.core);
     if have.versions.contains(&Version::NotARecording) {
         return None;

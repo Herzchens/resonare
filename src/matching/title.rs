@@ -61,6 +61,7 @@ const SCOPED: &[(&str, Version)] = &[
     ("flip", Version::Remix),
     ("vip", Version::Remix),
     ("instrumental", Version::Instrumental),
+    ("instrumentals", Version::Instrumental),
     ("inst", Version::Instrumental),
     ("beat", Version::Instrumental),
     ("acoustic", Version::Acoustic),
@@ -127,6 +128,17 @@ const GLOBAL: &[(&str, Version)] = &[
     ("不插电", Version::Acoustic),
     ("アコースティック", Version::Acoustic),
     ("串烧", Version::Mashup),
+];
+
+/// How those who sell copies of a song put it, mostly besides a word above.
+const COPIES: &[(&str, Version)] = &[
+    ("made popular by", Version::Cover),
+    ("made famous by", Version::Cover),
+    ("in the style of", Version::Cover),
+    ("originally performed by", Version::Cover),
+    ("without vocals", Version::Instrumental),
+    ("no vocals", Version::Instrumental),
+    ("backing track", Version::Instrumental),
 ];
 
 /// Language renditions: a different vocal language is a different recording.
@@ -303,6 +315,36 @@ fn scan(table: &[(&str, Version)], text: &str, into: &mut Vec<Version>) -> bool 
             .map(|(_, v)| *v),
     );
     into.len() > before
+}
+
+/// The kind of copy a title sells the song as.
+pub fn sold_as(title: &str) -> Option<Version> {
+    let title = normalize(title);
+    let mut known = COPIES.iter();
+    known.find_map(|(words, version)| contains_phrase(&title, words).then_some(*version))
+}
+
+/// Whether `name`, that of a performer or an album, is one of karaoke.
+pub fn names_karaoke(name: &str) -> bool {
+    let name = normalize(name);
+    let words = GLOBAL.iter().filter(|(_, v)| *v == Version::Karaoke);
+    words
+        .into_iter()
+        .any(|(word, _)| contains_phrase(&name, word))
+}
+
+/// Whether a label of the album, set apart from its name, says that it has no
+/// vocals. One that says more, such as "with instrumentals", has the song too.
+pub fn is_instrumental_album(name: &str) -> bool {
+    let (outside, groups) = split_brackets(name);
+    let suffixes = outside.split(" - ").skip(1).map(str::to_owned);
+    let mut labels = groups.into_iter().map(|(_, label)| label).chain(suffixes);
+    labels.any(|label| {
+        matches!(
+            without_noise(&normalize(&label)).as_str(),
+            "instrumental" | "instrumentals"
+        )
+    })
 }
 
 fn without_noise(text: &str) -> String {
