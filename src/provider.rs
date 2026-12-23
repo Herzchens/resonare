@@ -187,6 +187,12 @@ pub trait Provider: Send + Sync {
     /// Performs a real, minimal capability check against the service.
     async fn health(&self) -> Result<()>;
 
+    /// Fetches what every lookup needs and is kept between them, such as an
+    /// anonymous identity. See [`Resonare::warm_up`](crate::Resonare::warm_up).
+    async fn warm_up(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// Drops what this provider keeps and can no longer use, such as expired
     /// tokens. See [`Resonare::trim`](crate::Resonare::trim).
     fn trim(&self) {}

@@ -86,6 +86,12 @@ macro_rules! youtube_provider {
 
         #[async_trait]
         impl Provider for $name {
+            async fn warm_up(&self) -> Result<()> {
+                // Lookups do without a visitor when there is none.
+                self.shared.visitor($id).await;
+                Ok(())
+            }
+
             fn trim(&self) {
                 self.shared.trim();
             }

@@ -1061,6 +1061,20 @@ impl Resonare {
         }
     }
 
+    /// Has every provider that is not offline fetch what each of its lookups
+    /// needs, so that the first one after a start does not wait for it. What
+    /// cannot be fetched now is fetched by the lookup that needs it.
+    pub async fn warm_up(&self) {
+        let ready = self.inner.providers.iter();
+        let ready = ready.filter(|provider| !self.is_offline(provider.id()));
+        join_all(ready.map(|provider| async move {
+            if let Err(error) = provider.warm_up().await {
+                tracing::debug!(provider = %provider.id(), %error, "cannot warm up");
+            }
+        }))
+        .await;
+    }
+
     /// Drops everything cached that has expired. An expired entry is never
     /// used, but otherwise stays in memory until it is asked for or its room is
     /// needed, so a host that has gone quiet calls this now and then.
