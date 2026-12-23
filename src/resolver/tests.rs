@@ -169,6 +169,35 @@ async fn metadata_only_track_falls_back_to_verified_recording_only() {
     assert!(excluded.is_err());
 }
 
+/// A length that differs is no proof of another recording, nor of the same.
+#[tokio::test]
+async fn recordings_that_may_be_the_same_are_offered_and_not_played() {
+    let lasting = |mut track: TrackInfo, seconds| {
+        track.duration = Some(Duration::from_secs(seconds));
+        track
+    };
+    let near = [("a", 212), ("b", 209), ("c", 214), ("d", 211)]
+        .map(|(id, seconds)| lasting(track(YouTube, id, "Song", "Artist"), seconds));
+    let youtube = Arc::new(Fake::new(YouTube, true, near.to_vec()));
+    let mut same = near[1].clone();
+    same.provider = ProviderId::YouTubeMusic;
+    let music = Arc::new(Fake::new(ProviderId::YouTubeMusic, true, vec![same]));
+    let spotify = Arc::new(Fake::new(Spotify, false, vec![]));
+    let r = resolver(vec![spotify, youtube.clone(), music]);
+    let wanted = lasting(track(Spotify, "s1", "Song", "Artist"), 200);
+
+    let exact = r.resolve_audio(&wanted, MatchMode::Exact, &[]).await;
+    let Err(Error::OnlySimilar { candidates }) = exact else {
+        panic!("{exact:?}");
+    };
+    let ids: Vec<&str> = candidates.iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(ids, ["b", "d", "a"]);
+    assert_eq!(youtube.audio_calls.load(Ordering::SeqCst), 0);
+
+    let best = r.resolve_audio(&wanted, MatchMode::Best, &[]).await;
+    assert!(best.unwrap().substituted);
+}
+
 /// Phones write the first letter of a message in upper case.
 #[tokio::test]
 async fn a_link_is_one_however_its_scheme_is_written() {

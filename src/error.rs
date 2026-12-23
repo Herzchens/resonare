@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use crate::types::ProviderId;
+use crate::types::{ProviderId, TrackInfo};
 
 /// The result of this crate.
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -79,6 +79,13 @@ pub enum Error {
     /// No other provider has a recording that was verified to be the same.
     #[error("no verified matching recording")]
     NoVerifiedMatch,
+    /// As [`NoVerifiedMatch`](Self::NoVerifiedMatch), but these recordings are
+    /// close: they may be the same, which is for a person to say.
+    #[error("no verified matching recording, {} similar", candidates.len())]
+    OnlySimilar {
+        /// The closest first.
+        candidates: Vec<TrackInfo>,
+    },
     /// The provider is not configured, or was not built.
     #[error("provider disabled or not configured: {0}")]
     Disabled(ProviderId),
@@ -135,7 +142,10 @@ impl Error {
     pub fn is_cacheable_negative(&self) -> bool {
         matches!(
             self,
-            Self::NotFound(_) | Self::AccessDenied { .. } | Self::NoVerifiedMatch
+            Self::NotFound(_)
+                | Self::AccessDenied { .. }
+                | Self::NoVerifiedMatch
+                | Self::OnlySimilar { .. }
         )
     }
 }

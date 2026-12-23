@@ -1,7 +1,7 @@
 //! The facade: input resolution, adaptive search, verified audio fallback,
 //! caching and provider health.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -31,6 +31,8 @@ const SEARCH_GRACE: Duration = Duration::from_millis(800);
 const GOOD_SCORE: f64 = 0.75;
 const SEARCH_LIMIT: usize = 8;
 const FALLBACK_CANDIDATES: usize = 3;
+/// How many recordings that may be the same are named.
+const SIMILAR: usize = 3;
 /// The whole fallback ends by then, losers included. It equals the longest a
 /// single YouTube stream check may take, so no lane is cut before one check.
 const FALLBACK_DEADLINE: Duration = Duration::from_secs(45);
@@ -223,6 +225,27 @@ fn stream_lifetime(source: &Arc<MediaSource>) -> Option<Duration> {
         at.duration_since(std::time::SystemTime::now())
             .unwrap_or_default()
     })
+}
+
+/// What one provider has for a track that cannot be played where it is from.
+enum Lane {
+    Plays(Box<AudioResolution>, Verdict),
+    /// Nothing that plays, but these may be the same, with their likeness.
+    Similar(Vec<(TrackInfo, f64)>),
+}
+
+/// The most alike first, and of those the ones that last about as long.
+fn closest(wanted: &TrackInfo, mut similar: Vec<(TrackInfo, f64)>) -> Vec<TrackInfo> {
+    let off = |track: &TrackInfo| match (wanted.duration, track.duration) {
+        (Some(a), Some(b)) => a.abs_diff(b),
+        _ => Duration::MAX,
+    };
+    similar.sort_by(|(a, x), (b, y)| y.total_cmp(x).then_with(|| off(a).cmp(&off(b))));
+    // YouTube and YouTube Music have the same videos.
+    let mut seen = HashSet::new();
+    let tracks = similar.into_iter().map(|(track, _)| track);
+    let tracks = tracks.filter(|track| seen.insert(track.id.clone()));
+    tracks.take(SIMILAR).collect()
 }
 
 impl Resonare {
@@ -996,20 +1019,21 @@ impl Resonare {
         let deadline = tokio::time::sleep(FALLBACK_DEADLINE);
         tokio::pin!(deadline);
         let mut uncertain: Option<(usize, AudioResolution)> = None;
+        let mut similar: Vec<(TrackInfo, f64)> = Vec::new();
         loop {
             tokio::select! {
                 lane = lanes.next() => match lane {
-                    Some((_, Some((found, Verdict::Same)))) => {
+                    Some((_, Lane::Plays(found, Verdict::Same))) => {
                         let known = Arc::new(found.track.clone());
                         self.inner.stand_ins.insert(key, known);
-                        return Ok(found);
+                        return Ok(*found);
                     }
-                    Some((rank, Some((found, _)))) => {
+                    Some((rank, Lane::Plays(found, _))) => {
                         if uncertain.as_ref().is_none_or(|(held, _)| rank < *held) {
-                            uncertain = Some((rank, found));
+                            uncertain = Some((rank, *found));
                         }
                     }
-                    Some((_, None)) => {}
+                    Some((_, Lane::Similar(tracks))) => similar.extend(tracks),
                     None => break,
                 },
                 () = &mut deadline => {
@@ -1024,13 +1048,17 @@ impl Resonare {
         }
         // Keep the informative cause when the original could have played.
         Err(match original {
-            Error::Unsupported(_) => Error::NoVerifiedMatch,
+            Error::Unsupported(_) if similar.is_empty() => Error::NoVerifiedMatch,
+            Error::Unsupported(_) => Error::OnlySimilar {
+                candidates: closest(track, similar),
+            },
             other => other,
         })
     }
 
-    /// One provider's part of a fallback: its verified candidates in order of
-    /// confidence, and the first of them that plays.
+    /// One provider's part of a fallback: the first of its candidates that
+    /// plays, in order of confidence. Only the best mode plays one that is not
+    /// verified; the others name it.
     async fn fallback_lane(
         &self,
         id: ProviderId,
@@ -1038,10 +1066,12 @@ impl Resonare {
         track: &TrackInfo,
         mode: MatchMode,
         request: &SearchRequest,
-    ) -> Option<(AudioResolution, Verdict)> {
-        let hits = self.search_one(provider, request).await.ok()?;
+    ) -> Lane {
+        let Ok(hits) = self.search_one(provider, request).await else {
+            return Lane::Similar(Vec::new());
+        };
         let wanted = Identity::new(track);
-        let mut candidates: Vec<(TrackInfo, matching::Assessment)> = hits
+        let (mut candidates, similar): (Vec<_>, Vec<_>) = hits
             .into_iter()
             .filter_map(SearchHit::into_track)
             .map(|c| {
@@ -1049,12 +1079,8 @@ impl Resonare {
                 let assessment = wanted.assess(&candidate);
                 (candidate.into_track(), assessment)
             })
-            .filter(|(_, a)| match a.verdict {
-                Verdict::Same => true,
-                Verdict::Uncertain => mode == MatchMode::Best,
-                Verdict::Different => false,
-            })
-            .collect();
+            .filter(|(_, a)| a.verdict != Verdict::Different)
+            .partition(|(_, a)| a.verdict == Verdict::Same || mode == MatchMode::Best);
         candidates.sort_by(|a, b| {
             let rank = |v: Verdict| u8::from(v != Verdict::Same);
             rank(a.1.verdict)
@@ -1070,14 +1096,14 @@ impl Resonare {
                         track: candidate,
                         substituted: true,
                     };
-                    return Some((found, assessment.verdict));
+                    return Lane::Plays(Box::new(found), assessment.verdict);
                 }
                 Err(error) => {
                     tracing::debug!(provider = id.key(), %error, "fallback candidate failed");
                 }
             }
         }
-        None
+        Lane::Similar(similar.into_iter().map(|(t, a)| (t, a.score)).collect())
     }
 
     /// Provider-native continuation of a seed track.
