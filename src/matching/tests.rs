@@ -776,3 +776,40 @@ fn a_search_finds_a_karaoke_label_only_when_asked_for_it() {
         assert_eq!(score("Don Omar Danza Kuduro"), None);
     }
 }
+
+/// Two concerts of a tour last about as long and are called about the same.
+#[test]
+fn concerts_of_different_years_are_different_recordings() {
+    let verdict = |a: &str, b: &str| {
+        let there = verify(&reference(a, "Artist", 250), &track(b, "Artist", 251)).verdict;
+        let back = verify(&reference(b, "Artist", 251), &track(a, "Artist", 250)).verdict;
+        assert_eq!(there, back, "{a} / {b}");
+        there
+    };
+    for (a, b) in [
+        (
+            "L'envie (Live \u{e0} Bercy / 1987)",
+            "L'envie (Live Officiel Bercy 90)",
+        ),
+        ("Song (Live 2012)", "Song (Live 2014)"),
+        ("Song (Live at Wembley, 1986)", "Song - Live '92"),
+        ("1979 (Live 2012)", "1979 (Live 2014)"),
+    ] {
+        assert_eq!(verdict(a, b), Verdict::Different, "{a} / {b}");
+    }
+    for (a, b) in [
+        ("Song (Live 1986)", "Song (Live '86)"),
+        ("Song (Live 1986)", "Song (Live)"),
+        (
+            "Song (Live at Wembley, 1986)",
+            "Song (Live at Wembley, 1986 / Remastered 2011)",
+        ),
+        ("Song (Live 1986)", "Song (Live) [Remastered 2011]"),
+        ("Song (Live 1986)", "Song (Live) [2011 Remaster]"),
+        ("99 Balloons (Live 2012)", "99 Balloons (Live)"),
+        // Only a concert has its year as part of what it is.
+        ("Song (1986)", "Song (2011)"),
+    ] {
+        assert_ne!(verdict(a, b), Verdict::Different, "{a} / {b}");
+    }
+}

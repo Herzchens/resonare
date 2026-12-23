@@ -318,6 +318,11 @@ impl Identity {
         if !other.implied.iter().all(known) {
             return Assessment::new(Different, 0.0, "version differs");
         }
+        if want.versions.contains(&Version::Live)
+            && title::differ_in_year(&reference.title, &candidate.title)
+        {
+            return Assessment::new(Different, 0.0, "year of the concert differs");
+        }
         if want.language != have.language && (want.language.is_some() || have.language.is_some()) {
             return Assessment::new(Different, 0.0, "language rendition differs");
         }
