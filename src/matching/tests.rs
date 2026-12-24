@@ -956,3 +956,19 @@ fn a_name_and_its_translation_are_each_the_name() {
         assert_ne!(found.verdict, Verdict::Same, "{title}: {found:?}");
     }
 }
+
+/// Uploads that name the song and its singer, and are of the same length.
+#[test]
+fn chinese_words_for_tours_and_singing_along_name_versions() {
+    let wanted = reference("人鱼之歌", "朵莉亚", 124);
+    for title in [
+        "【黄霄雲】真•朵莉亚 王者荣耀角色主题曲《人鱼之歌》 20250322 宇宙无敌号巡演第一站广州",
+        "朵莉亚《人鱼之歌》世界巡迴",
+        "朵莉亚《人鱼之歌》草莓音乐节",
+        "朵莉亚、王者荣耀~人鱼之歌『啦啦啦啦啦』【动态歌词纯享练唱版带拼音】",
+        "朵莉亚《人鱼之歌》KTV",
+    ] {
+        let found = verify(&wanted, &track(title, "Somebody", 124));
+        assert_eq!(found.verdict, Verdict::Different, "{title}: {found:?}");
+    }
+}
