@@ -247,6 +247,11 @@ const LEADS_ON: &[&str] = &[
     "we", "you", "they", "me", "us", "it",
 ];
 
+/// What tells pieces of one work apart, besides numbers.
+const PIECES: &[&str] = &[
+    "part", "pt", "vol", "volume", "act", "chapter", "episode", "ep", "take", "solo",
+];
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ParsedTitle {
     /// Normalised composition name without markers.
@@ -517,6 +522,34 @@ fn featured_artists(text: &str) -> Option<&str> {
         .find_map(|prefix| text.strip_prefix(prefix))
 }
 
+/// The two names in one that is followed by its translation, such as "晴天
+/// sunny day". Words that may as well tell versions apart are no name.
+fn translated(name: &str) -> Option<[&str; 2]> {
+    let is_wide = |word: &str| word.chars().all(is_cjk);
+    let wide_first = is_wide(name.split(' ').next()?);
+    let (at, _) = name.match_indices(' ').find(|(at, _)| {
+        let next = name[at + 1..].split(' ').next();
+        next.is_some_and(|word| is_wide(word) != wide_first)
+    })?;
+    let (first, second) = (&name[..at], &name[at + 1..]);
+    let (wide, narrow) = if wide_first {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    let names = wide.chars().filter(|c| is_cjk(*c)).count() > 1
+        && wide.split(' ').all(is_wide)
+        && !narrow.contains(is_cjk)
+        && narrow.contains(' ')
+        && !narrow.split(' ').any(|word| {
+            is_number(word)
+                || PIECES.contains(&word)
+                || FILLER.contains(&word)
+                || SCOPED.iter().any(|(scoped, _)| *scoped == word)
+        });
+    names.then_some([first, second])
+}
+
 pub fn parse(title: &str) -> ParsedTitle {
     parse_by(title, &[])
 }
@@ -634,6 +667,8 @@ pub fn parse_by(title: &str, performers: &[String]) -> ParsedTitle {
     if let ([name], [rest]) = (names.as_slice(), aliases.as_slice()) {
         parsed.whole = (!quotes_name).then(|| format!("{name} {rest}"));
     }
+    let both = names.iter().filter_map(|name| translated(name));
+    aliases.extend(both.flatten().map(str::to_owned));
     if names.len() > 1 {
         aliases.extend(names);
     }

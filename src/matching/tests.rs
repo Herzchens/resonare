@@ -922,3 +922,37 @@ fn small_words_and_brackets_do_not_part_a_song() {
         assert_ne!(between(a, b), Verdict::Same, "{a:?} / {b:?}");
     }
 }
+
+/// Two names of one song in two scripts mostly stand side by side.
+#[test]
+fn a_name_and_its_translation_are_each_the_name() {
+    let upload = track(
+        "人鱼之歌 Lullaby of the Sea  | 王者荣耀 Honor of Kings Original Game Soundtrack",
+        "Unisonar",
+        124,
+    );
+    for (title, artist) in [
+        ("人鱼之歌", "王者荣耀"),
+        ("人鱼之歌", "Honor of Kings"),
+        ("Lullaby of the Sea", "HONOR OF KINGS"),
+    ] {
+        let found = verify(&reference(title, artist, 124), &upload);
+        assert_eq!(found.verdict, Verdict::Same, "{title}: {found:?}");
+    }
+    let other = verify(&reference("天籁之歌", "王者荣耀", 124), &upload);
+    assert_eq!(other.verdict, Verdict::Different, "{other:?}");
+
+    // What follows is a label and no name.
+    for title in [
+        "晴天 Piano Solo",
+        "晴天 Demo Take",
+        "晴天 Part Two",
+        "晴天 Live Tour",
+    ] {
+        let found = verify(
+            &reference("晴天", "周杰伦", 269),
+            &track(title, "周杰伦", 269),
+        );
+        assert_ne!(found.verdict, Verdict::Same, "{title}: {found:?}");
+    }
+}
