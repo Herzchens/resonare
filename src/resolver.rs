@@ -1161,15 +1161,87 @@ impl Resonare {
         }
     }
 
-    /// Provider-native continuation of a seed track.
+    /// What a provider plays after `seed`: its own, or another that has the
+    /// song if its own knows no related ones.
     pub async fn related(&self, seed: &TrackInfo, limit: usize) -> Result<Vec<TrackInfo>> {
         let provider = self.provider(seed.provider)?;
-        if !provider.capabilities().related {
-            return Err(Error::Unsupported(format!("{} related", seed.provider)));
+        if provider.capabilities().related {
+            return self.related_to(provider, seed, limit).await;
         }
+        let known = self.elsewhere(seed).await?;
+        let provider = self.provider(known.provider)?;
+        self.related_to(provider, &known, limit).await
+    }
+
+    async fn related_to(
+        &self,
+        provider: &Arc<dyn Provider>,
+        seed: &TrackInfo,
+        limit: usize,
+    ) -> Result<Vec<TrackInfo>> {
         let result = provider.related(seed, limit).await;
         self.observe(seed.provider, Operation::Catalog, &result);
         result
+    }
+
+    /// `seed` at a provider that knows what is related to it. An uncertain
+    /// match will do: it plays nothing itself, and leads to much the same.
+    async fn elsewhere(&self, seed: &TrackInfo) -> Result<Arc<TrackInfo>> {
+        let knows = |id| {
+            self.is_available(id, Operation::Catalog)
+                && self.provider(id).is_ok_and(|p| p.capabilities().related)
+        };
+        let key = (seed.provider, seed.id.clone());
+        if let Some(known) = self.inner.stand_ins.get(&key)
+            && knows(known.provider)
+        {
+            return Ok(known);
+        }
+        let wanted = Identity::new(seed);
+        let mut fault = None;
+        // Nobody waits for this yet, so one provider at a time is asked.
+        for query in wordings(seed) {
+            let request = SearchRequest {
+                query,
+                kind: EntityKind::Track,
+                limit: FALLBACK_LIMIT,
+                language: seed.language.clone(),
+            };
+            let mut close = None;
+            for &id in &self.inner.config.audio_order {
+                let Ok(provider) = self.provider(id) else {
+                    continue;
+                };
+                if !provider.capabilities().search
+                    || !knows(id)
+                    || !self.is_available(id, Operation::Search)
+                {
+                    continue;
+                }
+                let hits = match self.search_one(provider, &request).await {
+                    Ok(hits) => hits,
+                    Err(error) => {
+                        tracing::debug!(provider = id.key(), %error, "cannot look for a seed");
+                        fault = Some(error);
+                        continue;
+                    }
+                };
+                for track in hits.into_iter().filter_map(SearchHit::into_track) {
+                    let candidate = Identity::of(track);
+                    match wanted.assess(&candidate).verdict {
+                        Verdict::Same => return Ok(Arc::new(candidate.into_track())),
+                        Verdict::Uncertain if close.is_none() => {
+                            close = Some(candidate.into_track());
+                        }
+                        Verdict::Uncertain | Verdict::Different => {}
+                    }
+                }
+            }
+            if let Some(close) = close {
+                return Ok(Arc::new(close));
+            }
+        }
+        Err(fault.unwrap_or(Error::NoVerifiedMatch))
     }
 
     /// Requests sent and cache work done since the resolver was built.

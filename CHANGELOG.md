@@ -15,6 +15,7 @@ First release. For those who used the crate from Git:
 - `Resonare::trim`, `LyricsService::trim` and `Provider::trim` drop what has expired, for a host that has gone quiet. `Resonare::cache_stats` and `Resonare::invalidate_audio` are no longer `async`.
 - `Resonare::warm_up` fetches what the first lookup would wait for.
 - `Error::OnlySimilar` names up to three recordings that may be the one asked for when none is verified to be. It used to be `NoVerifiedMatch`. Both now mean that every provider answered: otherwise `complete` is false, or the failure itself is returned.
+- `Resonare::related` works for a track of any provider. For one that knows no related tracks, such as Spotify, it starts from the same recording at another.
 - `Resonare::suspend` is replaced by `take_offline` and `bring_back`: a provider stays offline until the host has seen it work again, and `ProviderStatus::offline` says why and since when.
 - A query answered about as well by the same song from two performers returns `Resolution::Choices`, also when both recordings last as long.
 - One provider holds at most three quarters of `max_concurrent_requests`.
