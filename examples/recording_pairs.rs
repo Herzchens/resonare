@@ -57,14 +57,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             title,
             artists,
             ms,
-            _,
+            source,
         ] = f[..]
         else {
             return Err(format!("bad line: {line}").into());
         };
         let mut reference = track(ProviderId::Deezer, ref_title, ref_artists, ref_ms)?;
         reference.isrc = Some(isrc.to_owned());
-        let candidate = track(ProviderId::YouTube, title, artists, ms)?;
+        let mut candidate = track(ProviderId::YouTube, title, artists, ms)?;
+        // From the catalog of a service, whose credits say who performs.
+        candidate.official = source.starts_with("deezer");
         let assessment = verify(&reference, &candidate);
         let right = match expected {
             "same" => assessment.verdict == Verdict::Same,
