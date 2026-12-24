@@ -71,7 +71,7 @@ sha1 = { version = "0.11", optional = true }
 md-5 = { version = "0.11", optional = true }
 rquickjs = { version = "0.15", optional = true }
 base64 = { version = "0.23", default-features = false, features = ["std"], optional = true }
-granit-parser = { version = "2.2", default-features = false, features = ["std"], optional = true }
+granit-parser = { version = "3.1", default-features = false, features = ["std"], optional = true }
 
 # Graviola is the preferred TLS provider where the CPU has its required
 # features; aws-lc-rs stays as the fallback.
@@ -81,7 +81,7 @@ rustls-graviola = "0.4.6"
 
 [dev-dependencies]
 # Turned on as an application may do, which must not change how lyrics are read.
-granit-parser = { version = "2.2", default-features = false, features = ["comments"] }
+granit-parser = { version = "3.1", default-features = false, features = ["comments"] }
 tokio = { version = "1.54", features = ["full", "test-util"] }
 
 [lints.rust]
