@@ -12,9 +12,18 @@ pub fn is_cjk(c: char) -> bool {
 
 /// NFKC, lower case, punctuation replaced by single spaces.
 pub fn normalize(input: &str) -> String {
+    // Composing characters is slow, and these have none to compose.
+    if input.is_ascii() {
+        return spaced(input, input.chars().map(|c| c.to_ascii_lowercase()));
+    }
+    let chars = input.nfkc().flat_map(char::to_lowercase);
+    spaced(input, chars).nfc().collect()
+}
+
+fn spaced(input: &str, chars: impl Iterator<Item = char>) -> String {
     let mut out = String::with_capacity(input.len());
     let mut gap = false;
-    for c in input.nfkc().flat_map(char::to_lowercase) {
+    for c in chars {
         // Apostrophes join words ("don't" == "dont").
         if matches!(c, '\'' | '’' | '‘' | '`') {
             continue;
@@ -29,14 +38,26 @@ pub fn normalize(input: &str) -> String {
             gap = true;
         }
     }
-    out.nfc().collect()
+    out
 }
 
 /// Removes diacritics from Latin letters only, so Vietnamese or Spanish typed
 /// without accents still compares, while kana voicing marks are preserved.
 pub fn fold(input: &str) -> String {
+    if input.is_ascii() {
+        return input.to_owned();
+    }
     let mut latin_base = false;
-    input
+    let letters = input.chars().flat_map(|c| {
+        let (first, second) = match c {
+            'œ' => ('o', Some('e')),
+            'æ' => ('a', Some('e')),
+            'ß' => ('s', Some('s')),
+            other => (other, None),
+        };
+        std::iter::once(first).chain(second)
+    });
+    letters
         .nfd()
         .filter_map(|c| {
             if is_combining_mark(c) {
@@ -98,6 +119,59 @@ pub fn find_phrase(haystack: &str, needle: &str) -> Option<usize> {
         boundary(haystack[..*at].chars().next_back())
             && boundary(haystack[at + needle.len()..].chars().next())
     })
+}
+
+/// A normalised text in which many phrases are looked for. Knowing how its words
+/// begin rules out nearly all of them without a search.
+pub struct Phrases<'a> {
+    text: &'a str,
+    /// Bits for the first two bytes of every word.
+    starts: [u64; 4],
+}
+
+impl<'a> Phrases<'a> {
+    pub fn new(text: &'a str) -> Self {
+        let mut starts = [0; 4];
+        if text.is_ascii() {
+            let words = text.match_indices(' ').map(|(at, _)| at + 1);
+            // With the space after a word of one letter: "a cappella".
+            for at in std::iter::once(0).chain(words) {
+                if let Some((slot, bit)) = Self::start(&text[at..]) {
+                    starts[slot] |= bit;
+                }
+            }
+        }
+        Self { text, starts }
+    }
+
+    fn start(text: &str) -> Option<(usize, u64)> {
+        let [first, second, ..] = text.as_bytes() else {
+            return None;
+        };
+        let at = first.wrapping_mul(31).wrapping_add(*second);
+        Some((usize::from(at >> 6), 1 << (at & 63)))
+    }
+
+    /// See [`contains_phrase`].
+    pub fn contain(&self, phrase: &str) -> bool {
+        self.may_contain(phrase) && contains_phrase(self.text, phrase)
+    }
+
+    /// See [`find_phrase`].
+    pub fn find(&self, phrase: &str) -> Option<usize> {
+        self.may_contain(phrase)
+            .then(|| find_phrase(self.text, phrase))?
+    }
+
+    /// Whether a search is worth it, also after parts of the text are blanked.
+    pub fn may_contain(&self, phrase: &str) -> bool {
+        if !self.text.is_ascii() {
+            return true;
+        }
+        phrase.is_ascii()
+            && phrase.len() <= self.text.len()
+            && Self::start(phrase).is_none_or(|(slot, bit)| self.starts[slot] & bit != 0)
+    }
 }
 
 /// Similarity of two normalised strings in `0.0..=1.0`, whichever is first.
@@ -167,6 +241,32 @@ mod tests {
         assert!(contains_phrase("song live at wembley", "live"));
         assert!(!contains_phrase("oliver", "live"));
         assert!(contains_phrase("晴天现场版", "现场"));
+    }
+
+    #[test]
+    fn many_phrases_are_found_as_one_is() {
+        let texts = [
+            "song live at wembley",
+            "oliver",
+            "a b",
+            "晴天现场版 live",
+            "x",
+            "",
+        ];
+        let phrases = [
+            "live", "live at", "at", "a", "b", "a b", "b a", "x", "现场", "ember", "wembley", "li",
+        ];
+        for text in texts {
+            let many = Phrases::new(text);
+            for phrase in phrases {
+                assert_eq!(
+                    many.find(phrase),
+                    find_phrase(text, phrase),
+                    "{text} / {phrase}"
+                );
+                assert_eq!(many.contain(phrase), contains_phrase(text, phrase));
+            }
+        }
     }
 
     #[test]

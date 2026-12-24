@@ -972,3 +972,124 @@ fn chinese_words_for_tours_and_singing_along_name_versions() {
         assert_eq!(found.verdict, Verdict::Different, "{title}: {found:?}");
     }
 }
+
+fn judged(want: (&str, &str, u64), have: (&str, &str, u64)) -> Verdict {
+    let found = verify(
+        &reference(want.0, want.1, want.2),
+        &track(have.0, have.1, have.2),
+    );
+    found.verdict
+}
+
+#[test]
+fn the_length_says_whether_a_cut_is_the_same() {
+    let whole = ("Mylo Song", "Mylo", 200);
+    for title in ["Mylo Song (Radio Edit)", "Mylo Song (Extended Version)"] {
+        assert_eq!(judged(whole, (title, "Mylo", 201)), Verdict::Same);
+        assert_ne!(judged(whole, (title, "Mylo", 212)), Verdict::Same);
+    }
+    // Somebody made this one.
+    let edited = ("Mylo Song (Martin Roth Edit)", "Mylo", 200);
+    assert_ne!(judged(whole, edited), Verdict::Same);
+}
+
+#[test]
+fn remixes_and_guests_and_concerts_of_others_are_others() {
+    for (a, b) in [
+        ("Song (KAIZ Remix)", "Song (Diplo Remix)"),
+        ("Song (feat. Ada)", "Song (feat. Bea)"),
+        ("Song (Live at Wembley)", "Song (Live in Buenos Aires)"),
+        ("Song", "Song (Alternate Take)"),
+        ("Song", "Song (ZDF Starparade 1977)"),
+        ("Song", "Song (The Village Sessions)"),
+        ("Song", "Song (Big Band)"),
+        ("Song", "Song (Originally by Queen)"),
+        ("宿命剑", "宿命剑 (Dj慢摇版)"),
+    ] {
+        let found = judged((a, "Performer", 200), (b, "Performer", 200));
+        assert_ne!(found, Verdict::Same, "{a} / {b}");
+    }
+    for (a, b) in [
+        ("Song (KAIZ Remix)", "Song (Kaiz Remix)"),
+        ("Song (feat. Ada)", "Song (ft. Ada Lee)"),
+        ("Song (Live at Wembley)", "Song (Live from Wembley Stadium)"),
+        ("Song (Remastered 2011)", "Song"),
+    ] {
+        let found = judged((a, "Performer", 200), (b, "Performer", 200));
+        assert_eq!(found, Verdict::Same, "{a} / {b}");
+    }
+}
+
+#[test]
+fn a_performer_named_only_in_brackets_is_covered() {
+    let wanted = ("Snowman", "Sia", 165);
+    assert_ne!(
+        judged(wanted, ("Snowman (Sia)", "Somebody", 165)),
+        Verdict::Same
+    );
+    let uploaded = ("Sia - Snowman (Lyrics)", "7clouds", 165);
+    assert_eq!(judged(wanted, uploaded), Verdict::Same);
+}
+
+#[test]
+fn the_original_named_behind_a_translation_is_not_it() {
+    let wanted = ("Whenever, Wherever", "Shakira", 196);
+    let sung_in_spanish = ("Suerte (Whenever, Wherever)", "Shakira", 194);
+    assert_ne!(judged(wanted, sung_in_spanish), Verdict::Same);
+}
+
+#[test]
+fn a_name_is_known_in_another_script() {
+    for (want, have) in [
+        (("Orange", "Spyair", 250), ("オレンジ", "SPYAIR", 250)),
+        (
+            ("Oddloop", "Frederic", 250),
+            ("オドループ", "フレデリック", 250),
+        ),
+        (("This Love", "DAVICHI", 230), ("This Love", "다비치", 230)),
+    ] {
+        assert_eq!(judged(want, have), Verdict::Same, "{want:?} / {have:?}");
+    }
+    // Nothing tells a translation from another song of the performer.
+    let translated = judged(
+        ("Kiss the Villain", "40mP", 200),
+        ("悪役にキスシーンを", "40mP", 200),
+    );
+    assert_eq!(translated, Verdict::Uncertain);
+    let longer = judged(("Orange", "Spyair", 250), ("オレンジ", "SPYAIR", 262));
+    assert_ne!(longer, Verdict::Same);
+}
+
+#[test]
+fn a_performer_may_go_by_a_part_of_the_name() {
+    for (name, short) in [
+        ("Daryl Hall & John Oates", "Hall & Oates"),
+        ("Lipps Inc.", "Lipps, Inc."),
+        ("Coeur de pirate", "Cœur de pirate"),
+    ] {
+        let found = judged(("Out of Touch", name, 250), ("Out of Touch", short, 251));
+        assert_eq!(found, Verdict::Same, "{name} / {short}");
+    }
+}
+
+/// Songs of Brazil that are only sold live are called so in some catalogs.
+#[test]
+fn a_song_that_is_only_sold_live_is_found_without_the_word() {
+    let sold = ("Erro Gostoso (Ao Vivo)", "Simone Mendes", 170);
+    let plain = ("Erro Gostoso", "Simone Mendes", 170);
+    assert_eq!(judged(sold, plain), Verdict::Same);
+    assert_eq!(judged(plain, sold), Verdict::Different);
+    let longer = ("Erro Gostoso", "Simone Mendes", 185);
+    assert_eq!(judged(sold, longer), Verdict::Different);
+}
+
+#[test]
+fn a_query_prefers_the_song_to_a_medley_and_an_occasion() {
+    let query = Query::new("Boney M Ma Baker", None, None);
+    let score = |title: &str, rank| score_query(&query, &track(title, "Boney M.", 274), rank);
+    let plain = score("Ma Baker", 1).unwrap();
+    for title in ["Ma Baker / Rasputin", "Ma Baker (ZDF Starparade 1977)"] {
+        let other = score(title, 0).unwrap();
+        assert!(plain > other, "{title}: {plain} / {other}");
+    }
+}
