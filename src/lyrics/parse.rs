@@ -475,8 +475,8 @@ impl<'a> YamlReader<'a> {
             return Err(ParseError::TooLarge);
         }
         match event {
-            Event::Scalar(value, style, _, _) => Ok(
-                if style == ScalarStyle::Plain
+            Event::Scalar { value, style, .. } => Ok(
+                if matches!(style, ScalarStyle::Plain { .. })
                     && matches!(&*value, "" | "~" | "null" | "Null" | "NULL")
                 {
                     Node::Null
@@ -484,21 +484,21 @@ impl<'a> YamlReader<'a> {
                     Node::Scalar(value.into_owned())
                 },
             ),
-            Event::SequenceStart(..) => {
+            Event::SequenceStart { .. } => {
                 let mut items = Vec::new();
                 loop {
                     match self.next()? {
-                        Event::SequenceEnd => return Ok(Node::Seq(items)),
+                        Event::SequenceEnd { .. } => return Ok(Node::Seq(items)),
                         event => items.push(self.node(event, depth + 1)?),
                     }
                 }
             }
-            Event::MappingStart(..) => {
+            Event::MappingStart { .. } => {
                 let mut entries = Vec::new();
                 loop {
                     let key = match self.next()? {
-                        Event::MappingEnd => return Ok(Node::Map(entries)),
-                        Event::Scalar(key, ..) => key.into_owned(),
+                        Event::MappingEnd { .. } => return Ok(Node::Map(entries)),
+                        Event::Scalar { value, .. } => value.into_owned(),
                         _ => return Err(ParseError::Malformed),
                     };
                     let event = self.next()?;
@@ -512,7 +512,7 @@ impl<'a> YamlReader<'a> {
     fn document(&mut self) -> Result<Node, ParseError> {
         loop {
             match self.next()? {
-                Event::StreamStart | Event::DocumentStart(..) => {}
+                Event::StreamStart { .. } | Event::DocumentStart { .. } => {}
                 event => return self.node(event, 0),
             }
         }
