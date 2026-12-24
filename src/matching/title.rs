@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::text::{contains_phrase, find_phrase, is_cjk, normalize, tokens};
+use super::text::{Phrases, find_phrase, is_cjk, normalize, tokens};
 
 /// A performance or rendition that makes a recording distinct.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -25,11 +25,21 @@ pub enum Version {
     Mashup,
     Piano,
     Orchestral,
+    /// Voices without the music.
+    Acapella,
+    /// Recorded anew by the same performer.
+    Rerecorded,
+    Reprise,
     /// Teasers, reactions, tutorials: never the recording itself.
     NotARecording,
 }
 
 impl Version {
+    /// Whether somebody made it of the recording, who may be named.
+    fn is_made(&self) -> bool {
+        matches!(self, Self::Remix | Self::Edit | Self::Extended)
+    }
+
     pub fn parse(s: &str) -> Option<Self> {
         Some(match s.trim().to_ascii_lowercase().as_str() {
             "cover" => Self::Cover,
@@ -74,6 +84,22 @@ const SCOPED: &[(&str, Version)] = &[
     ("piano", Version::Piano),
     ("orchestral", Version::Orchestral),
     ("orchestra", Version::Orchestral),
+    ("big band", Version::Orchestral),
+    ("symphonic", Version::Orchestral),
+    ("string quartet", Version::Orchestral),
+    ("instrumentale", Version::Instrumental),
+    ("strumentale", Version::Instrumental),
+    ("performance track", Version::Karaoke),
+    ("8d", Version::EightD),
+    ("mixed", Version::Remix),
+    ("tour", Version::Live),
+    ("dub", Version::Remix),
+    ("unplugged", Version::Live),
+    ("playback", Version::Karaoke),
+    ("reprise", Version::Reprise),
+    ("rehearsal", Version::Demo),
+    ("outtake", Version::Demo),
+    ("tribute", Version::Cover),
     ("preview", Version::NotARecording),
     ("trailer", Version::NotARecording),
 ];
@@ -87,6 +113,10 @@ const GLOBAL: &[(&str, Version)] = &[
     ("spedup", Version::SpedUp),
     ("slowed", Version::Slowed),
     ("karaoke", Version::Karaoke),
+    ("karaoké", Version::Karaoke),
+    ("sing along", Version::Karaoke),
+    ("sing a long", Version::Karaoke),
+    ("singalong", Version::Karaoke),
     ("instrumental", Version::Instrumental),
     ("off vocal", Version::Instrumental),
     ("nhạc không lời", Version::Instrumental),
@@ -100,6 +130,27 @@ const GLOBAL: &[(&str, Version)] = &[
     ("live at", Version::Live),
     ("live in", Version::Live),
     ("live from", Version::Live),
+    ("ao vivo", Version::Live),
+    ("en vivo", Version::Live),
+    ("dal vivo", Version::Live),
+    ("en directo", Version::Live),
+    ("en concert", Version::Live),
+    ("acústico", Version::Acoustic),
+    ("acústica", Version::Acoustic),
+    ("acustico", Version::Acoustic),
+    ("acustica", Version::Acoustic),
+    ("acoustique", Version::Acoustic),
+    ("a cappella", Version::Acapella),
+    ("a capella", Version::Acapella),
+    ("acappella", Version::Acapella),
+    ("acapella", Version::Acapella),
+    ("re recorded", Version::Rerecorded),
+    ("rerecorded", Version::Rerecorded),
+    ("re recording", Version::Rerecorded),
+    ("8 bit", Version::Cover),
+    ("16 bit", Version::Cover),
+    ("chiptune", Version::Cover),
+    ("music box", Version::Cover),
     ("cover by", Version::Cover),
     ("piano cover", Version::Cover),
     ("teaser", Version::NotARecording),
@@ -122,6 +173,10 @@ const GLOBAL: &[(&str, Version)] = &[
     ("ライブ", Version::Live),
     ("라이브", Version::Live),
     ("混音", Version::Remix),
+    ("dj版", Version::Remix),
+    ("dj 版", Version::Remix),
+    ("钢琴版", Version::Piano),
+    ("鋼琴版", Version::Piano),
     ("リミックス", Version::Remix),
     ("伴奏", Version::Instrumental),
     ("纯音乐", Version::Instrumental),
@@ -138,12 +193,26 @@ const GLOBAL: &[(&str, Version)] = &[
     ("串烧", Version::Mashup),
 ];
 
+const MONTHS: &[&str] = &[
+    "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+];
+
+const SOLD_LIVE: &[&str] = &["ao vivo", "en vivo"];
+
 /// How those who sell copies of a song put it, mostly besides a word above.
 const COPIES: &[(&str, Version)] = &[
     ("made popular by", Version::Cover),
     ("made famous by", Version::Cover),
     ("in the style of", Version::Cover),
     ("originally performed by", Version::Cover),
+    ("originally by", Version::Cover),
+    ("as performed by", Version::Cover),
+    ("performed by", Version::Cover),
+    ("tribute to", Version::Cover),
+    ("rendu célèbre par", Version::Cover),
+    ("原曲歌手", Version::Cover),
+    ("popularizado por", Version::Cover),
+    ("al estilo de", Version::Cover),
     ("without vocals", Version::Instrumental),
     ("no vocals", Version::Instrumental),
     ("backing track", Version::Instrumental),
@@ -246,6 +315,7 @@ const FILLER: &[&str] = &[
     "film",
     "soundtrack",
     "ost",
+    "inch",
 ];
 
 /// After one of these, a word that could be a label belongs to a phrase: "Run
@@ -273,6 +343,15 @@ pub struct ParsedTitle {
     /// What a version that is none of [`Version`] is called: "taylors" of
     /// "Taylor's Version".
     pub edition: Option<String>,
+    /// Who made the remix, where the label says it.
+    pub remixer: Option<String>,
+    /// Where a concert was, where the label says it.
+    pub place: Option<String>,
+    /// Live, in the words with which songs of Brazil and of Latin America are
+    /// sold that have no other recording. Other catalogs leave them out.
+    pub sold_live: bool,
+    /// What only a bracket after another name says.
+    pub aside: Option<String>,
     /// The name with what a bracket after it says, where that may belong to it.
     pub whole: Option<String>,
 }
@@ -302,7 +381,7 @@ fn closing(c: char) -> Option<char> {
 
 /// Separates text outside brackets from each bracketed group.
 /// The flag tells that these brackets may as well quote the title.
-fn split_brackets(title: &str) -> (String, Vec<(bool, String)>) {
+pub(super) fn split_brackets(title: &str) -> (String, Vec<(bool, String)>) {
     let mut outside = String::new();
     let mut groups = Vec::new();
     let mut open: Vec<char> = Vec::new();
@@ -336,10 +415,11 @@ fn split_brackets(title: &str) -> (String, Vec<(bool, String)>) {
 
 fn scan(table: &[(&str, Version)], text: &str, into: &mut Vec<Version>) -> bool {
     let before = into.len();
+    let text = Phrases::new(text);
     into.extend(
         table
             .iter()
-            .filter(|(word, _)| contains_phrase(text, word))
+            .filter(|(word, _)| text.contain(word))
             .map(|(_, v)| *v),
     );
     into.len() > before
@@ -375,17 +455,17 @@ pub fn differ_in_year(a: &str, b: &str) -> bool {
 /// The kind of copy a title sells the song as.
 pub fn sold_as(title: &str) -> Option<Version> {
     let title = normalize(title);
+    let title = Phrases::new(&title);
     let mut known = COPIES.iter();
-    known.find_map(|(words, version)| contains_phrase(&title, words).then_some(*version))
+    known.find_map(|(words, version)| title.contain(words).then_some(*version))
 }
 
 /// Whether `name`, that of a performer or an album, is one of karaoke.
 pub fn names_karaoke(name: &str) -> bool {
     let name = normalize(name);
-    let words = GLOBAL.iter().filter(|(_, v)| *v == Version::Karaoke);
-    words
-        .into_iter()
-        .any(|(word, _)| contains_phrase(&name, word))
+    let name = Phrases::new(&name);
+    let mut words = GLOBAL.iter().filter(|(_, v)| *v == Version::Karaoke);
+    words.any(|(word, _)| name.contain(word))
 }
 
 /// Whether a label of the album, set apart from its name, says that it has no
@@ -403,8 +483,9 @@ pub fn is_instrumental_album(name: &str) -> bool {
 }
 
 fn without_noise(text: &str) -> String {
+    let phrases = Phrases::new(text);
     let mut text = text.to_owned();
-    for word in NOISE {
+    for word in NOISE.iter().filter(|word| phrases.may_contain(word)) {
         while let Some(at) = find_phrase(&text, word) {
             text.replace_range(at..at + word.len(), " ");
         }
@@ -426,8 +507,10 @@ fn is_number(word: &str) -> bool {
 fn is_label(text: &str) -> bool {
     let mut left = without_noise(text);
     let mut says = left != text;
+    let phrases = Phrases::new(text);
     let markers = GLOBAL.iter().map(|(word, _)| *word);
-    for word in markers.chain(LANGUAGES.iter().map(|(word, _)| *word)) {
+    let markers = markers.chain(LANGUAGES.iter().map(|(word, _)| *word));
+    for word in markers.filter(|word| phrases.may_contain(word)) {
         while let Some(at) = find_phrase(&left, word) {
             left.replace_range(at..at + word.len(), " ");
             says = true;
@@ -480,8 +563,9 @@ fn scan_label(text: &str, into: &mut Vec<Version>) -> bool {
         .rsplit(' ')
         .next()
         .is_some_and(|w| is_number(w) && w.len() == 4);
+    let phrases = Phrases::new(text);
     for (word, version) in SCOPED {
-        let Some(at) = find_phrase(text, word) else {
+        let Some(at) = phrases.find(word) else {
             continue;
         };
         let leads_on = text[..at]
@@ -515,13 +599,77 @@ pub(super) fn ordinary_version(word: &str) -> Option<Version> {
 /// What a label calls a version that nothing else here knows.
 fn edition(label: &str) -> Option<String> {
     let label = without_noise(label);
-    let name = [" version", " ver"]
+    if let Some(take) = label.strip_prefix("take ")
+        && is_number(take)
+    {
+        return Some(label);
+    }
+    if label.starts_with("alternate ") || label.starts_with("alternative ") {
+        return Some(label);
+    }
+    // An occasion: "ZDF Starparade 1977". The year of a film is none.
+    let dated = !years(&label).is_empty() && !label.starts_with("from ");
+    if dated && label.contains(|c: char| c.is_alphabetic()) {
+        return Some(label);
+    }
+    if let Some(year) = label.strip_suffix(" version")
+        && is_number(year)
+        && year.len() == 4
+    {
+        return Some(year.to_owned());
+    }
+    let label = label.trim_end_matches(|c: char| c == ' ' || c.is_ascii_digit());
+    // "男声版", unlike those that say nothing, which are gone by now.
+    if let Some(name) = label.strip_suffix('版').map(str::trim)
+        && !name.is_empty()
+    {
+        return Some(name.to_owned());
+    }
+    let name = [" version", " ver", " session", " sessions", " jam"]
         .iter()
         .find_map(|word| label.strip_suffix(word))?;
     let words = name.split(' ').filter(|w| !ORDINARY_NOISE.contains(w));
     let name = words.collect::<Vec<_>>().join(" ");
     let last = name.rsplit(' ').next()?;
     (!name.is_empty() && !LEADS_ON.contains(&last)).then_some(name)
+}
+
+/// Where a label says a concert was: "stagecoach" of "Live at Stagecoach".
+fn place(label: &str) -> Option<String> {
+    let label = without_noise(label);
+    let is_word = |word: &&str| {
+        !is_number(word)
+            && !FILLER.contains(word)
+            && !LEADS_ON.contains(word)
+            && !matches!(
+                *word,
+                "at" | "in" | "from" | "on" | "by" | "and" | "recorded"
+            )
+            && !MONTHS.iter().any(|month| word.starts_with(month))
+            && !SCOPED.iter().any(|(scoped, _)| scoped == word)
+    };
+    let words = label.split(' ').filter(is_word).collect::<Vec<_>>();
+    (!words.is_empty()).then(|| words.join(" "))
+}
+
+/// Whom a label of a remix or an edit names: "kaiz" of "KAIZ Remix".
+fn remixer(label: &str) -> Option<String> {
+    let label = without_noise(label);
+    // How long it is, and for whom it was cut.
+    const CUTS: &[&str] = &[
+        "short", "long", "full", "length", "intro", "outro", "with", "club", "tv", "main", "dance",
+        "edited", "cut",
+    ];
+    let is_word = |word: &&str| {
+        !is_number(word)
+            && !CUTS.contains(word)
+            && !FILLER.contains(word)
+            && !ORDINARY_NOISE.contains(word)
+            && !LEADS_ON.contains(word)
+            && !SCOPED.iter().any(|(scoped, _)| scoped == word)
+    };
+    let name = label.split(' ').filter(is_word).collect::<Vec<_>>();
+    (!name.is_empty()).then(|| name.join(" "))
 }
 
 fn featured_artists(text: &str) -> Option<&str> {
@@ -570,9 +718,11 @@ pub fn parse_by(title: &str, performers: &[String]) -> ParsedTitle {
 
     let whole = normalize(title);
     scan(GLOBAL, &whole, &mut parsed.versions);
+    let whole = Phrases::new(&whole);
+    parsed.sold_live = SOLD_LIVE.iter().any(|words| whole.contain(words));
     parsed.language = LANGUAGES
         .iter()
-        .find(|(word, _)| contains_phrase(&whole, word))
+        .find(|(word, _)| whole.contain(word))
         .map(|(_, tag)| *tag);
 
     let mut aliases = Vec::new();
@@ -591,16 +741,23 @@ pub fn parse_by(title: &str, performers: &[String]) -> ParsedTitle {
             parsed.featured.push(guest.to_owned());
             continue;
         }
-        let text = without_noise(&norm);
+        let phrases = Phrases::new(&norm);
+        let text = without_noise(&norm).replace("radio mix", "radio edit");
         let versioned = if quoted {
             scan_label(&text, &mut parsed.versions)
         } else {
             scan(SCOPED, &text, &mut parsed.versions)
         };
+        if versioned && parsed.remixer.is_none() && parsed.versions.iter().any(Version::is_made) {
+            parsed.remixer = remixer(&text);
+        }
+        if versioned && parsed.place.is_none() && parsed.versions.contains(&Version::Live) {
+            parsed.place = place(&text);
+        }
         if !versioned
             && !is_label(&norm)
-            && !GLOBAL.iter().any(|(w, _)| contains_phrase(&norm, w))
-            && !LANGUAGES.iter().any(|(w, _)| contains_phrase(&norm, w))
+            && !GLOBAL.iter().any(|(w, _)| phrases.contain(w))
+            && !LANGUAGES.iter().any(|(w, _)| phrases.contain(w))
         {
             if let Some(name) = edition(&norm) {
                 parsed.edition = Some(name);
@@ -646,12 +803,16 @@ pub fn parse_by(title: &str, performers: &[String]) -> ParsedTitle {
     let mut names = Vec::new();
     for (index, segment) in segments.iter().enumerate() {
         if index > 0 {
-            let text = without_noise(segment);
+            let text = without_noise(segment).replace("radio mix", "radio edit");
             let versioned = if titled || index > 1 {
                 scan(SCOPED, &text, &mut parsed.versions)
             } else {
                 scan_label(&text, &mut parsed.versions)
             };
+            if versioned && parsed.remixer.is_none() && parsed.versions.iter().any(Version::is_made)
+            {
+                parsed.remixer = remixer(&text);
+            }
             if versioned || is_label(segment) || credits(segment) {
                 continue;
             }
@@ -674,6 +835,7 @@ pub fn parse_by(title: &str, performers: &[String]) -> ParsedTitle {
     };
     if let ([name], [rest]) = (names.as_slice(), aliases.as_slice()) {
         parsed.whole = (!quotes_name).then(|| format!("{name} {rest}"));
+        parsed.aside = (!quotes_name).then(|| rest.clone());
     }
     let both = names.iter().filter_map(|name| translated(name));
     aliases.extend(both.flatten().map(str::to_owned));

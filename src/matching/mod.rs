@@ -2,6 +2,7 @@
 //! how well does it answer a free-text query.
 
 pub(crate) mod language;
+mod sound;
 pub(crate) mod text;
 pub(crate) mod title;
 
@@ -10,7 +11,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::types::{ProviderId, TrackInfo};
-use text::{compact, contains_phrase, fold, normalize, similarity, tokens};
+use text::{compact, contains_phrase, find_phrase, fold, normalize, similarity, tokens};
 pub(crate) use title::{ParsedTitle, Version, parse, parse_by};
 
 /// How far playback may stray from the item asked for.
@@ -127,15 +128,50 @@ fn without_article(name: &str) -> &str {
     name.strip_prefix("the ").unwrap_or(name)
 }
 
-/// `title` is the folded title of the candidate that `names` perform.
-fn artist_matches(wanted: &[Folded], names: &[Folded], title: &str) -> bool {
+/// `title` is the folded title of the candidate that `names` perform, and
+/// `asides` are what its brackets say. A name alone in one of them is whom
+/// somebody else covers: "Snowman (Sia)". Who publishes `official` ones is known,
+/// so there only a title that starts with the name says more.
+fn artist_matches(
+    wanted: &[Folded],
+    names: &[Folded],
+    title: &str,
+    asides: &[String],
+    official: bool,
+) -> bool {
     wanted.iter().any(|wanted| {
         names.iter().any(|name| {
             name.compact == wanted.compact
                 || without_article(&name.name) == without_article(&wanted.name)
                 || contains_phrase(&name.name, &wanted.name)
-        }) || (wanted.compact.len() >= 3 && contains_phrase(title, &wanted.name))
+                || sound::alike(&name.name, &wanted.name, 2)
+        }) || (wanted.compact.len() >= 3
+            && !asides.contains(&wanted.name)
+            && find_phrase(title, &wanted.name).is_some_and(|at| at == 0 || !official))
     })
+}
+
+/// Whether the versions that the titles of a reference and of a candidate name
+/// are the same. How much of a recording was cut is told by its length:
+/// `as_long` ones are the same cut, whether both say so or not.
+fn versions_agree(want: &ParsedTitle, have: &ParsedTitle, as_long: bool) -> bool {
+    let same_cut = as_long && want.remixer == have.remixer;
+    let cut = |v: &Version| same_cut && matches!(v, Version::Edit | Version::Extended);
+    let unsaid = |v: &Version| as_long && want.sold_live && *v == Version::Live;
+    let mut wanted = want.versions.iter();
+    let mut found = have.versions.iter();
+    wanted.all(|v| have.versions.contains(v) || cut(v) || unsaid(v))
+        && found.all(|v| want.versions.contains(v) || cut(v))
+}
+
+/// Whether both say who has a part in them and nobody is in both.
+fn others_named(a: &[Folded], b: &[Folded]) -> bool {
+    let shares = |a: &Folded, b: &Folded| {
+        let words = tokens(&b.name);
+        tokens(&a.name).iter().any(|word| words.contains(word))
+            || sound::is_foreign(&a.name) != sound::is_foreign(&b.name)
+    };
+    !a.is_empty() && !b.is_empty() && !a.iter().any(|a| b.iter().any(|b| shares(a, b)))
 }
 
 /// Removes performer names from a video title so "Artist - Song" compares to
@@ -148,19 +184,39 @@ fn without_artists(name: &str, artists: &[String]) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Whether `name` is what a bracket of `title` says after a name that has
+/// nothing of `other`: a song sung in another language is often sold with the
+/// name of the original behind its own, "Suerte (Whenever, Wherever)".
+fn is_beside(title: &ParsedTitle, name: &str, other: &str) -> bool {
+    title.aside.as_deref() == Some(name) && !title.core.is_empty() && {
+        let (core, other) = (fold(&title.core), fold(other));
+        let words = tokens(&other);
+        sound::is_foreign(&core) == sound::is_foreign(&other)
+            && !tokens(&core).iter().any(|word| words.contains(word))
+    }
+}
+
 fn title_similarity(reference: &ParsedTitle, candidate: &ParsedTitle, artists: &[String]) -> f64 {
     // Two that only share what stands beside their names, such as a series or a
     // performer, may be two songs of it: not enough for the same recording.
     const BESIDE: f64 = 0.85;
+    // Enough only with a length that agrees closely.
+    const SOUNDS: f64 = 0.92;
     let mut best: f64 = 0.0;
     for a in reference.names() {
         for b in candidate.names() {
             let mut alike = similarity(a, b);
+            if alike < SOUNDS && sound::alike(&fold(a), &fold(b), 3) {
+                alike = SOUNDS;
+            }
             let stripped = without_artists(b, artists);
             if !stripped.is_empty() && stripped != fold(b) {
                 alike = alike.max(similarity(&fold(a), &stripped).min(0.97));
             }
-            if a != reference.core && b != candidate.core {
+            if (a != reference.core && b != candidate.core)
+                || is_beside(reference, a, b)
+                || is_beside(candidate, b, a)
+            {
                 alike = alike.min(BESIDE);
             }
             best = best.max(alike);
@@ -183,6 +239,11 @@ fn near_seconds(expected: f64) -> f64 {
     (expected * 0.03).max(6.0)
 }
 
+/// The longest difference at which two may be the same cut.
+fn tight_seconds(expected: f64) -> f64 {
+    (expected * 0.02).max(3.0)
+}
+
 /// A track with everything [`verify`] derives from its texts, for comparing
 /// many tracks with each other.
 #[derive(Debug, Clone)]
@@ -194,6 +255,14 @@ pub struct Identity {
     folded_performers: Vec<Folded>,
     folded_artists: Vec<Folded>,
     folded_title: String,
+    /// What the brackets of the title say, folded.
+    asides: Vec<String>,
+    guests: Vec<Folded>,
+    remixer: Vec<Folded>,
+    place: Vec<Folded>,
+    /// The performers as they are credited, without spaces: "Lipps, Inc." is
+    /// one name.
+    credits: Vec<String>,
     /// The folded names of the title: their tokens, and without spaces.
     names: Vec<(Vec<String>, String)>,
     /// See [`implied_versions`].
@@ -215,6 +284,19 @@ impl Identity {
             folded_performers: performers.iter().map(|a| Folded::new(a)).collect(),
             folded_artists,
             folded_title: fold(&normalize(&track.title)),
+            asides: title::split_brackets(&track.title)
+                .1
+                .iter()
+                .map(|(_, aside)| fold(&normalize(aside)))
+                .collect(),
+            guests: title.featured.iter().map(|a| Folded::new(a)).collect(),
+            remixer: title.remixer.iter().map(|a| Folded::new(a)).collect(),
+            place: title.place.iter().map(|a| Folded::new(a)).collect(),
+            credits: track
+                .artists
+                .iter()
+                .map(|name| compact(&fold(&normalize(name))))
+                .collect(),
             names: title
                 .names()
                 .map(|name| {
@@ -241,18 +323,39 @@ impl Identity {
         let possible = same_item(&self.track, &candidate.track)
             || (durations
                 .is_some_and(|(a, b)| seconds_between(a, b) <= near_seconds(a.as_secs_f64()))
-                && self.title.versions == candidate.title.versions
-                && self.is_performed_in(candidate)
+                && durations.is_some_and(|(a, b)| {
+                    let as_long = seconds_between(a, b) <= tight_seconds(a.as_secs_f64());
+                    versions_agree(&self.title, &candidate.title, as_long)
+                })
+                && (self.is_performed_in(candidate) || candidate.is_short_for(self))
                 && self.may_be_named_like(candidate));
         possible && self.assess(candidate).verdict == Verdict::Same
     }
 
     fn is_performed_in(&self, candidate: &Self) -> bool {
-        artist_matches(
-            &self.folded_performers,
-            &candidate.folded_artists,
-            &candidate.folded_title,
-        )
+        let credited = |name: &String| !name.is_empty() && candidate.credits.contains(name);
+        self.credits.iter().any(credited)
+            || artist_matches(
+                &self.folded_performers,
+                &candidate.folded_artists,
+                &candidate.folded_title,
+                &candidate.asides,
+                candidate.track.official,
+            )
+    }
+
+    /// Whether a performer goes by a part of the name here: "Ronettes" for "The
+    /// Ronettes", "Hall & Oates" for "Daryl Hall & John Oates".
+    fn is_short_for(&self, wanted: &Self) -> bool {
+        let short = |name: &Folded| {
+            let words = tokens(&name.name);
+            let known = |wanted: &Folded| {
+                let whole = tokens(&wanted.name);
+                words.iter().all(|word| whole.contains(word))
+            };
+            name.compact.chars().count() >= 4 && wanted.folded_artists.iter().any(known)
+        };
+        !self.folded_artists.is_empty() && self.folded_artists.iter().all(short)
     }
 
     /// Whether somebody else performs this with those of `other`, as its title
@@ -301,9 +404,10 @@ impl Identity {
                         distinct += usize::from(!words[..n].contains(word));
                     }
                 }
-                let mut within = within.chars();
+                let mut readings = within.chars();
                 shared * 10 > (words.len() + distinct) * 4
-                    || letters.chars().all(|c| within.any(|w| w == c))
+                    || letters.chars().all(|c| readings.any(|w| w == c))
+                    || sound::is_foreign(letters) != sound::is_foreign(within)
             })
         })
     }
@@ -334,8 +438,13 @@ impl Identity {
             return Assessment::new(Same, 1.0, "same ISRC");
         }
 
+        let duration = match (reference.duration, candidate.duration) {
+            (Some(a), Some(b)) => Some((seconds_between(a, b), a.as_secs_f64())),
+            _ => None,
+        };
+        let tight = duration.is_some_and(|(diff, expected)| diff <= tight_seconds(expected));
         let (want, have) = (&self.title, &other.title);
-        if want.versions != have.versions {
+        if !versions_agree(want, have, tight) {
             return Assessment::new(Different, 0.0, "version differs");
         }
         // Not the other way round: that the album asked for has the word in its
@@ -364,24 +473,34 @@ impl Identity {
             return Assessment::new(Different, 0.0, "version differs");
         }
 
+        if others_named(&self.remixer, &other.remixer) {
+            return Assessment::new(Different, 0.0, "somebody else made the remix");
+        }
+        if others_named(&self.place, &other.place) {
+            return Assessment::new(Different, 0.0, "another concert");
+        }
+        if others_named(&self.guests, &other.guests) {
+            return Assessment::new(Different, 0.0, "somebody else is the guest");
+        }
+
         let artists = &self.performers;
         let title = title_similarity(want, have, artists);
+        let artist_ok = self.is_performed_in(other);
         if title < 0.70 {
+            // Nobody can tell a translation from another song of the performer.
+            let translated = sound::is_foreign(&want.core) != sound::is_foreign(&have.core);
+            if translated && artist_ok && tight {
+                return Assessment::new(Uncertain, 0.6, "named in another script");
+            }
             return Assessment::new(Different, title * 0.5, "title differs");
         }
-        let artist_ok = self.is_performed_in(other);
 
-        let duration = match (reference.duration, candidate.duration) {
-            (Some(a), Some(b)) => Some((seconds_between(a, b), a.as_secs_f64())),
-            _ => None,
-        };
         if let Some((diff, expected)) = duration
             && diff > (expected * 0.08).max(15.0)
         {
             return Assessment::new(Different, title * 0.4, "duration differs");
         }
 
-        let tight = duration.is_some_and(|(diff, expected)| diff <= (expected * 0.02).max(3.0));
         let near = duration.is_some_and(|(diff, expected)| diff <= near_seconds(expected));
         let score = (0.55 * title
             + 0.30 * f64::from(u8::from(artist_ok))
@@ -395,6 +514,9 @@ impl Identity {
                 })
         .min(0.99);
 
+        if !artist_ok && title >= 0.95 && tight && other.is_short_for(self) {
+            return Assessment::new(Same, score, "title and duration agree, performer in part");
+        }
         if !artist_ok {
             // Same name and length by another performer is typically a cover.
             let unnamed = artists.is_empty() || candidate.artists.is_empty();
@@ -525,8 +647,15 @@ pub(crate) fn score_query(query: &Query, candidate: &TrackInfo, rank: usize) -> 
     let popularity = candidate
         .popularity
         .map_or(0.0, |p| ((p as f64 + 1.0).log10() / 10.0).min(1.0));
+    // What it is besides what was asked for: a medley, an occasion.
+    let own = fold(&have.core);
+    let own = tokens(&own);
+    let asked = |word: &&str| query.tokens.iter().any(|t| t == word);
+    let more = own.iter().filter(|word| !asked(word)).count() as f64 / own.len().max(1) as f64;
+    let edition = have.edition.as_deref().map(fold);
+    let edition = edition.is_some_and(|name| !contains_phrase(&query.tokens.join(" "), &name));
     Some(
-        0.50 * covered
+        0.50 * covered - 0.15 * more - 0.06 * f64::from(u8::from(edition))
             + 0.30 * title
             + 0.08 / (1.0 + rank as f64)
             + 0.07 * f64::from(u8::from(candidate.official))
