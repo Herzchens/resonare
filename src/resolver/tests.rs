@@ -8,6 +8,8 @@ struct Fake {
     id: ProviderId,
     audio: bool,
     results: Vec<TrackInfo>,
+    /// What follows on a track of its own; without any it knows no such thing.
+    radio: Vec<TrackInfo>,
     fail_search: bool,
     /// The only query with an answer.
     asked_as: Option<&'static str>,
@@ -42,6 +44,7 @@ impl Fake {
             id,
             audio,
             results,
+            radio: Vec::new(),
             fail_search: false,
             fail_audio: false,
             asked_as: None,
@@ -69,6 +72,7 @@ impl Provider for Fake {
         Capabilities {
             search: true,
             audio: self.audio,
+            related: !self.radio.is_empty(),
             ..Capabilities::default()
         }
     }
@@ -105,6 +109,11 @@ impl Provider for Fake {
             self.id,
             format!("https://cdn.example.com/{}", track.id),
         ))
+    }
+    async fn related(&self, seed: &TrackInfo, limit: usize) -> Result<Vec<TrackInfo>> {
+        // Like the real ones, it can only start from what it has.
+        self.track(&seed.id).await?;
+        Ok(self.radio.iter().take(limit).cloned().collect())
     }
     async fn health(&self) -> Result<()> {
         Ok(())
@@ -937,4 +946,42 @@ async fn a_search_nobody_waits_for_still_counts_for_the_breaker() {
         tokio::time::sleep(Duration::from_secs(4)).await;
     }
     assert!(!r.is_available(Spotify, Operation::Search));
+}
+
+/// Regression: a song of a catalog that knows no related ones, like Spotify,
+/// had nothing to follow it, although another provider was playing it.
+#[tokio::test]
+async fn what_follows_a_song_can_come_from_another_provider() {
+    let radio = |results| {
+        let mut radio = Fake::new(YouTube, true, results);
+        radio.radio = vec![track(YouTube, "next", "Next", "Artist")];
+        Arc::new(radio)
+    };
+    let seed = track(Spotify, "s", "Song", "Artist");
+    let spotify = || Arc::new(Fake::new(Spotify, false, vec![seed.clone()]));
+    let ids = |tracks: Vec<TrackInfo>| tracks.into_iter().map(|t| t.id).collect::<Vec<_>>();
+
+    let youtube = radio(vec![
+        track(YouTube, "other", "Another", "Somebody"),
+        track(YouTube, "real", "Song", "Artist"),
+    ]);
+    let r = resolver(vec![spotify(), youtube.clone()]);
+    assert_eq!(ids(r.related(&seed, 5).await.unwrap()), ["next"]);
+
+    // What played in its place is known, and needs no other search.
+    let played = r.resolve_audio(&seed, MatchMode::Exact, &[]).await;
+    played.unwrap();
+    let searches = youtube.searches.load(Ordering::SeqCst);
+    assert_eq!(ids(r.related(&seed, 5).await.unwrap()), ["next"]);
+    assert_eq!(youtube.searches.load(Ordering::SeqCst), searches);
+
+    // One that is likely it leads to the same kind of songs; another song not.
+    let mut likely = track(YouTube, "likely", "Song", "Artist");
+    likely.duration = None;
+    likely.artists.clear();
+    let r = resolver(vec![spotify(), radio(vec![likely])]);
+    assert_eq!(ids(r.related(&seed, 5).await.unwrap()), ["next"]);
+    let wrong = radio(vec![track(YouTube, "other", "Another", "Somebody")]);
+    let r = resolver(vec![spotify(), wrong]);
+    assert!(r.related(&seed, 5).await.is_err());
 }
