@@ -9,6 +9,8 @@ struct Fake {
     audio: bool,
     results: Vec<TrackInfo>,
     fail_search: bool,
+    /// The only query with an answer.
+    asked_as: Option<&'static str>,
     fail_audio: bool,
     audio_calls: AtomicUsize,
     searches: AtomicUsize,
@@ -42,6 +44,7 @@ impl Fake {
             results,
             fail_search: false,
             fail_audio: false,
+            asked_as: None,
             audio_calls: AtomicUsize::new(0),
             searches: AtomicUsize::new(0),
             search_delay: Duration::ZERO,
@@ -73,13 +76,16 @@ impl Provider for Fake {
         (url.host_str() == Some(&format!("{}.test", self.id.key())))
             .then(|| Link::new(EntityKind::Track, url.path().trim_start_matches('/')))
     }
-    async fn search(&self, _: &SearchRequest) -> Result<Vec<SearchHit>> {
+    async fn search(&self, request: &SearchRequest) -> Result<Vec<SearchHit>> {
         self.searches.fetch_add(1, Ordering::SeqCst);
         tokio::time::sleep(self.search_delay).await;
         if self.fail_search {
             return Err(Error::Timeout);
         }
-        Ok(self.results.iter().cloned().map(SearchHit::track).collect())
+        let found = self.asked_as.is_none_or(|words| words == request.query);
+        let results = self.results.iter().filter(|_| found);
+        let results = results.take(request.limit).cloned();
+        Ok(results.map(SearchHit::track).collect())
     }
     async fn track(&self, id: &str) -> Result<TrackInfo> {
         self.results
@@ -167,6 +173,74 @@ async fn metadata_only_track_falls_back_to_verified_recording_only() {
     // Excluding the only audio provider never substitutes something else.
     let excluded = r.resolve_audio(&wanted, MatchMode::Exact, &[YouTube]).await;
     assert!(excluded.is_err());
+}
+
+/// Covers and concerts are often put before the recording they are of.
+#[tokio::test]
+async fn a_recording_is_found_far_down_the_answer() {
+    let covers = (0..19).map(|n| track(YouTube, &format!("c{n}"), "Song (Cover)", "Somebody"));
+    let results = covers.chain([track(YouTube, "real", "Song", "Artist")]);
+    let r = resolver(vec![
+        Arc::new(Fake::new(Spotify, false, vec![])),
+        Arc::new(Fake::new(YouTube, true, results.collect())),
+    ]);
+    let wanted = track(Spotify, "s1", "Song", "Artist");
+    let audio = r.resolve_audio(&wanted, MatchMode::Exact, &[]).await;
+    assert_eq!(audio.unwrap().track.id, "real");
+}
+
+/// Several uploads may pass for the recording. The length is what is left to
+/// tell a cover that does not say so by.
+#[tokio::test]
+async fn of_equal_matches_the_closest_in_length_plays() {
+    let lasting = |id, provider, millis| {
+        let mut track = track(provider, id, "Song", "Artist");
+        track.duration = Some(Duration::from_millis(millis));
+        track
+    };
+    let results = [
+        ("longer", 126_000),
+        ("shorter", 123_000),
+        ("closest", 124_000),
+    ]
+    .map(|(id, millis)| lasting(id, YouTube, millis));
+    let r = resolver(vec![
+        Arc::new(Fake::new(Spotify, false, vec![])),
+        Arc::new(Fake::new(YouTube, true, results.to_vec())),
+    ]);
+    let wanted = lasting("s1", Spotify, 123_860);
+    let audio = r.resolve_audio(&wanted, MatchMode::Exact, &[]).await;
+    assert_eq!(audio.unwrap().track.id, "closest");
+}
+
+/// The first performer named may be the one nobody else names.
+#[tokio::test]
+async fn a_recording_nothing_was_found_for_is_asked_for_in_other_words() {
+    for (artists, words) in [
+        (vec!["Singer", "Band", "Guest"], "Band Guest Song"),
+        (vec!["Singer"], "Song"),
+    ] {
+        let mut wanted = track(Spotify, "s1", "Song", "Singer");
+        wanted.artists = artists.into_iter().map(str::to_owned).collect();
+        let mut youtube = Fake::new(YouTube, true, vec![track(YouTube, "y", "Song", "Singer")]);
+        youtube.asked_as = Some(words);
+        let youtube = Arc::new(youtube);
+        let spotify = Arc::new(Fake::new(Spotify, false, vec![]));
+        let r = resolver(vec![spotify, youtube.clone()]);
+        let audio = r.resolve_audio(&wanted, MatchMode::Exact, &[]).await;
+        assert_eq!(audio.unwrap().track.id, "y", "{words}");
+        assert_eq!(youtube.searches.load(Ordering::SeqCst), 2);
+    }
+
+    let mut troubled = Fake::new(YouTube, true, vec![]);
+    troubled.fail_search = true;
+    let troubled = Arc::new(troubled);
+    let spotify = Arc::new(Fake::new(Spotify, false, vec![]));
+    let r = resolver(vec![spotify, troubled.clone()]);
+    let wanted = track(Spotify, "s1", "Song", "Singer");
+    let audio = r.resolve_audio(&wanted, MatchMode::Exact, &[]).await;
+    assert!(matches!(audio, Err(Error::Timeout)), "{audio:?}");
+    assert_eq!(troubled.searches.load(Ordering::SeqCst), 1);
 }
 
 /// A length that differs is no proof of another recording, nor of the same.

@@ -30,6 +30,9 @@ const SEARCH_GRACE: Duration = Duration::from_millis(800);
 /// Score of an answer that is good enough to ask no further providers.
 const GOOD_SCORE: f64 = 0.75;
 const SEARCH_LIMIT: usize = 8;
+/// How many answers are checked against a known recording. Services send about
+/// as many at once, and covers and concerts may come before the original.
+const FALLBACK_LIMIT: usize = 20;
 const FALLBACK_CANDIDATES: usize = 3;
 /// How many recordings that may be the same are named.
 const SIMILAR: usize = 3;
@@ -236,6 +239,20 @@ enum Lane {
         /// Why the provider could not say, or not play, what it has.
         fault: Option<Error>,
     },
+}
+
+/// What to search for to find `track` elsewhere, the best first.
+fn wordings(track: &TrackInfo) -> impl Iterator<Item = String> {
+    let (first, others) = match track.artists.split_first() {
+        Some((first, others)) => (Some(first.as_str()), others.join(" ")),
+        None => (None, String::new()),
+    };
+    let named = first.map(|first| format!("{first} {}", track.title));
+    let otherwise = format!("{others} {}", track.title);
+    named
+        .into_iter()
+        .chain([otherwise])
+        .map(|text| text.trim().to_owned())
 }
 
 /// The most alike first, and of those the ones that last about as long.
@@ -971,20 +988,9 @@ impl Resonare {
             }
         }
 
-        let text = format!(
-            "{} {}",
-            track.artists.first().map_or("", String::as_str),
-            track.title
-        );
-        let request = SearchRequest {
-            query: text.trim().to_owned(),
-            kind: EntityKind::Track,
-            limit: SEARCH_LIMIT,
-            language: track.language.clone(),
-        };
         // Without an answer from everyone there may be one that has it.
         let mut fault = None;
-        let eligible: Vec<(ProviderId, &Arc<dyn Provider>)> = self
+        let mut eligible: Vec<(ProviderId, &Arc<dyn Provider>)> = self
             .inner
             .config
             .audio_order
@@ -1006,58 +1012,77 @@ impl Resonare {
             })
             .collect();
 
-        // Every eligible provider searches, checks and validates at once. The
-        // first verified recording that plays wins and the rest are dropped:
-        // their requests close and their permits return, and a cancelled call
-        // never counts against a provider. An uncertain match (best mode only)
-        // waits for the others, so it never beats a verified one, and among
-        // uncertain ones the configured order decides.
-        let mut lanes: FuturesUnordered<_> = eligible
-            .into_iter()
-            .enumerate()
-            .map(|(rank, (id, provider))| {
-                let request = &request;
-                async move {
-                    (
-                        rank,
-                        self.fallback_lane(id, provider, track, mode, request).await,
-                    )
-                }
-            })
-            .collect();
+        // The performer named first may be one that nobody else names.
+        let mut similar: Vec<(TrackInfo, f64)> = Vec::new();
         let deadline = tokio::time::sleep(FALLBACK_DEADLINE);
         tokio::pin!(deadline);
-        let mut uncertain: Option<(usize, AudioResolution)> = None;
-        let mut similar: Vec<(TrackInfo, f64)> = Vec::new();
-        loop {
-            tokio::select! {
-                lane = lanes.next() => match lane {
-                    Some((_, Lane::Plays(found, Verdict::Same))) => {
-                        let known = Arc::new(found.track.clone());
-                        self.inner.stand_ins.insert(key, known);
-                        return Ok(*found);
+        for text in wordings(track) {
+            let request = SearchRequest {
+                query: text,
+                kind: EntityKind::Track,
+                limit: FALLBACK_LIMIT,
+                language: track.language.clone(),
+            };
+            // Every eligible provider searches, checks and validates at once.
+            // The first verified recording that plays wins and the rest are
+            // dropped: their requests close and their permits return, and a
+            // cancelled call never counts against a provider. An uncertain match
+            // (best mode only) waits for the others, so it never beats a verified
+            // one, and among uncertain ones the configured order decides.
+            let mut lanes: FuturesUnordered<_> = eligible
+                .iter()
+                .enumerate()
+                .map(|(rank, &(id, provider))| {
+                    let request = &request;
+                    async move {
+                        let lane = self.fallback_lane(id, provider, track, mode, request);
+                        (rank, lane.await)
                     }
-                    Some((rank, Lane::Plays(found, _))) => {
-                        if uncertain.as_ref().is_none_or(|(held, _)| rank < *held) {
-                            uncertain = Some((rank, *found));
+                })
+                .collect();
+            let mut uncertain: Option<(usize, AudioResolution)> = None;
+            let mut answered = Vec::new();
+            let mut late = false;
+            loop {
+                tokio::select! {
+                    lane = lanes.next() => match lane {
+                        Some((_, Lane::Plays(found, Verdict::Same))) => {
+                            let known = Arc::new(found.track.clone());
+                            self.inner.stand_ins.insert(key, known);
+                            return Ok(*found);
                         }
+                        Some((rank, Lane::Plays(found, _))) => {
+                            if uncertain.as_ref().is_none_or(|(held, _)| rank < *held) {
+                                uncertain = Some((rank, *found));
+                            }
+                        }
+                        Some((rank, Lane::Silent { similar: found, fault: why })) => {
+                            similar.extend(found);
+                            if why.is_none() {
+                                answered.push(eligible[rank]);
+                            }
+                            fault = why.or(fault);
+                        }
+                        None => break,
+                    },
+                    () = &mut deadline => {
+                        tracing::debug!(provider = track.provider.key(), "fallback deadline reached");
+                        fault = Some(Error::Timeout);
+                        late = true;
+                        break;
                     }
-                    Some((_, Lane::Silent { similar: found, fault: why })) => {
-                        similar.extend(found);
-                        fault = why.or(fault);
-                    }
-                    None => break,
-                },
-                () = &mut deadline => {
-                    tracing::debug!(provider = track.provider.key(), "fallback deadline reached");
-                    fault = Some(Error::Timeout);
-                    break;
                 }
             }
-        }
-        drop(lanes);
-        if let Some((_, found)) = uncertain {
-            return Ok(found);
+            if let Some((_, found)) = uncertain {
+                return Ok(found);
+            }
+            if late {
+                break;
+            }
+            drop(lanes);
+            // One in trouble is not asked again at once.
+            answered.sort_by_key(|(id, _)| eligible.iter().position(|(other, _)| other == id));
+            eligible = answered;
         }
         // Keep the informative cause when the original could have played.
         Err(match original {
@@ -1102,12 +1127,17 @@ impl Resonare {
             })
             .filter(|(_, a)| a.verdict != Verdict::Different)
             .partition(|(_, a)| a.verdict == Verdict::Same || mode == MatchMode::Best);
+        let astray = |found: &TrackInfo| {
+            let lengths = track.duration.zip(found.duration);
+            lengths.map(|(wanted, found)| wanted.abs_diff(found))
+        };
         candidates.sort_by(|a, b| {
             let rank = |v: Verdict| u8::from(v != Verdict::Same);
             rank(a.1.verdict)
                 .cmp(&rank(b.1.verdict))
                 .then(b.0.official.cmp(&a.0.official))
                 .then(b.1.score.total_cmp(&a.1.score))
+                .then(astray(&a.0).cmp(&astray(&b.0)))
         });
         for (candidate, assessment) in candidates.into_iter().take(FALLBACK_CANDIDATES) {
             match self.audio_from(&candidate).await {
