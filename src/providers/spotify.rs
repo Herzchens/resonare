@@ -42,6 +42,12 @@ const WEB_API: &str = "https://api.spotify.com/v1";
 const BROWSER: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0 Safari/537.36";
 const FALLBACK_CLIENT_VERSION: &str = "1.2.93.427.ge5dd628d";
 const FALLBACK_DEVICE_ID: &str = "some_random_device_id";
+/// What the player of an embed page describes its track with.
+const METADATA_URL: &str = "https://spclient.wg.spotify.com/metadata/4/track";
+const COVERS: &str = "https://i.scdn.co/image";
+/// How long the description of a track may take before its embed page is read
+/// as well. It mostly comes within a tenth of a second.
+const PATIENCE: Duration = Duration::from_millis(250);
 const SHORT_HOSTS: &[&str] = &["spotify.link", "spotify.app.link"];
 const PROBE_TRACK: &str = "4cOdK2wGLETKBW3PvgPWqT";
 const TOTP_VERSION: &str = "61";
@@ -96,8 +102,14 @@ pub struct Spotify {
     web_token: Bounded<(), Token>,
     app_token: Bounded<(), Token>,
     client_token: Bounded<(), ClientToken>,
+    /// The anonymous one every embed page comes with, for its player.
+    embed_token: Bounded<(), Token>,
     /// Replaced by tests only.
     app_token_url: String,
+    /// Replaced by tests only.
+    metadata_url: String,
+    /// Replaced by tests only.
+    site: String,
 }
 
 fn configured(value: &Option<String>) -> Option<&str> {
@@ -250,6 +262,10 @@ fn parse_web_token(value: &Value, now: SystemTime) -> Result<Token> {
     if value["isAnonymous"] == true {
         return Err(Error::auth(ID, "sp_dc cookie is invalid or expired"));
     }
+    read_token(value, now)
+}
+
+fn read_token(value: &Value, now: SystemTime) -> Result<Token> {
     let access = text(&value["accessToken"])
         .or_else(|| text(&value["access_token"]))
         .ok_or_else(|| Error::parse(ID, "token response without access token"))?;
@@ -429,8 +445,9 @@ fn partner_playlist_items(content: &Value) -> Vec<TrackInfo> {
 
 // ---- embed page -----------------------------------------------------------
 
-/// The entity described by the `__NEXT_DATA__` script of an embed page.
-fn embed_entity(html: &str) -> Result<Value> {
+/// The entity described by the `__NEXT_DATA__` script of an embed page, and the
+/// token its player asks for more with.
+fn embed_entity(html: &str) -> Result<(Value, Option<Token>)> {
     let json = html
         .split_once("<script id=\"__NEXT_DATA__\" type=\"application/json\">")
         .and_then(|(_, rest)| rest.split_once("</script>"))
@@ -443,11 +460,49 @@ fn embed_entity(html: &str) -> Result<Value> {
         return Err(Error::NotFound(format!("{ID}: item not found")));
     }
     let entity = page["state"]["data"]["entity"].take();
+    let session = &page["state"]["settings"]["session"];
+    let token = read_token(session, SystemTime::now()).ok();
     if entity.is_object() {
-        Ok(entity)
+        Ok((entity, token))
     } else {
         Err(Error::parse(ID, "embed page without entity"))
     }
+}
+
+/// The identifier of a track as its description is asked for: the number that
+/// `id` is in base 62, in hexadecimal.
+fn gid(id: &str) -> Option<String> {
+    let number = id.bytes().try_fold(0u128, |number, byte| {
+        let digit = match byte {
+            b'0'..=b'9' => byte - b'0',
+            b'a'..=b'z' => byte - b'a' + 10,
+            b'A'..=b'Z' => byte - b'A' + 36,
+            _ => return None,
+        };
+        number.checked_mul(62)?.checked_add(digit.into())
+    })?;
+    Some(format!("{number:032x}"))
+}
+
+fn metadata_track(id: &str, value: &Value) -> Option<TrackInfo> {
+    let mut track = new_track(id, text(&value["name"])?);
+    track.artists = api_artists(&value["artist"]);
+    // Without these it cannot be found elsewhere.
+    if track.artists.is_empty() {
+        return None;
+    }
+    track.duration = Some(millis(&value["duration"])?);
+    track.album = text(&value["album"]["name"]);
+    track.explicit = Some(value["explicit"] == true);
+    let codes = value["external_id"].as_array();
+    let isrc = codes.and_then(|codes| codes.iter().find(|code| code["type"] == "isrc"));
+    track.isrc = isrc.and_then(|code| text(&code["id"]));
+    let covers = value["album"]["cover_group"]["image"].as_array();
+    let cover = covers.and_then(|all| all.iter().max_by_key(|image| image["width"].as_u64()));
+    track.artwork = cover
+        .and_then(|image| text(&image["file_id"]))
+        .map(|file| format!("{COVERS}/{file}"));
+    Some(track)
 }
 
 fn embed_artwork(entity: &Value) -> Option<String> {
@@ -569,7 +624,14 @@ impl Spotify {
                 token_lifetime,
             ),
             client_token: Bounded::new(CacheSettings::new(3600, 1), |_, t| t.token.len()),
+            embed_token: Bounded::with_lifetime(
+                CacheSettings::new(3600, 1),
+                token_weight,
+                token_lifetime,
+            ),
             app_token_url: APP_TOKEN_URL.to_owned(),
+            metadata_url: METADATA_URL.to_owned(),
+            site: SITE.to_owned(),
         }
     }
 
@@ -814,10 +876,71 @@ impl Spotify {
     async fn embed(&self, kind: &str, id: &str) -> Result<Value> {
         let request = self
             .http
-            .get(format!("{SITE}/embed/{kind}/{id}"))
+            .get(format!("{}/embed/{kind}/{id}", self.site))
             .header(USER_AGENT, BROWSER)
             .header(ACCEPT_LANGUAGE, "en");
-        embed_entity(&self.http.text(ID, request).await?)
+        let (entity, token) = embed_entity(&self.http.text(ID, request).await?)?;
+        if let Some(token) = token {
+            self.embed_token.insert((), token);
+        }
+        Ok(entity)
+    }
+
+    async fn embed_lookup(&self, id: &str) -> Result<TrackInfo> {
+        embed_track(&self.embed("track", id).await?)
+    }
+
+    async fn metadata(&self, id: &str, token: &Token) -> Result<TrackInfo> {
+        let Some(gid) = gid(id) else {
+            return Err(Error::NotFound(format!("{ID}: invalid id")));
+        };
+        let request = self
+            .http
+            .get(format!("{}/{gid}", self.metadata_url))
+            .query(&[("market", "from_token")])
+            .header(USER_AGENT, BROWSER)
+            .header(ACCEPT, "application/json")
+            .bearer_auth(&token.access);
+        let result = self.http.json(ID, request).await;
+        if matches!(result, Err(Error::Auth { .. })) {
+            self.embed_token.invalidate(&());
+        }
+        metadata_track(id, &result?).ok_or_else(|| Error::parse(ID, "incomplete track"))
+    }
+
+    /// Describes a track without an account: as the player of an embed page
+    /// does while there is a token for it, and else, or when that takes long or
+    /// fails, from the page.
+    async fn public_lookup(&self, id: &str) -> Result<TrackInfo> {
+        let Some(token) = self.embed_token.get(&()) else {
+            return self.embed_lookup(id).await;
+        };
+        let described = self.metadata(id, &token);
+        tokio::pin!(described);
+        match tokio::time::timeout(PATIENCE, &mut described).await {
+            Ok(Ok(track)) => return Ok(track),
+            Ok(Err(error)) => {
+                tracing::debug!(%error, "Spotify track description failed");
+                return self.embed_lookup(id).await;
+            }
+            Err(_) => {}
+        }
+        let page = self.embed_lookup(id);
+        tokio::pin!(page);
+        tokio::select! {
+            found = &mut described => match found {
+                Ok(track) => Ok(track),
+                Err(error) => {
+                    tracing::debug!(%error, "Spotify track description failed");
+                    page.await
+                }
+            },
+            found = &mut page => match found {
+                Ok(track) => Ok(track),
+                // What the page says is what somebody should hear.
+                Err(error) => described.await.map_err(|_| error),
+            },
+        }
     }
 
     async fn api_lookup(&self, id: &str) -> Result<TrackInfo> {
@@ -1026,7 +1149,16 @@ impl Spotify {
 
 #[async_trait]
 impl Provider for Spotify {
+    /// With an account there is a better way to describe a track.
+    async fn warm_up(&self) -> Result<()> {
+        if self.has_credentials() || self.embed_token.get(&()).is_some() {
+            return Ok(());
+        }
+        self.embed("track", PROBE_TRACK).await.map(drop)
+    }
+
     fn trim(&self) {
+        self.embed_token.sweep();
         self.web_token.sweep();
         self.app_token.sweep();
         self.client_token.sweep();
@@ -1107,7 +1239,7 @@ impl Provider for Spotify {
                 Err(error) => tracing::warn!(%error, "Spotify partner lookup failed"),
             }
         }
-        embed_track(&self.embed("track", id).await?)
+        self.public_lookup(id).await
     }
 
     async fn collection(&self, link: &Link, limit: usize) -> Result<Collection> {
@@ -1357,7 +1489,7 @@ mod tests {
                 json!({"props": {"pageProps": props}})
             )
         };
-        let entity = embed_entity(&page(json!({"state": {"data": {"entity": {
+        let (entity, _) = embed_entity(&page(json!({"state": {"data": {"entity": {
         "name": "Al", "subtitle": "Band",
         "trackList": [
             {"uri": format!("spotify:track:{TRACK}"), "title": "S1",
@@ -1375,6 +1507,111 @@ mod tests {
             embed_entity(&page(json!({"status": 404}))),
             Err(Error::NotFound(_))
         ));
+    }
+
+    const PAGE: &str = r#"<script id="__NEXT_DATA__" type="application/json">{"props":{"pageProps":{"state":{
+        "settings":{"session":{"accessToken":"anonymous","isAnonymous":true,"accessTokenExpirationTimestampMs":99999999999999}},
+        "data":{"entity":{"uri":"spotify:track:4cOdK2wGLETKBW3PvgPWqT","name":"From the page","artists":[{"name":"A"}],"duration":213000}}}}}}</script>"#;
+    const DESCRIPTION: &str = r#"{"name":"Described","artist":[{"name":"A"},{"name":"B"}],"duration":213573,
+        "album":{"name":"C","cover_group":{"image":[{"file_id":"small","width":64},{"file_id":"large","width":640}]}},
+        "external_id":[{"type":"isrc","id":"GBARL9300135"}]}"#;
+
+    /// Answers with the page or the description, and counts the pages.
+    fn embed_server(
+        status: &'static str,
+        wait: Duration,
+    ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let pages = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = pages.clone();
+        std::thread::spawn(move || {
+            for mut socket in listener.incoming().flatten() {
+                let count = count.clone();
+                std::thread::spawn(move || {
+                    use std::io::{Read, Write};
+                    let mut request = [0; 4096];
+                    let read = socket.read(&mut request).unwrap_or(0);
+                    let request = String::from_utf8_lossy(&request[..read]).to_lowercase();
+                    let (status, body) = if request.starts_with("get /embed/") {
+                        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        ("200 OK", PAGE)
+                    } else {
+                        assert!(request.contains("authorization: bearer anonymous"));
+                        std::thread::sleep(wait);
+                        (status, DESCRIPTION)
+                    };
+                    let _ = write!(
+                        socket,
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                });
+            }
+        });
+        (format!("http://{address}"), pages)
+    }
+
+    fn without_account(base: &str) -> Spotify {
+        let mut spotify = Spotify::new(&ProviderContext {
+            http: Http::new(Duration::from_secs(5), 4, 1 << 16, true).unwrap(),
+            config: Arc::new(ResonareConfig::default()),
+        });
+        spotify.site = base.to_owned();
+        spotify.metadata_url = format!("{base}/metadata");
+        spotify
+    }
+
+    #[tokio::test]
+    async fn only_the_first_link_needs_the_page() {
+        let (base, pages) = embed_server("200 OK", Duration::ZERO);
+        let spotify = without_account(&base);
+        assert_eq!(
+            spotify.track(PROBE_TRACK).await.unwrap().title,
+            "From the page"
+        );
+        let track = spotify.track(PROBE_TRACK).await.unwrap();
+        assert_eq!(track.title, "Described");
+        assert_eq!(track.artists, ["A", "B"]);
+        assert_eq!(track.album.as_deref(), Some("C"));
+        assert_eq!(track.duration, Some(Duration::from_millis(213_573)));
+        assert_eq!(track.isrc.as_deref(), Some("GBARL9300135"));
+        assert_eq!(
+            track.artwork.as_deref(),
+            Some("https://i.scdn.co/image/large")
+        );
+        assert_eq!(pages.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_description_that_fails_or_takes_long_leaves_the_page() {
+        for (status, wait) in [
+            ("401 Unauthorized", Duration::ZERO),
+            ("404 Not Found", Duration::ZERO),
+            ("503 Service Unavailable", Duration::ZERO),
+            ("200 OK", Duration::from_secs(3)),
+        ] {
+            let (base, pages) = embed_server(status, wait);
+            let spotify = without_account(&base);
+            spotify.warm_up().await.unwrap();
+            let track = spotify.track(PROBE_TRACK).await.unwrap();
+            assert_eq!(track.title, "From the page", "{status}");
+            assert_eq!(
+                pages.load(std::sync::atomic::Ordering::SeqCst),
+                2,
+                "{status}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_track_is_asked_for_by_its_number() {
+        assert_eq!(
+            gid("1dGr1c8CrMLDpV6mPbImSI").as_deref(),
+            Some("281be221a2f24b279e7c474c759a8608")
+        );
+        assert_eq!(gid("not an id"), None);
+        assert_eq!(gid("ZZZZZZZZZZZZZZZZZZZZZZZZ"), None);
     }
 }
 
@@ -1397,6 +1634,22 @@ mod live {
         assert_eq!(track.title, "Never Gonna Give You Up");
         assert_eq!(track.artists, ["Rick Astley"]);
         assert!(track.duration.is_some() && track.artwork.is_some());
+        // The page and what its player asks for say the same.
+        for id in [PROBE_TRACK, "7KXjTSCq5nL1LoYtL7XAwS"] {
+            let page = p.embed_lookup(id).await.unwrap();
+            let token = p.embed_token.get(&()).unwrap();
+            let described = p.metadata(id, &token).await.unwrap();
+            assert_eq!(
+                (&described.title, &described.artists),
+                (&page.title, &page.artists)
+            );
+            // They round differently, by some milliseconds.
+            let lengths = described.duration.zip(page.duration).unwrap();
+            assert!(lengths.0.abs_diff(lengths.1) < Duration::from_millis(100));
+            assert_eq!(described.explicit, page.explicit);
+            assert!(described.isrc.is_some() && described.album.is_some());
+            assert!(described.artwork.is_some());
+        }
         for (kind, id) in [
             (EntityKind::Album, "4aawyAB9vmqN3uQ7FjRGTy"),
             (EntityKind::Playlist, "37i9dQZF1DXcBWIGoYBM5M"),
