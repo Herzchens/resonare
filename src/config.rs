@@ -296,7 +296,7 @@ impl Default for ResonareConfig {
             markets: ["US", "VN", "CN"].map(String::from).into(),
             request_timeout_ms: 8000,
             search_timeout_ms: 3500,
-            max_concurrent_requests: 16,
+            max_concurrent_requests: 64,
             request_rates: RequestRates::default(),
             max_collection_tracks: 500,
             max_response_bytes: 8 * 1024 * 1024,
