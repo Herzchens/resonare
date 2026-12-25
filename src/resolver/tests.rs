@@ -798,6 +798,50 @@ async fn a_verified_stand_in_is_remembered() {
     assert!(again.is_err());
 }
 
+/// A host may look a track up while it still connects, and once more to play it.
+#[tokio::test(start_paused = true)]
+async fn a_stand_in_is_looked_for_once_by_all_who_ask() {
+    let song = track(YouTube, "a", "Song", "Artist");
+    let wanted = track(Spotify, "b", "Song", "Artist");
+    let youtube = Arc::new(Fake::new(YouTube, true, vec![song]).slow(500, 100));
+    let spotify = Arc::new(Fake::new(Spotify, false, vec![]));
+    let r = resolver(vec![youtube.clone(), spotify]);
+    let searches = || youtube.searches.load(Ordering::SeqCst);
+
+    let early = r.resolve_audio(&wanted, MatchMode::Exact, &[]);
+    let start = tokio::time::Instant::now();
+    let later = async {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        r.resolve_audio(&wanted, MatchMode::Exact, &[]).await
+    };
+    let (early, later) = tokio::join!(early, later);
+    assert_eq!(
+        (early.unwrap().track.id, later.unwrap().track.id),
+        ("a".into(), "a".into())
+    );
+    assert_eq!(searches(), 1);
+    assert!(
+        start.elapsed() < Duration::from_millis(700),
+        "{:?}",
+        start.elapsed()
+    );
+
+    // Which recordings are the same is known for longer than how to stream one.
+    tokio::time::advance(Duration::from_secs(6 * 3600)).await;
+    r.resolve_audio(&wanted, MatchMode::Exact, &[])
+        .await
+        .unwrap();
+    assert_eq!(searches(), 1);
+
+    // The one who began does not take the others down.
+    r.clear_caches();
+    let first = r.resolve_audio(&wanted, MatchMode::Exact, &[]);
+    let hurried = tokio::time::timeout(Duration::from_millis(200), first);
+    let (gone, stays) = tokio::join!(hurried, r.resolve_audio(&wanted, MatchMode::Exact, &[]));
+    assert!(gone.is_err());
+    assert_eq!(stays.unwrap().track.id, "a");
+}
+
 /// A broadcast that is off the air has no other recording of itself.
 #[tokio::test]
 async fn a_live_stream_is_not_replaced_by_a_song_of_its_name() {

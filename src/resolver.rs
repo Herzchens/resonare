@@ -13,7 +13,7 @@ use url::Url;
 use crate::cache::Bounded;
 #[cfg(all(test, feature = "http-client"))]
 use crate::config::ClientTuning;
-use crate::config::ResonareConfig;
+use crate::config::{CacheSettings, ResonareConfig};
 use crate::error::{Error, Result};
 use crate::matching::{self, Identity, MatchMode, Query, Verdict};
 use crate::metrics::{Lookups, Metrics};
@@ -36,6 +36,8 @@ const FALLBACK_LIMIT: usize = 20;
 const FALLBACK_CANDIDATES: usize = 3;
 /// How many recordings that may be the same are named.
 const SIMILAR: usize = 3;
+/// How long a verified stand-in is remembered at least.
+const STAND_IN_SECONDS: u64 = 24 * 3600;
 /// The whole fallback ends by then, losers included. It equals the longest a
 /// single YouTube stream check may take, so no lane is cut before one check.
 const FALLBACK_DEADLINE: Duration = Duration::from_secs(45);
@@ -203,6 +205,8 @@ struct Inner {
     /// The verified recording that stood in for a track that cannot play
     /// itself, so that the next time needs no search.
     stand_ins: Bounded<ItemKey, Arc<TrackInfo>>,
+    /// The searches for one that are under way, for all who ask meanwhile.
+    seeking: Bounded<(ItemKey, MatchMode), AudioResolution>,
     searched: Lookups,
     described: Lookups,
     streamed: Lookups,
@@ -334,7 +338,20 @@ impl Resonare {
                 negative: Bounded::new(cache.negative, |key, _| {
                     key.len() + size_of::<Error>() + 64
                 }),
-                stand_ins: Bounded::new(cache.metadata, |(_, id), t| id.len() + t.weight()),
+                // Which recordings are the same does not change by the minute, and one
+                // that no longer plays is forgotten.
+                stand_ins: Bounded::new(
+                    CacheSettings {
+                        ttl_seconds: STAND_IN_SECONDS.max(cache.metadata.ttl_seconds),
+                        ..cache.metadata
+                    },
+                    |(_, id), t| id.len() + t.weight(),
+                ),
+                seeking: Bounded::with_lifetime(
+                    CacheSettings::new(1, 64),
+                    |_, _| 1,
+                    |_| Some(Duration::ZERO),
+                ),
                 config,
                 http,
                 providers,
@@ -968,6 +985,23 @@ impl Resonare {
             return Err(original);
         }
 
+        let found = self.stand_in(track, mode, exclude, original);
+        if !exclude.is_empty() {
+            return found.await;
+        }
+        let key = ((track.provider, track.id.clone()), mode);
+        self.inner.seeking.get_or_try(key, found).await
+    }
+
+    /// Another recording of `track`, which does not play itself because of
+    /// `original`.
+    async fn stand_in(
+        &self,
+        track: &TrackInfo,
+        mode: MatchMode,
+        exclude: &[ProviderId],
+        original: Error,
+    ) -> Result<AudioResolution> {
         let key = (track.provider, track.id.clone());
         if let Some(known) = self.inner.stand_ins.get(&key)
             && !exclude.contains(&known.provider)

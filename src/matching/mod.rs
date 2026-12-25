@@ -15,7 +15,7 @@ use text::{compact, contains_phrase, find_phrase, fold, normalize, similarity, t
 pub(crate) use title::{ParsedTitle, Version, parse, parse_by};
 
 /// How far playback may stray from the item asked for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MatchMode {
     /// Only the requested source.
