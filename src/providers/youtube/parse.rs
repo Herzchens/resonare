@@ -22,6 +22,9 @@ const SKIPPED: [&str; 5] = [
     "counterpart",
 ];
 
+/// The kind of the audio that the owners of a song delivered.
+pub(super) const SONG: &str = "MUSIC_VIDEO_TYPE_ATV";
+
 /// Visits every object member in document order. Returning `true` from the
 /// visitor stops the walk from descending into that member.
 pub(super) fn walk<'a>(value: &'a Value, visit: &mut impl FnMut(&str, &'a Value) -> bool) {
@@ -283,10 +286,10 @@ pub(super) fn video_renderer(provider: ProviderId, value: &Value) -> Option<Trac
     Some(track)
 }
 
-fn is_official_type(kind: &str) -> bool {
+pub(super) fn is_official_type(kind: &str) -> bool {
     matches!(
         kind,
-        "MUSIC_VIDEO_TYPE_ATV" | "MUSIC_VIDEO_TYPE_OMV" | "MUSIC_VIDEO_TYPE_OFFICIAL_SOURCE_MUSIC"
+        SONG | "MUSIC_VIDEO_TYPE_OMV" | "MUSIC_VIDEO_TYPE_OFFICIAL_SOURCE_MUSIC"
     )
 }
 
@@ -630,7 +633,7 @@ pub(super) fn songs(root: &Value) -> Vec<TrackInfo> {
             return false;
         }
         let kind = find(value, "musicVideoType").and_then(Value::as_str);
-        if kind == Some("MUSIC_VIDEO_TYPE_ATV")
+        if kind == Some(SONG)
             && let Some(Item::Track(track)) = music_item(value)
         {
             out.push(*track);

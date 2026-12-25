@@ -17,7 +17,7 @@ First release. For those who used the crate from Git:
 - A song of a catalog without audio is first looked for among what YouTube Music suggests while somebody types, and only then searched for. Spotify describes a track to its own player faster than its page does, so that is asked first where a page was read before.
 - `Provider::expect_search` tells a provider that a search is about to follow. YouTube opens its connection then, so a song of a catalog without audio, such as Spotify, starts sooner.
 - `Error::OnlySimilar` names up to three recordings that may be the one asked for when none is verified to be. It used to be `NoVerifiedMatch`. Both now mean that every provider answered: otherwise `complete` is false, or the failure itself is returned.
-- `Resonare::related` works for a track of any provider. For one that knows no related tracks, such as Spotify, it starts from the same recording at another.
+- `Resonare::related` works for a track of any provider. For one that knows no related tracks, such as Spotify, it starts from the same recording at another. After a music video of YouTube it gives songs and not more videos.
 - `Resonare::suspend` is replaced by `take_offline` and `bring_back`: a provider stays offline until the host has seen it work again, and `ProviderStatus::offline` says why and since when.
 - A query answered about as well by the same song from two performers returns `Resolution::Choices`, also when both recordings last as long.
 - A connection that has died is noticed within seconds and not used for the next requests. With HTTP/2 those all share one, and failed until the system gave it up.

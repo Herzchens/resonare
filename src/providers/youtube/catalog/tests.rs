@@ -1,5 +1,8 @@
 use serde_json::json;
 
+use std::future::ready;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use super::*;
 
 const WEB_ID: ProviderId = ProviderId::YouTube;
@@ -163,4 +166,108 @@ fn an_offer_is_taken_only_if_it_is_the_same_recording() {
     assert_eq!(found.id, "EEEEEEEEEEE");
     // Its own length is still to be learned.
     assert_eq!(found.duration, None);
+}
+
+fn entry(id: &str, title: &str, kind: &str) -> Value {
+    json!({"playlistPanelVideoRenderer": {
+        "videoId": id,
+        "title": {"runs": [{"text": title}]},
+        "longBylineText": {"runs": [{"text": "Linkin Park"}]},
+        "lengthText": {"runs": [{"text": "3:07"}]},
+        "navigationEndpoint": {"watchEndpoint": {
+            "videoId": id,
+            "watchEndpointMusicSupportedConfigs": {"watchEndpointMusicConfig": {
+                "musicVideoType": format!("MUSIC_VIDEO_TYPE_{kind}")
+            }}
+        }}
+    }})
+}
+
+/// A service with a video, the song in it and a talk.
+fn answer(endpoint: &str, body: &Value) -> Value {
+    let queue = |entries: Value| json!({"playlistPanelRenderer": {"contents": entries}});
+    match (endpoint, body["videoId"].as_str()) {
+        ("next", Some("VIDEOVIDEOV")) => queue(json!([
+            entry("VIDEOVIDEOV", "Numb (Official Music Video)", "OMV"),
+            entry("ANOTHERVIDE", "Faint", "OMV")
+        ])),
+        ("next", Some("SONGSONGSON")) => queue(json!([
+            entry("SONGSONGSON", "Numb", "ATV"),
+            entry("ANOTHERSONG", "Faint", "ATV")
+        ])),
+        ("next", Some(id)) => queue(json!([entry(id, "A talk", "UGC")])),
+        ("search", _) => {
+            let item = |id: &str, title: &str| {
+                json!({"musicResponsiveListItemRenderer": {
+                    "playlistItemData": {"videoId": id},
+                    "flexColumns": [
+                        {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{
+                            "text": title,
+                            "navigationEndpoint": {"watchEndpoint": {
+                                "videoId": id, "musicVideoType": "MUSIC_VIDEO_TYPE_ATV"
+                            }}
+                        }]}}},
+                        {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [
+                            {"text": "Linkin Park"}, {"text": " • "}, {"text": "4:59"}
+                        ]}}}
+                    ]
+                }})
+            };
+            json!([
+                item("LIVELIVELIV", "Numb (Live)"),
+                item("SONGSONGSON", "Numb")
+            ])
+        }
+        _ => panic!("{endpoint} {body}"),
+    }
+}
+
+/// Regression: whatever followed a music video was a music video, with talk,
+/// noise and silence where the song has none.
+#[tokio::test]
+async fn songs_and_not_videos_follow_a_video() {
+    let asked = AtomicUsize::new(0);
+    let ask = |endpoint: &'static str, body: Value| {
+        asked.fetch_add(1, Ordering::Relaxed);
+        ready(Ok(answer(endpoint, &body))).boxed()
+    };
+    let radio = async |id: &str, known: Option<&str>, any| {
+        asked.store(0, Ordering::Relaxed);
+        let seed = song(id, "Numb", "Linkin Park Official");
+        let found = song_radio(&ask, &seed, known.map(str::to_owned), any).await;
+        let found = found.unwrap().map(|(response, of)| {
+            let ids = queue(ProviderId::YouTubeMusic, &response);
+            (of, ids.into_iter().map(|t| t.id).collect::<Vec<_>>())
+        });
+        (found, asked.load(Ordering::Relaxed))
+    };
+    let song = Some((
+        "SONGSONGSON".to_owned(),
+        vec!["SONGSONGSON".to_owned(), "ANOTHERSONG".to_owned()],
+    ));
+    assert_eq!(radio("VIDEOVIDEOV", None, true).await, (song.clone(), 3));
+    assert_eq!(radio("VIDEOVIDEOV", None, false).await, (song.clone(), 3));
+    // Once found it is not looked for again, and a song needs no other.
+    let known = Some("SONGSONGSON");
+    assert_eq!(radio("VIDEOVIDEOV", known, true).await, (song.clone(), 1));
+    assert_eq!(radio("SONGSONGSON", None, true).await, (song, 1));
+    // What is no music keeps the suggestions of the video site.
+    assert_eq!(radio("TALKTALKTAL", None, false).await.0, None);
+    assert!(radio("TALKTALKTAL", None, true).await.0.is_some());
+}
+
+/// A search that fails must not take the radio of the video away.
+#[tokio::test]
+async fn the_radio_of_a_video_is_used_when_its_song_is_not_found() {
+    let ask = |endpoint: &'static str, body: Value| {
+        let reply = match endpoint {
+            "search" => Err(Error::NoVerifiedMatch),
+            _ => Ok(answer(endpoint, &body)),
+        };
+        ready(reply).boxed()
+    };
+    let seed = song("VIDEOVIDEOV", "Numb", "Linkin Park");
+    let (response, of) = song_radio(&ask, &seed, None, true).await.unwrap().unwrap();
+    assert_eq!(of, "VIDEOVIDEOV");
+    assert_eq!(queue(ProviderId::YouTubeMusic, &response).len(), 2);
 }

@@ -3,8 +3,9 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
-use futures_util::StreamExt;
+use futures_util::future::BoxFuture;
 use futures_util::stream::FuturesUnordered;
+use futures_util::{FutureExt, StreamExt};
 use serde_json::{Value, json};
 use unicode_normalization::UnicodeNormalization;
 
@@ -238,6 +239,84 @@ fn queue(provider: ProviderId, response: &Value) -> Vec<TrackInfo> {
         .or_else(|| parse::find(response, "playlistPanelContinuation"))
         .map(|panel| parse::tracks(provider, panel))
         .unwrap_or_default()
+}
+
+/// What kind of upload `id` is by the queue of a `next` reply.
+fn upload_kind<'a>(response: &'a Value, id: &str) -> Option<&'a str> {
+    let mut kind = None;
+    parse::walk(response, &mut |key, value| {
+        if key == "playlistPanelVideoRenderer" && kind.is_none() && value["videoId"] == id {
+            kind = parse::find(value, "musicVideoType").and_then(Value::as_str);
+        }
+        false
+    });
+    kind
+}
+
+/// Sends a request to an endpoint of YouTube Music.
+type Ask<'a> = dyn Fn(&'static str, Value) -> BoxFuture<'a, Result<Value>> + Sync + 'a;
+
+fn radio(id: &str) -> Value {
+    json!({ "videoId": id, "playlistId": format!("RDAMVM{id}"), "isAudioOnly": true })
+}
+
+/// The start of the radio of `seed` at YouTube Music and the entry it is of.
+/// What follows a music video is music videos, with everything in them that is
+/// not music, so the radio of the song itself is preferred. `known` has the
+/// song of a video that was looked up before. `None` if `seed` is no music, which
+/// is only asked where `any` upload does not count as some.
+async fn song_radio(
+    ask: &Ask<'_>,
+    seed: &TrackInfo,
+    known: Option<String>,
+    any: bool,
+) -> Result<Option<(Value, String)>> {
+    if let Some(song) = known {
+        let response = ask("next", radio(&song)).await?;
+        return Ok(Some((response, song)));
+    }
+    let response = ask("next", radio(&seed.id)).await?;
+    let kind = upload_kind(&response, &seed.id);
+    if kind == Some(parse::SONG) {
+        return Ok(Some((response, seed.id.clone())));
+    }
+    // The queue names the performers, the title of a video often does not.
+    let named = queue(ProviderId::YouTubeMusic, &response)
+        .into_iter()
+        .find(|track| track.id == seed.id);
+    let wanted = named.as_ref().unwrap_or(seed);
+    match song_of(ask, wanted).await {
+        Ok(Some(song)) => match ask("next", radio(&song)).await {
+            Ok(response) => return Ok(Some((response, song))),
+            Err(error) => tracing::debug!(%error, "cannot read the radio of a song"),
+        },
+        Ok(None) => {}
+        Err(error) => tracing::debug!(%error, "cannot look for the song of a video"),
+    }
+    let is_music = any || kind.is_some_and(parse::is_official_type);
+    Ok(is_music.then(|| (response, seed.id.clone())))
+}
+
+/// The catalogue entry of the song in a video. How long they are says nothing:
+/// the video may have a story around the song.
+async fn song_of(ask: &Ask<'_>, video: &TrackInfo) -> Result<Option<String>> {
+    let Some(performer) = video.artists.first() else {
+        return Ok(None);
+    };
+    let name = matching::parsed(video).core;
+    let query = clean_query(&format!("{performer} {name}"));
+    let identity = Identity::new(video);
+    // See `attempts` for why it is asked twice.
+    for _ in 0..2 {
+        let body = json!({ "query": query, "params": MUSIC_SONGS });
+        let response = ask("search", body).await?;
+        let songs = parse::songs(&response);
+        if !songs.is_empty() {
+            let length = video.duration.unwrap_or_default();
+            return Ok(likely(&identity, length, songs).map(|song| song.id));
+        }
+    }
+    Ok(None)
 }
 
 fn radio_token(response: &Value) -> Option<String> {
@@ -486,20 +565,36 @@ pub(super) async fn related(
     if limit == 0 {
         return Ok(Vec::new());
     }
-    let music = is_music(provider);
-    let mix_id = if music {
-        format!("RDAMVM{}", seed.id)
-    } else {
-        format!("RD{}", seed.id)
+    let ask = |endpoint: &'static str, body: Value| {
+        shared
+            .call(provider, &MUSIC, endpoint, body, None, false)
+            .boxed()
     };
-    let first = next(
-        shared,
-        provider,
-        music,
-        json!({ "videoId": seed.id, "playlistId": mix_id, "isAudioOnly": music }),
-    )
-    .await?;
+    let any = is_music(provider);
+    let songs = match song_radio(&ask, seed, shared.songs.get(&seed.id), any).await {
+        Ok(songs) => songs,
+        Err(error) if any => return Err(error),
+        Err(error) => {
+            tracing::debug!(%error, "cannot read the radio of a video");
+            None
+        }
+    };
     let mut seen = HashSet::from([seed.id.clone()]);
+    let music = songs.is_some();
+    let mix_id = format!("RD{}", seed.id);
+    let first = match songs {
+        Some((response, song)) => {
+            if song != seed.id {
+                shared.songs.insert(seed.id.clone(), song.clone());
+                seen.insert(song);
+            }
+            response
+        }
+        None => {
+            let body = json!({ "videoId": seed.id, "playlistId": mix_id, "isAudioOnly": false });
+            next(shared, provider, false, body).await?
+        }
+    };
     let mut out = Vec::new();
     extend_unique(&mut out, &mut seen, queue(provider, &first));
 

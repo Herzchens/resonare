@@ -41,6 +41,8 @@ pub(super) struct Shared {
     players: Bounded<String, Arc<PlayerScript>>,
     /// `player` replies read for a description and not yet used for a stream.
     replies: Bounded<String, Kept>,
+    /// The catalogue entries of songs, by the video whose radio was asked for.
+    pub songs: Bounded<String, String>,
     solved_n: Bounded<(String, String), String>,
     solved_signatures: Bounded<(String, String), String>,
     /// Held while a player is compared with its copy.
@@ -104,6 +106,7 @@ impl Shared {
             replies: Bounded::new(CacheSettings::new(60, 4).within(8 << 20), |_, kept| {
                 json_weight(&kept.reply)
             }),
+            songs: Bounded::new(CacheSettings::new(24 * 3600, 256), |_, v| v.len()),
             solved_n: Bounded::new(CacheSettings::new(6 * 3600, 1024), |_, v| v.len()),
             solved_signatures: Bounded::new(CacheSettings::new(6 * 3600, 1024), |_, v| v.len()),
             proving: tokio::sync::Mutex::default(),
@@ -116,6 +119,7 @@ impl Shared {
         self.player_id.sweep();
         self.players.sweep();
         self.replies.sweep();
+        self.songs.sweep();
         self.solved_n.sweep();
         self.solved_signatures.sweep();
     }

@@ -297,3 +297,33 @@ async fn health_checks_pass() {
     YouTube::new(&ctx).health().await.unwrap();
     YouTubeMusic::new(&ctx).health().await.unwrap();
 }
+
+/// Songs follow a music video, not more videos.
+#[tokio::test]
+async fn songs_follow_a_music_video() {
+    let ctx = context();
+    let music = YouTubeMusic::new(&ctx);
+    let video = YouTube::new(&ctx);
+    let providers: [&dyn Provider; 2] = [&music, &video];
+    // Vietnamese, English and Japanese ones, and one that is no music.
+    for id in ["Llw9Q6akRo4", "Ys7-6_t7OEQ", "x8VYWazR5mE", "jNQXAC9IVRw"] {
+        for provider in providers {
+            let seed = provider.track(id).await.unwrap();
+            let started = Instant::now();
+            let related = provider.related(&seed, 25).await.unwrap();
+            println!(
+                "--- {} after {} in {:?}",
+                provider.id(),
+                describe(&seed),
+                started.elapsed()
+            );
+            for track in related.iter().take(6) {
+                println!("    {}", describe(track));
+            }
+            assert!(related.iter().all(|track| track.id != id));
+            let started = Instant::now();
+            assert!(!provider.related(&seed, 25).await.unwrap().is_empty());
+            println!("    again in {:?}", started.elapsed());
+        }
+    }
+}
