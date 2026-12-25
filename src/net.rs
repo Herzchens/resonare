@@ -172,7 +172,11 @@ pub(crate) fn client_builder(allow_private: bool) -> reqwest::ClientBuilder {
         .redirect(redirect)
         .dns_resolver(Arc::new(PublicResolver { allow_private }))
         .connect_timeout(Duration::from_secs(5))
-        .pool_idle_timeout(Duration::from_secs(30));
+        .pool_idle_timeout(POOL_IDLE)
+        // Every request to a server shares one connection with HTTP/2. One that
+        // died was given each of them until the system noticed, minutes later.
+        .http2_keep_alive_interval(SILENCE)
+        .http2_keep_alive_timeout(NO_PONG);
     if !allow_private {
         // A system proxy would resolve names itself and bypass the guard.
         builder = builder.no_proxy();
@@ -180,6 +184,12 @@ pub(crate) fn client_builder(allow_private: bool) -> reqwest::ClientBuilder {
     builder
 }
 
+/// Silence during a request after which the server is asked for a sign of life,
+/// and how long that may take. Together less than a request may.
+const SILENCE: Duration = Duration::from_secs(4);
+const NO_PONG: Duration = Duration::from_secs(3);
+/// How long a connection nobody uses is kept.
+pub(crate) const POOL_IDLE: Duration = Duration::from_secs(30);
 /// All response bodies together, whatever the number of requests.
 const BODY_BUDGET_KIB: usize = 32 * 1024;
 /// How long a body waits for room in that budget.
@@ -748,5 +758,33 @@ mod tests {
         assert!(http.check_url("http://127.0.0.1/").is_err());
         let fetched = http.fetch("http://127.0.0.1/", 10).await;
         assert!(matches!(fetched, Err(Error::Blocked(_))), "{fetched:?}");
+    }
+
+    /// A connection that died was given every later request to its server.
+    #[tokio::test]
+    async fn a_dead_http2_connection_is_not_used_again() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = connections.clone();
+        tokio::spawn(async move {
+            let mut open = Vec::new();
+            while let Ok((mut socket, _)) = listener.accept().await {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                // Settings, and those of the client accepted. Then nothing.
+                let settings = [0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1, 0, 0, 0, 0];
+                socket.write_all(&settings).await.unwrap();
+                let _ = socket.read(&mut [0; 1024]).await;
+                open.push(socket);
+            }
+        });
+        let builder = client_builder(true).http2_prior_knowledge();
+        let client = builder.build().unwrap();
+        let whole = crate::ResonareConfig::default().request_timeout();
+        assert!(client.get(&url).timeout(whole).send().await.is_err());
+        let soon = Duration::from_millis(500);
+        assert!(client.get(&url).timeout(soon).send().await.is_err());
+        assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 }

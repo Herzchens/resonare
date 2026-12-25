@@ -18,4 +18,5 @@ First release. For those who used the crate from Git:
 - `Resonare::related` works for a track of any provider. For one that knows no related tracks, such as Spotify, it starts from the same recording at another.
 - `Resonare::suspend` is replaced by `take_offline` and `bring_back`: a provider stays offline until the host has seen it work again, and `ProviderStatus::offline` says why and since when.
 - A query answered about as well by the same song from two performers returns `Resolution::Choices`, also when both recordings last as long.
+- A connection that has died is noticed within seconds and not used for the next requests. With HTTP/2 those all share one, and failed until the system gave it up.
 - One provider holds at most three quarters of `max_concurrent_requests`.
