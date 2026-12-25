@@ -10,8 +10,7 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 use url::Url;
 
-use crate::cache::Bounded;
-use crate::config::CacheSettings;
+use crate::cache::Described;
 use crate::error::{Error, Result};
 use crate::html::unescape;
 use crate::net::Http;
@@ -31,7 +30,7 @@ pub struct Bandcamp {
     http: Http,
     /// The streams of tracks that were described and not yet played: both are
     /// on the same page.
-    described: Bounded<String, MediaSource>,
+    described: Described<MediaSource>,
 }
 
 /// The `data-tralbum` attribute of a track or album page.
@@ -111,9 +110,7 @@ impl Bandcamp {
     pub fn new(ctx: &ProviderContext) -> Self {
         Self {
             http: ctx.http.clone(),
-            described: Bounded::new(CacheSettings::new(120, 32), |id, source| {
-                id.len() + source.url.len()
-            }),
+            described: Described::new(),
         }
     }
 
@@ -136,9 +133,7 @@ impl Bandcamp {
             .ok_or_else(|| Error::NotFound(format!("{ID}: not a track")))?;
         let mut track =
             track_from(item, &page).ok_or_else(|| Error::NotFound(format!("{ID}: not a track")))?;
-        if let Ok(source) = stream(item) {
-            self.described.insert(track.id.clone(), source);
-        }
+        self.described.keep(&track.id, stream(item));
         track.isrc = text(page.current.and_then(|c| c.isrc));
         track.album = attribute::<Embed>(html, "data-embed")?
             .and_then(|embed| embed.album_embed_data)
@@ -495,8 +490,6 @@ impl Provider for Bandcamp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::ResonareConfig;
-    use std::sync::Arc;
 
     fn link(url: &str) -> Option<Link> {
         parse_link(&Url::parse(url).unwrap())
@@ -593,10 +586,7 @@ mod tests {
     #[tokio::test]
     async fn a_track_is_described_and_played_from_one_page() {
         // Nothing may be asked for: every request fails.
-        let provider = Bandcamp::new(&ProviderContext {
-            http: Http::new(Duration::from_nanos(1), 1, 1 << 16, false).unwrap(),
-            config: Arc::new(ResonareConfig::default()),
-        });
+        let provider = Bandcamp::new(&ProviderContext::offline());
         let html = html(
             r#"{"url":"https://a.bandcamp.com/track/one","artist":"Band","trackinfo":[
             {"title":"One","title_link":"/track/one","file":{"mp3-128":"https://t4.bcbits.com/s"}}]}"#,

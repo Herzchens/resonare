@@ -11,6 +11,7 @@ use reqwest::header::{COOKIE, REFERER, SET_COOKIE, USER_AGENT};
 use serde_json::{Value, json};
 use url::Url;
 
+use crate::cache::Described;
 use crate::error::{Error, Result};
 use crate::net::Http;
 use crate::provider::{Capabilities, Link, Provider, SearchHit, SearchRequest};
@@ -28,12 +29,14 @@ const MAX_PAGES: usize = 10;
 
 pub struct NicoNico {
     http: Http,
+    described: Described<Rights>,
 }
 
 impl NicoNico {
     pub fn new(ctx: &ProviderContext) -> Self {
         Self {
             http: ctx.http.clone(),
+            described: Described::new(),
         }
     }
 
@@ -70,6 +73,12 @@ impl NicoNico {
             }
             other => other,
         })
+    }
+
+    fn describe(&self, watch: &Value) -> Result<TrackInfo> {
+        let track = watch_track(watch)?;
+        self.described.keep(&track.id, rights(watch));
+        Ok(track)
     }
 
     /// Items of a paged listing, following pages until `limit`.
@@ -188,6 +197,7 @@ fn watch_track(data: &Value) -> Result<TrackInfo> {
 }
 
 /// What is needed to request the HLS rendition.
+#[derive(Clone)]
 struct Rights {
     outputs: (String, String),
     access_key: String,
@@ -305,6 +315,10 @@ fn parse_link(url: &Url) -> Option<Link> {
 
 #[async_trait]
 impl Provider for NicoNico {
+    fn trim(&self) {
+        self.described.sweep();
+    }
+
     fn id(&self) -> ProviderId {
         ID
     }
@@ -356,7 +370,7 @@ impl Provider for NicoNico {
     }
 
     async fn track(&self, id: &str) -> Result<TrackInfo> {
-        watch_track(&self.watch(id).await?)
+        self.describe(&self.watch(id).await?)
     }
 
     async fn collection(&self, link: &Link, limit: usize) -> Result<Collection> {
@@ -444,8 +458,10 @@ impl Provider for NicoNico {
     }
 
     async fn resolve_audio(&self, track: &TrackInfo) -> Result<MediaSource> {
-        let watch = self.watch(&track.id).await?;
-        let rights = rights(&watch)?;
+        let rights = match self.described.take(&track.id) {
+            Some(rights) => rights,
+            None => rights(&self.watch(&track.id).await?)?,
+        };
         let (video, audio) = &rights.outputs;
         let request = Self::frontend(
             self.http
@@ -605,6 +621,22 @@ mod tests {
         }}))
         .unwrap();
         assert_eq!(listed.artists, ["o"]);
+    }
+
+    #[test]
+    fn a_description_keeps_what_playing_needs() {
+        let provider = NicoNico::new(&ProviderContext::offline());
+        let watch = json!({
+            "video": {"id": "sm9", "title": "t", "duration": 9},
+            "client": {"watchTrackId": "t"},
+            "media": {"domand": {"accessRightKey": "k",
+                "audios": [{"id": "a", "isAvailable": true, "bitRate": 64}],
+                "videos": [{"id": "v", "isAvailable": true}]}}
+        });
+        let track = provider.describe(&watch).unwrap();
+        let kept = provider.described.take(&track.id).unwrap();
+        assert_eq!((&*kept.access_key, &*kept.track_id), ("k", "t"));
+        assert!(provider.described.take(&track.id).is_none());
     }
 }
 

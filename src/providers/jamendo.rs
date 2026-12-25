@@ -8,6 +8,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 use url::Url;
 
+use crate::cache::Described;
 use crate::config::ResonareConfig;
 use crate::error::{Error, Result};
 use crate::net::Http;
@@ -21,6 +22,7 @@ const PAGE: usize = 200;
 
 pub struct Jamendo {
     http: Http,
+    described: Described<MediaSource>,
     config: Arc<ResonareConfig>,
 }
 
@@ -28,6 +30,7 @@ impl Jamendo {
     pub fn new(ctx: &ProviderContext) -> Self {
         Self {
             http: ctx.http.clone(),
+            described: Described::new(),
             config: ctx.config.clone(),
         }
     }
@@ -50,6 +53,12 @@ impl Jamendo {
             .query(&[("client_id", client_id), ("format", "json")])
             .query(query);
         results(self.http.json(ID, request).await?)
+    }
+
+    fn describe(&self, value: &Value) -> Result<TrackInfo> {
+        let track = track_from(value).ok_or_else(|| Error::parse(ID, "incomplete track"))?;
+        self.described.keep(&track.id, stream(value));
+        Ok(track)
     }
 
     async fn raw_track(&self, id: &str) -> Result<Value> {
@@ -189,8 +198,21 @@ fn parse_link(url: &Url) -> Option<Link> {
     numeric(id).ok().map(|id| Link::new(kind, id))
 }
 
+fn stream(value: &Value) -> Result<MediaSource> {
+    let url = text(&value["audio"])
+        .ok_or_else(|| Error::denied(ID, "no streaming URL for this track"))?;
+    let mut source = MediaSource::progressive(ID, url);
+    source.container = Container::Mp3;
+    source.codec = Codec::Mp3;
+    Ok(source)
+}
+
 #[async_trait]
 impl Provider for Jamendo {
+    fn trim(&self) {
+        self.described.sweep();
+    }
+
     fn id(&self) -> ProviderId {
         ID
     }
@@ -243,7 +265,7 @@ impl Provider for Jamendo {
     }
 
     async fn track(&self, id: &str) -> Result<TrackInfo> {
-        track_from(&self.raw_track(id).await?).ok_or_else(|| Error::parse(ID, "incomplete track"))
+        self.describe(&self.raw_track(id).await?)
     }
 
     async fn collection(&self, link: &Link, limit: usize) -> Result<Collection> {
@@ -289,13 +311,10 @@ impl Provider for Jamendo {
     }
 
     async fn resolve_audio(&self, track: &TrackInfo) -> Result<MediaSource> {
-        let value = self.raw_track(&track.id).await?;
-        let url = text(&value["audio"])
-            .ok_or_else(|| Error::denied(ID, "no streaming URL for this track"))?;
-        let mut source = MediaSource::progressive(ID, url);
-        source.container = Container::Mp3;
-        source.codec = Codec::Mp3;
-        Ok(source)
+        if let Some(source) = self.described.take(&track.id) {
+            return Ok(source);
+        }
+        stream(&self.raw_track(&track.id).await?)
     }
 
     async fn health(&self) -> Result<()> {
@@ -373,6 +392,17 @@ mod tests {
         });
         assert!(!provider.capabilities().search && provider.capabilities().requires_auth);
         assert!(matches!(provider.track("1").await, Err(Error::Auth { .. })));
+    }
+
+    #[tokio::test]
+    async fn a_link_is_described_and_played_from_one_reply() {
+        let provider = Jamendo::new(&ProviderContext::offline());
+        let value = json!({"id": "9", "name": "T", "artist_name": "A", "audio": "https://x/s"});
+        let track = provider.describe(&value).unwrap();
+        let source = provider.resolve_audio(&track).await.unwrap();
+        assert_eq!(source.url, "https://x/s");
+        // Asked again, its address did not work: the track is looked up anew.
+        assert!(provider.resolve_audio(&track).await.is_err());
     }
 }
 

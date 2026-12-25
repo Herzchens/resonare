@@ -7,6 +7,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 use url::Url;
 
+use crate::cache::Described;
 use crate::config::ResonareConfig;
 use crate::error::{Error, Result};
 use crate::net::Http;
@@ -37,6 +38,7 @@ const RESERVED: &[&str] = &[
 
 pub struct Audius {
     http: Http,
+    described: Described<MediaSource>,
     config: Arc<ResonareConfig>,
 }
 
@@ -44,6 +46,7 @@ impl Audius {
     pub fn new(ctx: &ProviderContext) -> Self {
         Self {
             http: ctx.http.clone(),
+            described: Described::new(),
             config: ctx.config.clone(),
         }
     }
@@ -68,6 +71,29 @@ impl Audius {
             Value::Null => Err(Error::NotFound(format!("{ID}: no data"))),
             data => Ok(data),
         }
+    }
+
+    fn describe(&self, value: &Value) -> Result<TrackInfo> {
+        let track =
+            track_from(value).ok_or_else(|| Error::NotFound(format!("{ID}: not a track")))?;
+        self.described.keep(&track.id, self.source(value));
+        Ok(track)
+    }
+
+    fn source(&self, value: &Value) -> Result<MediaSource> {
+        check_streamable(value)?;
+        let id = text(&value["id"])
+            .filter(|id| is_hash(id))
+            .ok_or_else(|| Error::parse(ID, "track without id"))?;
+        // The stable API URL redirects to a freshly signed content node URL.
+        let mut url = Url::parse(&format!("{API}/tracks/{id}/stream"))
+            .map_err(|_| Error::parse(ID, "invalid stream url"))?;
+        url.query_pairs_mut()
+            .append_pair("app_name", self.app_name());
+        let mut source = MediaSource::progressive(ID, url.as_str());
+        source.container = Container::Mp3;
+        source.codec = Codec::Mp3;
+        Ok(source)
     }
 
     /// First entity for a hash id or a `handle/slug` permalink path.
@@ -218,6 +244,10 @@ fn parse_link(url: &Url) -> Option<Link> {
 
 #[async_trait]
 impl Provider for Audius {
+    fn trim(&self) {
+        self.described.sweep();
+    }
+
     fn id(&self) -> ProviderId {
         ID
     }
@@ -274,8 +304,7 @@ impl Provider for Audius {
     }
 
     async fn track(&self, id: &str) -> Result<TrackInfo> {
-        let value = self.entity("tracks", id).await?;
-        track_from(&value).ok_or_else(|| Error::NotFound(format!("{ID}: not a track")))
+        self.describe(&self.entity("tracks", id).await?)
     }
 
     async fn collection(&self, link: &Link, limit: usize) -> Result<Collection> {
@@ -345,20 +374,10 @@ impl Provider for Audius {
     }
 
     async fn resolve_audio(&self, track: &TrackInfo) -> Result<MediaSource> {
-        let value = self.entity("tracks", &track.id).await?;
-        check_streamable(&value)?;
-        let id = text(&value["id"])
-            .filter(|id| is_hash(id))
-            .ok_or_else(|| Error::parse(ID, "track without id"))?;
-        // The stable API URL redirects to a freshly signed content node URL.
-        let mut url = Url::parse(&format!("{API}/tracks/{id}/stream"))
-            .map_err(|_| Error::parse(ID, "invalid stream url"))?;
-        url.query_pairs_mut()
-            .append_pair("app_name", self.app_name());
-        let mut source = MediaSource::progressive(ID, url.as_str());
-        source.container = Container::Mp3;
-        source.codec = Codec::Mp3;
-        Ok(source)
+        if let Some(source) = self.described.take(&track.id) {
+            return Ok(source);
+        }
+        self.source(&self.entity("tracks", &track.id).await?)
     }
 
     async fn health(&self) -> Result<()> {
@@ -420,6 +439,28 @@ mod tests {
                 Err(Error::AccessDenied { .. })
             ));
         }
+    }
+
+    #[tokio::test]
+    async fn a_link_is_described_and_played_from_one_reply() {
+        let provider = Audius::new(&ProviderContext::offline());
+        let mut value = json!({
+            "id": "abc", "title": "T", "permalink": "/u/t-1", "is_streamable": true,
+            "user": {"name": "U"}
+        });
+        let track = provider.describe(&value).unwrap();
+        let source = provider.resolve_audio(&track).await.unwrap();
+        assert_eq!(
+            source.url,
+            "https://api.audius.co/v1/tracks/abc/stream?app_name=resonare"
+        );
+        // Asked again, its address did not work: the track is looked up anew.
+        assert!(provider.resolve_audio(&track).await.is_err());
+
+        // Why a track cannot be played is not known from a description.
+        value["is_streamable"] = json!(false);
+        let gated = provider.describe(&value).unwrap();
+        assert!(provider.resolve_audio(&gated).await.is_err());
     }
 }
 

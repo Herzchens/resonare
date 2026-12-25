@@ -7,6 +7,7 @@ use percent_encoding::percent_decode_str;
 use reqwest::header::{CONTENT_DISPOSITION, CONTENT_RANGE, CONTENT_TYPE, HeaderName, RANGE};
 use url::Url;
 
+use crate::cache::Described;
 use crate::error::{Error, Result};
 use crate::net::{Http, header_text};
 use crate::provider::{Capabilities, Link, Provider};
@@ -18,6 +19,7 @@ const DOWNLOAD: &str = "https://drive.usercontent.google.com/download";
 
 pub struct GoogleDrive {
     http: Http,
+    described: Described<MediaSource>,
 }
 
 #[derive(Debug)]
@@ -26,6 +28,17 @@ struct Probe {
     container: Container,
     codec: Codec,
     length: Option<u64>,
+}
+
+impl Probe {
+    fn source(&self, id: &str) -> Result<MediaSource> {
+        let (file, key) = split_id(id)?;
+        let mut source = MediaSource::progressive(ID, download_url(file, key)?);
+        source.container = self.container;
+        source.codec = self.codec;
+        source.content_length = self.length;
+        Ok(source)
+    }
 }
 
 fn is_file_id(s: &str) -> bool {
@@ -167,7 +180,23 @@ impl GoogleDrive {
     pub fn new(ctx: &ProviderContext) -> Self {
         Self {
             http: ctx.http.clone(),
+            described: Described::new(),
         }
+    }
+
+    fn describe(&self, id: &str, probe: &Probe) -> Result<TrackInfo> {
+        let (file, key) = split_id(id)?;
+        let mut url = format!("https://drive.google.com/file/d/{file}/view");
+        if let Some(key) = key {
+            url.push_str("?resourcekey=");
+            url.push_str(key);
+        }
+        let title = probe
+            .name
+            .rsplit_once('.')
+            .map_or(probe.name.as_str(), |(stem, _)| stem);
+        self.described.keep(id, probe.source(id));
+        Ok(TrackInfo::new(ID, id, url, title))
     }
 
     async fn probe(&self, id: &str) -> Result<Probe> {
@@ -207,6 +236,10 @@ impl GoogleDrive {
 
 #[async_trait]
 impl Provider for GoogleDrive {
+    fn trim(&self) {
+        self.described.sweep();
+    }
+
     fn id(&self) -> ProviderId {
         ID
     }
@@ -223,28 +256,14 @@ impl Provider for GoogleDrive {
     }
 
     async fn track(&self, id: &str) -> Result<TrackInfo> {
-        let probe = self.probe(id).await?;
-        let (file, key) = split_id(id)?;
-        let mut url = format!("https://drive.google.com/file/d/{file}/view");
-        if let Some(key) = key {
-            url.push_str("?resourcekey=");
-            url.push_str(key);
-        }
-        let title = probe
-            .name
-            .rsplit_once('.')
-            .map_or(probe.name.as_str(), |(stem, _)| stem);
-        Ok(TrackInfo::new(ID, id, url, title))
+        self.describe(id, &self.probe(id).await?)
     }
 
     async fn resolve_audio(&self, track: &TrackInfo) -> Result<MediaSource> {
-        let probe = self.probe(&track.id).await?;
-        let (file, key) = split_id(&track.id)?;
-        let mut source = MediaSource::progressive(ID, download_url(file, key)?);
-        source.container = probe.container;
-        source.codec = probe.codec;
-        source.content_length = probe.length;
-        Ok(source)
+        if let Some(source) = self.described.take(&track.id) {
+            return Ok(source);
+        }
+        self.probe(&track.id).await?.source(&track.id)
     }
 
     /// A missing file must be answered with "not found".
@@ -331,6 +350,23 @@ mod tests {
             page_error("accounts.google.com", ""),
             Error::AccessDenied { .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn a_link_is_described_and_played_from_one_reply() {
+        let provider = GoogleDrive::new(&ProviderContext::offline());
+        let probe = Probe {
+            name: "song.mp3".into(),
+            container: Container::Mp3,
+            codec: Codec::Mp3,
+            length: Some(7),
+        };
+        let track = provider.describe(FILE, &probe).unwrap();
+        assert_eq!(track.title, "song");
+        let source = provider.resolve_audio(&track).await.unwrap();
+        assert_eq!(source.content_length, Some(7));
+        // Asked again, its address did not work: the file is looked at anew.
+        assert!(provider.resolve_audio(&track).await.is_err());
     }
 }
 

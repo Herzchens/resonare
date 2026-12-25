@@ -9,6 +9,7 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_perc
 use serde_json::Value;
 use url::Url;
 
+use crate::cache::Described;
 use crate::error::{Error, Result};
 use crate::matching::language;
 use crate::net::Http;
@@ -29,12 +30,14 @@ const PATH: &AsciiSet = &NON_ALPHANUMERIC
 
 pub struct InternetArchive {
     http: Http,
+    described: Described<MediaSource>,
 }
 
 impl InternetArchive {
     pub fn new(ctx: &ProviderContext) -> Self {
         Self {
             http: ctx.http.clone(),
+            described: Described::new(),
         }
     }
 
@@ -45,6 +48,14 @@ impl InternetArchive {
         let request = self.http.get(format!("{HOST}/metadata/{identifier}"));
         let value: Value = self.http.json(ID, request).await?;
         Item::parse(identifier, &value)
+    }
+
+    fn describe(&self, id: &str, item: &Item) -> Result<TrackInfo> {
+        let (_, file) = split_id(id);
+        let mut track = item.track(item.find(file)?);
+        track.id = id.to_owned();
+        self.described.keep(id, item.source(file));
+        Ok(track)
     }
 
     async fn documents(&self, query: &str, rows: usize) -> Result<Vec<Value>> {
@@ -278,6 +289,35 @@ impl Item {
         found.ok_or_else(|| Error::NotFound(format!("{ID}: no such audio file in item")))
     }
 
+    /// The best file of a recording.
+    fn source(&self, file: Option<&str>) -> Result<MediaSource> {
+        if self.restricted {
+            return Err(Error::denied(ID, "item access is restricted"));
+        }
+        let audio = self
+            .find(file)?
+            .best()
+            .ok_or_else(|| Error::denied(ID, "audio files are private"))?;
+        let url = format!(
+            "{HOST}/download/{}/{}",
+            self.identifier,
+            utf8_percent_encode(&audio.name, PATH)
+        );
+        let mut source = MediaSource::progressive(ID, url);
+        (source.container, source.codec) = match extension(&audio.name).as_str() {
+            "mp3" => (Container::Mp3, Codec::Mp3),
+            "ogg" | "oga" => (Container::Ogg, Codec::Vorbis),
+            "opus" => (Container::Ogg, Codec::Opus),
+            "m4a" => (Container::Mp4, Codec::Aac),
+            "aac" => (Container::Aac, Codec::Aac),
+            "flac" => (Container::Flac, Codec::Flac),
+            "wav" => (Container::Wav, Codec::Pcm),
+            _ => (Container::Unknown, Codec::Unknown),
+        };
+        source.content_length = audio.size;
+        Ok(source)
+    }
+
     /// The recording whose title best answers `query`.
     fn closest(&self, query: &str) -> Option<&Recording> {
         let query = query.to_lowercase();
@@ -343,6 +383,10 @@ fn parse_link(url: &Url) -> Option<Link> {
 
 #[async_trait]
 impl Provider for InternetArchive {
+    fn trim(&self) {
+        self.described.sweep();
+    }
+
     fn id(&self) -> ProviderId {
         ID
     }
@@ -424,11 +468,8 @@ impl Provider for InternetArchive {
     }
 
     async fn track(&self, id: &str) -> Result<TrackInfo> {
-        let (identifier, file) = split_id(id);
-        let item = self.item(identifier).await?;
-        let mut track = item.track(item.find(file)?);
-        track.id = id.to_owned();
-        Ok(track)
+        let (identifier, _) = split_id(id);
+        self.describe(id, &self.item(identifier).await?)
     }
 
     async fn collection(&self, link: &Link, limit: usize) -> Result<Collection> {
@@ -457,32 +498,12 @@ impl Provider for InternetArchive {
     }
 
     async fn resolve_audio(&self, track: &TrackInfo) -> Result<MediaSource> {
+        if let Some(source) = self.described.take(&track.id) {
+            return Ok(source);
+        }
         let (identifier, file) = split_id(&track.id);
         let item = self.item(identifier).await?;
-        if item.restricted {
-            return Err(Error::denied(ID, "item access is restricted"));
-        }
-        let audio = item
-            .find(file)?
-            .best()
-            .ok_or_else(|| Error::denied(ID, "audio files are private"))?;
-        let url = format!(
-            "{HOST}/download/{identifier}/{}",
-            utf8_percent_encode(&audio.name, PATH)
-        );
-        let mut source = MediaSource::progressive(ID, url);
-        (source.container, source.codec) = match extension(&audio.name).as_str() {
-            "mp3" => (Container::Mp3, Codec::Mp3),
-            "ogg" | "oga" => (Container::Ogg, Codec::Vorbis),
-            "opus" => (Container::Ogg, Codec::Opus),
-            "m4a" => (Container::Mp4, Codec::Aac),
-            "aac" => (Container::Aac, Codec::Aac),
-            "flac" => (Container::Flac, Codec::Flac),
-            "wav" => (Container::Wav, Codec::Pcm),
-            _ => (Container::Unknown, Codec::Unknown),
-        };
-        source.content_length = audio.size;
-        Ok(source)
+        item.source(file)
     }
 
     async fn health(&self) -> Result<()> {
@@ -547,6 +568,21 @@ mod tests {
             Err(Error::NotFound(_))
         ));
         assert_eq!(sanitize("a\" OR (b:c) AND d"), "a b c d");
+    }
+
+    #[tokio::test]
+    async fn a_link_is_described_and_played_from_one_reply() {
+        let provider = InternetArchive::new(&ProviderContext::offline());
+        let value = json!({
+            "metadata": {"title": "Album"},
+            "files": [{"name": "1.mp3", "source": "original"}, {"name": "2.mp3", "source": "original"}]
+        });
+        let item = Item::parse("item", &value).unwrap();
+        let track = provider.describe("item/2.mp3", &item).unwrap();
+        let source = provider.resolve_audio(&track).await.unwrap();
+        assert_eq!(source.url, "https://archive.org/download/item/2.mp3");
+        // Asked again, its address did not work: the track is looked up anew.
+        assert!(provider.resolve_audio(&track).await.is_err());
     }
 }
 

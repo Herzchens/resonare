@@ -10,6 +10,7 @@ use reqwest::header::{COOKIE, HeaderValue, REFERER, USER_AGENT};
 use serde_json::{Value, json};
 use url::Url;
 
+use crate::cache::Described;
 use crate::config::ResonareConfig;
 use crate::error::{Error, Result};
 use crate::net::Http;
@@ -27,6 +28,7 @@ const PAGE: usize = 80;
 
 pub struct QqMusic {
     http: Http,
+    described: Described<String>,
     config: Arc<ResonareConfig>,
 }
 
@@ -34,6 +36,7 @@ impl QqMusic {
     pub fn new(ctx: &ProviderContext) -> Self {
         Self {
             http: ctx.http.clone(),
+            described: Described::new(),
             config: ctx.config.clone(),
         }
     }
@@ -88,6 +91,17 @@ impl QqMusic {
             .map(|t| (t.id.clone(), t))
             .collect();
         Ok(mids.iter().filter_map(|m| found.remove(m)).collect())
+    }
+
+    fn describe(&self, data: &Value) -> Result<TrackInfo> {
+        let mut track = track_from(&data["track_info"])
+            .ok_or_else(|| Error::NotFound(format!("{ID}: no such song")))?;
+        track.language = data["info"]["lan"]["content"][0]["value"]
+            .as_str()
+            .and_then(language_code)
+            .map(str::to_owned);
+        self.described.keep(&track.id, media_mid(data));
+        Ok(track)
     }
 
     async fn song(&self, mid: &str) -> Result<Value> {
@@ -308,8 +322,21 @@ fn mid(id: &str) -> Result<&str> {
     }
 }
 
+/// The name of a song's audio files.
+fn media_mid(data: &Value) -> Result<String> {
+    data["track_info"]["file"]["media_mid"]
+        .as_str()
+        .filter(|m| is_mid(m))
+        .map(str::to_owned)
+        .ok_or_else(|| Error::denied(ID, "no audio file for this song"))
+}
+
 #[async_trait]
 impl Provider for QqMusic {
+    fn trim(&self) {
+        self.described.sweep();
+    }
+
     fn id(&self) -> ProviderId {
         ID
     }
@@ -373,14 +400,7 @@ impl Provider for QqMusic {
     }
 
     async fn track(&self, id: &str) -> Result<TrackInfo> {
-        let data = self.song(mid(id)?).await?;
-        let mut track = track_from(&data["track_info"])
-            .ok_or_else(|| Error::NotFound(format!("{ID}: no such song")))?;
-        track.language = data["info"]["lan"]["content"][0]["value"]
-            .as_str()
-            .and_then(language_code)
-            .map(str::to_owned);
-        Ok(track)
+        self.describe(&self.song(mid(id)?).await?)
     }
 
     async fn collection(&self, link: &Link, limit: usize) -> Result<Collection> {
@@ -496,11 +516,10 @@ impl Provider for QqMusic {
             .ok_or_else(|| Error::auth(ID, "qqmusic_cookie is required for streams"))?;
         let uin = cookie_uin(cookie).ok_or_else(|| Error::auth(ID, "cookie has no uin"))?;
         let id = mid(&track.id)?;
-        let data = self.song(id).await?;
-        let media = data["track_info"]["file"]["media_mid"]
-            .as_str()
-            .filter(|m| is_mid(m))
-            .ok_or_else(|| Error::denied(ID, "no audio file for this song"))?;
+        let media = match self.described.take(id) {
+            Some(media) => media,
+            None => media_mid(&self.song(id).await?)?,
+        };
         let files = [format!("M500{media}.mp3"), format!("C400{media}.m4a")];
         let guid = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -613,6 +632,19 @@ mod tests {
             provider.resolve_audio(&track).await,
             Err(Error::Auth { .. })
         ));
+    }
+
+    #[test]
+    fn a_description_keeps_what_playing_needs() {
+        let provider = QqMusic::new(&ProviderContext::offline());
+        let song = json!({"track_info": {
+            "mid": "0039MnYb0qxYhV", "title": "t", "interval": 9,
+            "singer": [{"name": "s"}], "file": {"media_mid": "002202B43Cq4V4"}
+        }});
+        let track = provider.describe(&song).unwrap();
+        let kept = provider.described.take(&track.id);
+        assert_eq!(kept.as_deref(), Some("002202B43Cq4V4"));
+        assert!(provider.described.take(&track.id).is_none());
     }
 }
 

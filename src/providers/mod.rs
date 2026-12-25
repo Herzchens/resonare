@@ -119,6 +119,29 @@ pub struct ProviderContext {
     pub config: Arc<ResonareConfig>,
 }
 
+#[cfg(all(
+    test,
+    any(
+        feature = "archive",
+        feature = "audius",
+        feature = "bandcamp",
+        feature = "gdrive",
+        feature = "hearthis",
+        feature = "jamendo",
+        feature = "niconico",
+        feature = "qqmusic"
+    )
+))]
+impl ProviderContext {
+    /// Every request fails: for what must not ask for anything.
+    pub fn offline() -> Self {
+        Self {
+            http: Http::new(std::time::Duration::from_nanos(1), 1, 1 << 16, false).unwrap(),
+            config: Arc::new(ResonareConfig::default()),
+        }
+    }
+}
+
 /// Builds one provider. Construction performs no I/O.
 pub fn build(id: ProviderId, ctx: &ProviderContext) -> Result<Arc<dyn Provider>> {
     // Unused when every provider is compiled out.

@@ -186,7 +186,18 @@ where
     }
 
     /// Gives the value away, for one that is good for a single use.
-    #[cfg(any(feature = "youtube", feature = "soundcloud", feature = "bandcamp"))]
+    #[cfg(any(
+        feature = "archive",
+        feature = "audius",
+        feature = "bandcamp",
+        feature = "gdrive",
+        feature = "hearthis",
+        feature = "jamendo",
+        feature = "niconico",
+        feature = "qqmusic",
+        feature = "soundcloud",
+        feature = "youtube"
+    ))]
     pub fn take(&self, key: &K) -> Option<V> {
         let value = self.get(key);
         self.invalidate(key);
@@ -249,6 +260,53 @@ where
         asked.finish();
         *result = Some(loaded.clone());
         loaded
+    }
+}
+
+/// What it takes to play the tracks that were described and not yet played, so
+/// that a link is looked up once and not twice. Each is good for one use: who
+/// asks again found that it did not work.
+#[cfg(any(
+    feature = "archive",
+    feature = "audius",
+    feature = "bandcamp",
+    feature = "gdrive",
+    feature = "hearthis",
+    feature = "jamendo",
+    feature = "niconico",
+    feature = "qqmusic"
+))]
+pub struct Described<T>(Bounded<String, T>);
+
+#[cfg(any(
+    feature = "archive",
+    feature = "audius",
+    feature = "bandcamp",
+    feature = "gdrive",
+    feature = "hearthis",
+    feature = "jamendo",
+    feature = "niconico",
+    feature = "qqmusic"
+))]
+impl<T: Clone> Described<T> {
+    pub fn new() -> Self {
+        Self(Bounded::new(CacheSettings::new(120, 32), |_, _| 1))
+    }
+
+    /// Keeps `found` for the track. What cannot be played is not kept: it is
+    /// looked up again, and says why then.
+    pub fn keep(&self, id: &str, found: Result<T>) {
+        if let Ok(found) = found {
+            self.0.insert(id.to_owned(), found);
+        }
+    }
+
+    pub fn take(&self, id: &str) -> Option<T> {
+        self.0.take(&id.to_owned())
+    }
+
+    pub fn sweep(&self) {
+        self.0.sweep();
     }
 }
 

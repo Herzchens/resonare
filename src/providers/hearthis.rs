@@ -10,6 +10,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use url::Url;
 
+use crate::cache::Described;
 use crate::error::{Error, Result};
 use crate::net::Http;
 use crate::provider::{Capabilities, CollectionSummary, Link, Provider, SearchHit, SearchRequest};
@@ -49,12 +50,14 @@ const RESERVED: &[&str] = &[
 
 pub struct HearThis {
     http: Http,
+    described: Described<MediaSource>,
 }
 
 impl HearThis {
     pub fn new(ctx: &ProviderContext) -> Self {
         Self {
             http: ctx.http.clone(),
+            described: Described::new(),
         }
     }
 
@@ -62,6 +65,13 @@ impl HearThis {
         let request = self.http.get(format!("{API}/{path}")).query(query);
         let request = request.header(reqwest::header::USER_AGENT, USER_AGENT);
         self.http.json(ID, request).await
+    }
+
+    fn describe(&self, value: &Value) -> Result<TrackInfo> {
+        let track =
+            track_from(value).ok_or_else(|| Error::NotFound(format!("{ID}: not a track")))?;
+        self.described.keep(&track.id, stream(value, &track.id));
+        Ok(track)
     }
 
     async fn object(&self, id: &str) -> Result<Value> {
@@ -251,6 +261,10 @@ fn stream(v: &Value, id: &str) -> Result<MediaSource> {
 
 #[async_trait]
 impl Provider for HearThis {
+    fn trim(&self) {
+        self.described.sweep();
+    }
+
     fn id(&self) -> ProviderId {
         ID
     }
@@ -295,8 +309,7 @@ impl Provider for HearThis {
     }
 
     async fn track(&self, id: &str) -> Result<TrackInfo> {
-        let value = self.object(id).await?;
-        track_from(&value).ok_or_else(|| Error::NotFound(format!("{ID}: not a track")))
+        self.describe(&self.object(id).await?)
     }
 
     async fn collection(&self, link: &Link, limit: usize) -> Result<Collection> {
@@ -308,6 +321,9 @@ impl Provider for HearThis {
     }
 
     async fn resolve_audio(&self, track: &TrackInfo) -> Result<MediaSource> {
+        if let Some(source) = self.described.take(&track.id) {
+            return Ok(source);
+        }
         stream(&self.object(&track.id).await?, &track.id)
     }
 
@@ -414,6 +430,16 @@ mod tests {
         let mut named = item();
         named["stream_quality"] = json!("lossless");
         assert_eq!(stream(&named, "a/b").unwrap().bitrate_bps, None);
+    }
+
+    #[tokio::test]
+    async fn a_link_is_described_and_played_from_one_reply() {
+        let provider = HearThis::new(&ProviderContext::offline());
+        let track = provider.describe(&item()).unwrap();
+        let source = provider.resolve_audio(&track).await.unwrap();
+        assert_eq!(source.url, "https://api-v2.hearthis.at/dj/mix-1/listen/");
+        // Asked again, its address did not work: the track is looked up anew.
+        assert!(provider.resolve_audio(&track).await.is_err());
     }
 }
 
