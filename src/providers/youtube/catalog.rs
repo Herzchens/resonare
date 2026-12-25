@@ -1,7 +1,10 @@
 //! Metadata operations: search, single items, collections and radio queues.
 
 use std::collections::HashSet;
+use std::time::Duration;
 
+use futures_util::StreamExt;
+use futures_util::stream::FuturesUnordered;
 use serde_json::{Value, json};
 use unicode_normalization::UnicodeNormalization;
 
@@ -11,6 +14,7 @@ use super::player::{self, Playability};
 use super::session::Shared;
 use super::urls;
 use crate::error::{Error, Result};
+use crate::matching::{self, Identity, Verdict};
 use crate::provider::{Link, SearchHit, SearchRequest};
 use crate::types::{Collection, EntityKind, ProviderId, TrackInfo};
 
@@ -104,6 +108,12 @@ fn attempts(music: bool, kind: EntityKind) -> Option<&'static [&'static str]> {
     })
 }
 
+pub(super) async fn expect_search(shared: &Shared, provider: ProviderId) -> Result<()> {
+    shared
+        .connect(provider, profile(is_music(provider)).host)
+        .await
+}
+
 pub(super) async fn search(
     shared: &Shared,
     provider: ProviderId,
@@ -132,6 +142,86 @@ pub(super) async fn search(
         check_layout(provider, &response)?;
     }
     Ok(Vec::new())
+}
+
+/// Songs that YouTube Music offers while somebody types, four times as fast as
+/// it searches. Only entries of its catalogue count, and only those that the
+/// name and the performers already say are `wanted`; the reply that gives the
+/// length is the one a stream is made from.
+pub(super) async fn guess(
+    shared: &Shared,
+    provider: ProviderId,
+    wanted: &TrackInfo,
+) -> Result<Vec<TrackInfo>> {
+    let (Some(first), Some(duration)) = (wanted.artists.first(), wanted.duration) else {
+        return Ok(Vec::new());
+    };
+    if !is_music(provider) {
+        return Ok(Vec::new());
+    }
+    let mut offers: FuturesUnordered<_> = inputs(wanted, first)
+        .into_iter()
+        .map(|input| offered(shared, provider, input))
+        .collect();
+    let identity = Identity::new(wanted);
+    let mut fault = None;
+    let likely = loop {
+        match offers.next().await {
+            Some(Ok(songs)) => {
+                if let Some(likely) = likely(&identity, duration, songs) {
+                    break likely;
+                }
+            }
+            Some(Err(error)) => fault = Some(error),
+            None => return fault.map_or(Ok(Vec::new()), Err),
+        }
+    };
+    drop(offers);
+    let described = player_metadata(shared, provider, &likely.id).await?;
+    Ok(vec![TrackInfo {
+        duration: described.duration,
+        live: described.live,
+        artwork: described.artwork.or(likely.artwork),
+        ..likely
+    }])
+}
+
+/// What somebody who looks for `wanted` might type. What stands in brackets is
+/// seldom typed, and nothing is offered for it.
+fn inputs(wanted: &TrackInfo, performer: &str) -> Vec<String> {
+    let name = matching::parsed(wanted);
+    let both = format!("{performer} {}", name.core);
+    [name.core, both]
+        .into_iter()
+        .chain(name.aliases.into_iter().next())
+        .map(|input| clean_query(&input))
+        .filter(|input| !input.is_empty())
+        .collect()
+}
+
+/// The first of `songs` that is the wanted one by all that is known about it. An
+/// offer does not say how long it is, so that is not held against it.
+fn likely(identity: &Identity, wanted: Duration, songs: Vec<TrackInfo>) -> Option<TrackInfo> {
+    songs.into_iter().find(|song| {
+        let mut song = song.clone();
+        song.duration = Some(wanted);
+        identity.assess(&Identity::of(song)).verdict == Verdict::Same
+    })
+}
+
+async fn offered(shared: &Shared, provider: ProviderId, input: String) -> Result<Vec<TrackInfo>> {
+    let body = json!({ "input": input });
+    let response = shared
+        .call(
+            provider,
+            &MUSIC,
+            "music/get_search_suggestions",
+            body,
+            None,
+            false,
+        )
+        .await?;
+    Ok(parse::songs(&response))
 }
 
 async fn next(shared: &Shared, provider: ProviderId, music: bool, body: Value) -> Result<Value> {

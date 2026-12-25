@@ -202,6 +202,10 @@ fn reads_music_songs_with_typed_artists_and_album() {
     assert_eq!(upload.duration, secs(3723));
     assert_eq!(upload.popularity, Some(24_000));
     assert!(!upload.official);
+    // Only what the owners of a song delivered is of the catalogue.
+    let catalogue = songs(&response);
+    assert_eq!(catalogue.len(), 1);
+    assert_eq!(catalogue[0].id, "by4SYYWlhEs");
 }
 
 #[test]

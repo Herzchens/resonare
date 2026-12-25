@@ -129,3 +129,38 @@ fn maps_bad_identifiers_to_not_found() {
     let error = missing_collection(WEB_ID, Error::unavailable(WEB_ID, "HTTP 500"));
     assert!(matches!(error, Error::Unavailable { .. }));
 }
+
+fn song(id: &str, title: &str, artist: &str) -> TrackInfo {
+    let mut song = TrackInfo::new(ProviderId::YouTubeMusic, id, "https://example.com", title);
+    song.artists = vec![artist.into()];
+    song
+}
+
+#[test]
+fn a_song_is_asked_for_as_somebody_would_type_it() {
+    let wanted = song("x", "Numb (Remastered 2020)", "Linkin Park");
+    assert_eq!(inputs(&wanted, "Linkin Park"), ["numb", "Linkin Park numb"]);
+    // Nothing is left of the title to ask for.
+    assert!(!inputs(&song("x", "()", "A"), "A").contains(&String::new()));
+}
+
+#[test]
+fn an_offer_is_taken_only_if_it_is_the_same_recording() {
+    let length = Duration::from_secs(187);
+    let mut wanted = song("x", "Numb", "Linkin Park");
+    wanted.duration = Some(length);
+    let identity = Identity::new(&wanted);
+    let others = vec![
+        song("AAAAAAAAAAA", "Numb (Live)", "Linkin Park"),
+        song("BBBBBBBBBBB", "Numb (Karaoke Version)", "Linkin Park"),
+        song("CCCCCCCCCCC", "Numb", "Somebody Else"),
+        song("DDDDDDDDDDD", "Faint", "Linkin Park"),
+    ];
+    assert_eq!(likely(&identity, length, others.clone()), None);
+    let mut offers = others;
+    offers.push(song("EEEEEEEEEEE", "Numb", "Linkin Park"));
+    let found = likely(&identity, length, offers).unwrap();
+    assert_eq!(found.id, "EEEEEEEEEEE");
+    // Its own length is still to be learned.
+    assert_eq!(found.duration, None);
+}

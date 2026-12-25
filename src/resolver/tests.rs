@@ -10,12 +10,16 @@ struct Fake {
     results: Vec<TrackInfo>,
     /// What follows on a track of its own; without any it knows no such thing.
     radio: Vec<TrackInfo>,
+    /// What it guesses before its search answers; `None` fails.
+    guesses: Option<Vec<TrackInfo>>,
     fail_search: bool,
     /// The only query with an answer.
     asked_as: Option<&'static str>,
     fail_audio: bool,
     audio_calls: AtomicUsize,
     searches: AtomicUsize,
+    /// Searches announced before they came.
+    expected: AtomicUsize,
     search_delay: Duration,
     audio_delay: Duration,
     /// Audio resolutions started and not yet finished or dropped.
@@ -45,11 +49,13 @@ impl Fake {
             audio,
             results,
             radio: Vec::new(),
+            guesses: Some(Vec::new()),
             fail_search: false,
             fail_audio: false,
             asked_as: None,
             audio_calls: AtomicUsize::new(0),
             searches: AtomicUsize::new(0),
+            expected: AtomicUsize::new(0),
             search_delay: Duration::ZERO,
             audio_delay: Duration::ZERO,
             audio_live: Arc::new(AtomicUsize::new(0)),
@@ -90,6 +96,13 @@ impl Provider for Fake {
         let results = self.results.iter().filter(|_| found);
         let results = results.take(request.limit).cloned();
         Ok(results.map(SearchHit::track).collect())
+    }
+    async fn guess(&self, _wanted: &TrackInfo) -> Result<Vec<TrackInfo>> {
+        self.guesses.clone().ok_or(Error::Timeout)
+    }
+    async fn expect_search(&self) -> Result<()> {
+        self.expected.fetch_add(1, Ordering::SeqCst);
+        Ok(())
     }
     async fn track(&self, id: &str) -> Result<TrackInfo> {
         self.results
@@ -1028,4 +1041,82 @@ async fn what_follows_a_song_can_come_from_another_provider() {
     let wrong = radio(vec![track(YouTube, "other", "Another", "Somebody")]);
     let r = resolver(vec![spotify(), wrong]);
     assert!(r.related(&seed, 5).await.is_err());
+}
+
+/// A song of a catalog without audio is searched elsewhere as soon as its link
+/// has been read, which leaves time to open the connection.
+#[tokio::test]
+async fn those_who_may_stand_in_hear_of_it_while_the_link_is_read() {
+    let song = |id, name| vec![track(id, name, "Song", "Artist")];
+    let spotify = Arc::new(Fake::new(Spotify, false, song(Spotify, "s")));
+    let youtube = Arc::new(Fake::new(YouTube, true, song(YouTube, "y")));
+    let r = resolver(vec![spotify.clone(), youtube.clone()]);
+    let options = ResolveOptions::default();
+    let expected = |fake: &Fake| fake.expected.load(Ordering::SeqCst);
+
+    r.resolve("https://youtube.test/y", &options).await.unwrap();
+    tokio::task::yield_now().await;
+    assert_eq!(expected(&youtube), 0, "it plays its own songs");
+
+    r.resolve("https://spotify.test/s", &options).await.unwrap();
+    tokio::task::yield_now().await;
+    assert_eq!((expected(&youtube), expected(&spotify)), (1, 0));
+}
+
+/// A resolver that knows a Spotify track, and one provider that has `found`
+/// after a second and guesses `guesses` at once.
+fn guessing(found: Vec<TrackInfo>, guesses: Option<Vec<TrackInfo>>) -> (Resonare, Arc<Fake>) {
+    let mut fake = Fake::new(ProviderId::YouTubeMusic, true, found).slow(1000, 0);
+    fake.guesses = guesses;
+    let fake = Arc::new(fake);
+    let resolver = fallback(vec![fake.clone()], vec![ProviderId::YouTubeMusic]);
+    (resolver, fake)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_verified_guess_plays_before_the_search_answers() {
+    let wanted = track(ProviderId::Spotify, "w", "Song", "Singer");
+    let right = track(ProviderId::YouTubeMusic, "right", "Song", "Singer");
+    let slow = track(ProviderId::YouTubeMusic, "slow", "Song", "Singer");
+    let (resolver, fake) = guessing(vec![slow], Some(vec![right]));
+    let start = tokio::time::Instant::now();
+    let played = resolver
+        .resolve_audio(&wanted, MatchMode::Exact, &[])
+        .await
+        .unwrap();
+    assert_eq!(played.track.id, "right");
+    assert!(played.substituted);
+    assert!(start.elapsed() < Duration::from_millis(500));
+    assert_eq!(fake.audio_live.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_guess_that_is_another_recording_or_fails_leaves_the_search() {
+    let wanted = track(ProviderId::Spotify, "w", "Song", "Singer");
+    let mut longer = track(ProviderId::YouTubeMusic, "longer", "Song", "Singer");
+    longer.duration = Some(Duration::from_secs(260));
+    let mut untimed = track(ProviderId::YouTubeMusic, "untimed", "Song", "Singer");
+    untimed.duration = None;
+    let remix = track(ProviderId::YouTubeMusic, "remix", "Song (Remix)", "Singer");
+    let cover = track(ProviderId::YouTubeMusic, "cover", "Song", "Somebody Else");
+    for guesses in [
+        Some(vec![longer, untimed, remix, cover]),
+        Some(Vec::new()),
+        None,
+    ] {
+        let found = track(ProviderId::YouTubeMusic, "found", "Song", "Singer");
+        let (resolver, _) = guessing(vec![found], guesses.clone());
+        let played = resolver
+            .resolve_audio(&wanted, MatchMode::Exact, &[])
+            .await
+            .unwrap();
+        assert_eq!(played.track.id, "found", "{guesses:?}");
+
+        let (resolver, _) = guessing(Vec::new(), guesses);
+        let missing = resolver.resolve_audio(&wanted, MatchMode::Exact, &[]).await;
+        assert!(
+            matches!(missing, Err(Error::NoVerifiedMatch)),
+            "{missing:?}"
+        );
+    }
 }

@@ -24,7 +24,7 @@ pub(super) struct Profile {
     pub user_agent: &'static str,
     extra: &'static [(&'static str, &'static str)],
     android_sdk: Option<u32>,
-    host: &'static str,
+    pub(super) host: &'static str,
     /// Stream URLs carry signature or `n` challenges.
     pub needs_player: bool,
     /// A signed-in cookie is accepted.

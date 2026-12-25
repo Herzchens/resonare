@@ -621,6 +621,25 @@ pub(super) fn tracks(provider: ProviderId, root: &Value) -> Vec<TrackInfo> {
         .collect()
 }
 
+/// The songs of the YouTube Music catalogue below `root`: the audio its owners
+/// delivered, and neither videos nor uploads of others.
+pub(super) fn songs(root: &Value) -> Vec<TrackInfo> {
+    let mut out = Vec::new();
+    walk(root, &mut |key, value| {
+        if key != "musicResponsiveListItemRenderer" {
+            return false;
+        }
+        let kind = find(value, "musicVideoType").and_then(Value::as_str);
+        if kind == Some("MUSIC_VIDEO_TYPE_ATV")
+            && let Some(Item::Track(track)) = music_item(value)
+        {
+            out.push(*track);
+        }
+        true
+    });
+    out
+}
+
 fn token_of(value: &Value) -> Option<String> {
     find(value, "continuationCommand")
         .and_then(|command| find(command, "token"))

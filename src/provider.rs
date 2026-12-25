@@ -163,6 +163,14 @@ pub trait Provider: Send + Sync {
         Err(Error::Unsupported(format!("{} search", self.id())))
     }
 
+    /// Tracks that are likely to be `wanted`, which this provider does not have
+    /// itself, complete with their length. For a provider that can tell some
+    /// sooner than a search does; finding none means nothing. A search runs at
+    /// the same time.
+    async fn guess(&self, _wanted: &TrackInfo) -> Result<Vec<TrackInfo>> {
+        Ok(Vec::new())
+    }
+
     /// Metadata of one track.
     async fn track(&self, id: &str) -> Result<TrackInfo>;
 
@@ -190,6 +198,12 @@ pub trait Provider: Send + Sync {
     /// Fetches what every lookup needs and is kept between them, such as an
     /// anonymous identity. See [`Resonare::warm_up`](crate::Resonare::warm_up).
     async fn warm_up(&self) -> Result<()> {
+        Ok(())
+    }
+
+    /// Called when a search is about to follow, so that it finds an open
+    /// connection. Nothing waits for it.
+    async fn expect_search(&self) -> Result<()> {
         Ok(())
     }
 

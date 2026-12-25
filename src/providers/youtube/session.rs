@@ -1,7 +1,9 @@
 //! State shared by the YouTube and YouTube Music providers of one resolver:
 //! visitor data, the current player script and the JavaScript engine.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::time::Duration;
 use tokio::time::Instant;
 
 use reqwest::header::USER_AGENT;
@@ -14,10 +16,12 @@ use super::solver::{self, Challenge, JsEngine, PlayerScript, Solved};
 use crate::cache::{Bounded, json_weight};
 use crate::config::{CacheSettings, ResonareConfig};
 use crate::error::{Error, Result};
-use crate::net::Http;
+use crate::net::{Http, POOL_IDLE};
 use crate::providers::ProviderContext;
 use crate::types::ProviderId;
 
+/// A connection used this recently will still be there for the next request.
+const STILL_OPEN: Duration = POOL_IDLE.saturating_sub(Duration::from_secs(5));
 const VISITOR_TTL: u64 = 6 * 3600;
 const PLAYER_ID_TTL: u64 = 3600;
 const PLAYER_TTL: u64 = 24 * 3600;
@@ -28,6 +32,8 @@ pub(super) struct Shared {
     pub http: Http,
     pub region: String,
     pub cookie: Option<Cookie>,
+    /// When each host last answered.
+    answered: Mutex<HashMap<&'static str, Instant>>,
     visitor: Bounded<(), String>,
     /// Held while a visitor is compared and dropped.
     replacing: tokio::sync::Mutex<()>,
@@ -89,6 +95,7 @@ impl Shared {
             http: ctx.http.clone(),
             region,
             cookie,
+            answered: Mutex::default(),
             visitor: Bounded::new(CacheSettings::new(VISITOR_TTL, 1), |_, v| v.len()),
             replacing: tokio::sync::Mutex::default(),
             player_id: Bounded::new(CacheSettings::new(PLAYER_ID_TTL, 1), |_, v| v.len()),
@@ -124,7 +131,7 @@ impl Shared {
         visitor: Option<&str>,
         authed: bool,
     ) -> Result<Value> {
-        client::call(
+        let result = client::call(
             &self.http,
             Call {
                 provider,
@@ -136,7 +143,36 @@ impl Shared {
                 cookie: self.cookie.as_ref().filter(|_| authed),
             },
         )
-        .await
+        .await;
+        if result.is_ok() {
+            self.note_answer(profile.host);
+        }
+        result
+    }
+
+    fn answers(&self) -> std::sync::MutexGuard<'_, HashMap<&'static str, Instant>> {
+        self.answered.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn note_answer(&self, host: &'static str) {
+        self.answers().insert(host, Instant::now());
+    }
+
+    fn is_connected(&self, host: &str) -> bool {
+        let last = self.answers().get(host).copied();
+        last.is_some_and(|last| last.elapsed() < STILL_OPEN)
+    }
+
+    /// Opens a connection to `host` unless there is one. A new one takes a
+    /// third of a search.
+    pub async fn connect(&self, provider: ProviderId, host: &'static str) -> Result<()> {
+        if self.is_connected(host) {
+            return Ok(());
+        }
+        let request = self.http.get(format!("https://{host}/generate_204"));
+        self.http.send(provider, request).await?;
+        self.note_answer(host);
+        Ok(())
     }
 
     /// Anonymous visitor identity. Player requests without one are much more
@@ -433,6 +469,21 @@ fn player_id(body: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_counts_as_open_until_the_pool_may_close_it() {
+        let shared = Shared::new(&ProviderContext {
+            http: Http::new(std::time::Duration::from_secs(1), 1, 16, false).unwrap(),
+            config: Arc::new(crate::config::ResonareConfig::default()),
+        });
+        assert!(!shared.is_connected(WEB.host));
+        shared.note_answer(WEB.host);
+        tokio::time::advance(STILL_OPEN - Duration::from_secs(1)).await;
+        assert!(shared.is_connected(WEB.host));
+        assert!(!shared.is_connected("music.youtube.com"));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(!shared.is_connected(WEB.host));
+    }
 
     #[tokio::test]
     async fn a_kept_player_reply_is_used_once() {

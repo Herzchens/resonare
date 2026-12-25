@@ -92,6 +92,10 @@ macro_rules! youtube_provider {
                 Ok(())
             }
 
+            async fn expect_search(&self) -> Result<()> {
+                catalog::expect_search(&self.shared, $id).await
+            }
+
             fn trim(&self) {
                 self.shared.trim();
             }
@@ -120,6 +124,10 @@ macro_rules! youtube_provider {
 
             async fn search(&self, request: &SearchRequest) -> Result<Vec<SearchHit>> {
                 catalog::search(&self.shared, $id, request).await
+            }
+
+            async fn guess(&self, wanted: &TrackInfo) -> Result<Vec<TrackInfo>> {
+                catalog::guess(&self.shared, $id, wanted).await
             }
 
             async fn track(&self, id: &str) -> Result<TrackInfo> {

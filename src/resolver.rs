@@ -237,6 +237,8 @@ fn stream_lifetime(source: &Arc<MediaSource>) -> Option<Duration> {
 /// What one provider has for a track that cannot be played where it is from.
 enum Lane {
     Plays(Box<AudioResolution>, Verdict),
+    /// Nothing guessed. Only the search of the same provider says more.
+    Missed,
     Silent {
         /// These may be the same, with their likeness.
         similar: Vec<(TrackInfo, f64)>,
@@ -606,6 +608,9 @@ impl Resonare {
     async fn resolve_link(&self, input: &str) -> Result<Resolution> {
         let (provider, link) = self.identify(input).await?;
         let id = provider.id();
+        if !provider.capabilities().audio {
+            self.expect_stand_in();
+        }
         match link.kind {
             EntityKind::Track | EntityKind::Video => {
                 let track = self.track(id, &link.id).await?;
@@ -625,6 +630,28 @@ impl Resonare {
                 }
                 Ok(Resolution::Collection(Box::new(collection)))
             }
+        }
+    }
+
+    /// Tells those who may have to stand in for a provider without audio that
+    /// they will be searched once the link has been read.
+    fn expect_stand_in(&self) {
+        for &id in &self.inner.config.audio_order {
+            let Ok(provider) = self.provider(id) else {
+                continue;
+            };
+            let capabilities = provider.capabilities();
+            if !(capabilities.search && capabilities.audio)
+                || !self.is_available(id, Operation::Search)
+            {
+                continue;
+            }
+            let provider = provider.clone();
+            tokio::spawn(async move {
+                if let Err(error) = provider.expect_search().await {
+                    tracing::debug!(provider = id.key(), %error, "cannot connect ahead of a search");
+                }
+            });
         }
     }
 
@@ -1050,7 +1077,7 @@ impl Resonare {
         let mut similar: Vec<(TrackInfo, f64)> = Vec::new();
         let deadline = tokio::time::sleep(FALLBACK_DEADLINE);
         tokio::pin!(deadline);
-        for text in wordings(track) {
+        for (round, text) in wordings(track).enumerate() {
             let request = SearchRequest {
                 query: text,
                 kind: EntityKind::Track,
@@ -1063,14 +1090,21 @@ impl Resonare {
             // cancelled call never counts against a provider. An uncertain match
             // (best mode only) waits for the others, so it never beats a verified
             // one, and among uncertain ones the configured order decides.
+            // What a provider guesses runs beside its search, once.
+            let guesses: &[bool] = if round == 0 { &[true, false] } else { &[false] };
             let mut lanes: FuturesUnordered<_> = eligible
                 .iter()
                 .enumerate()
-                .map(|(rank, &(id, provider))| {
+                .flat_map(|(rank, &lane)| guesses.iter().map(move |&guess| (rank, lane, guess)))
+                .map(|(rank, (id, provider), guess)| {
                     let request = &request;
                     async move {
-                        let lane = self.fallback_lane(id, provider, track, mode, request);
-                        (rank, lane.await)
+                        let lane = if guess {
+                            self.guessed_lane(provider, track).await
+                        } else {
+                            self.fallback_lane(id, provider, track, mode, request).await
+                        };
+                        (rank, lane)
                     }
                 })
                 .collect();
@@ -1090,6 +1124,7 @@ impl Resonare {
                                 uncertain = Some((rank, *found));
                             }
                         }
+                        Some((_, Lane::Missed)) => {}
                         Some((rank, Lane::Silent { similar: found, fault: why })) => {
                             similar.extend(found);
                             if why.is_none() {
@@ -1127,6 +1162,37 @@ impl Resonare {
             },
             other => other,
         })
+    }
+
+    /// Plays what a provider guesses if it is verified like what a search finds.
+    async fn guessed_lane(&self, provider: &Arc<dyn Provider>, track: &TrackInfo) -> Lane {
+        let guesses = match provider.guess(track).await {
+            Ok(guesses) => guesses,
+            Err(error) => {
+                tracing::debug!(provider = provider.id().key(), %error, "guess failed");
+                return Lane::Missed;
+            }
+        };
+        let wanted = Identity::new(track);
+        let is_same =
+            |guess: &TrackInfo| wanted.assess(&Identity::new(guess)).verdict == Verdict::Same;
+        let Some(guess) = guesses.into_iter().find(is_same) else {
+            return Lane::Missed;
+        };
+        match self.audio_from(&guess).await {
+            Ok(source) => {
+                let found = AudioResolution {
+                    source,
+                    track: guess,
+                    substituted: true,
+                };
+                Lane::Plays(Box::new(found), Verdict::Same)
+            }
+            Err(error) => {
+                tracing::debug!(provider = provider.id().key(), %error, "guess does not play");
+                Lane::Missed
+            }
+        }
     }
 
     /// One provider's part of a fallback: the first of its candidates that
