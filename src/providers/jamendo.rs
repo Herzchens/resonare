@@ -134,6 +134,7 @@ fn member_tracks(parent: &Value) -> Vec<TrackInfo> {
         .as_array()
         .into_iter()
         .flatten()
+        .filter(|item| item.is_object())
         .filter_map(|item| {
             let mut item = item.clone();
             for (field, from) in [
@@ -326,6 +327,17 @@ mod tests {
             Some(Link::new(EntityKind::Playlist, "500"))
         );
         assert_eq!(link("https://www.jamendo.com/track/abc"), None);
+    }
+
+    #[test]
+    fn a_member_that_is_no_track_is_left_out() {
+        let album = json!({
+            "artist_name": "A",
+            "tracks": [5, "x", null, {"id": "9", "name": "T"}],
+        });
+        let tracks = member_tracks(&album);
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].id, "9");
     }
 
     #[test]

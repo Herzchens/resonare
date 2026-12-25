@@ -230,8 +230,8 @@ impl SoundCloud {
 
 fn hydrated_client_id(html: &str) -> Option<String> {
     let start = html.find("window.__sc_hydration")?;
-    let rest = &html[start..];
-    let json = &rest[rest.find('=')? + 1..rest.find(";</script>")?];
+    let (json, _) = html[start..].split_once(";</script>")?;
+    let (_, json) = json.split_once('=')?;
     let data: Value = serde_json::from_str(json.trim()).ok()?;
     data.as_array()?
         .iter()
@@ -781,6 +781,8 @@ mod tests {
     fn extracts_client_id() {
         assert_eq!(hydrated_client_id(PAGE).as_deref(), Some("abc123"));
         assert_eq!(hydrated_client_id("<html></html>"), None);
+        let cut = "window.__sc_hydration;</script><a href=x>";
+        assert_eq!(hydrated_client_id(cut), None);
     }
 
     #[test]
