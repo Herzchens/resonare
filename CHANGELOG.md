@@ -13,7 +13,7 @@ First release. For those who used the crate from Git:
 - `net::Http::fetch` downloads a link that came from a user.
 - The default configuration leaves out providers that are not built. It used to be refused unless all of them were.
 - `Resonare::trim`, `LyricsService::trim` and `Provider::trim` drop what has expired, for a host that has gone quiet. `Resonare::cache_stats` and `Resonare::invalidate_audio` are no longer `async`.
-- `Resonare::warm_up` fetches what the first lookup would wait for.
+- `Resonare::warm_up` fetches what the first lookup would wait for. Called every `net::WARM_UP_EVERY`, it also keeps the connections open and replaces what is about to expire. For YouTube it finds out whether whole streams are delivered to its visitor, which a lookup used to learn while somebody waited.
 - A song of a catalog without audio is first looked for among what YouTube Music suggests while somebody types, and only then searched for. Spotify describes a track to its own player faster than its page does, so that is asked first where a page was read before.
 - `Provider::expect_search` tells a provider that a search is about to follow. YouTube opens its connection then, so a song of a catalog without audio, such as Spotify, starts sooner.
 - `Error::OnlySimilar` names up to three recordings that may be the one asked for when none is verified to be. It used to be `NoVerifiedMatch`. Both now mean that every provider answered: otherwise `complete` is false, or the failure itself is returned.

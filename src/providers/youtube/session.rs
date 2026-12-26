@@ -2,6 +2,7 @@
 //! visitor data, the current player script and the JavaScript engine.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 use tokio::time::Instant;
@@ -16,13 +17,17 @@ use super::solver::{self, Challenge, JsEngine, PlayerScript, Solved};
 use crate::cache::{Bounded, json_weight};
 use crate::config::{CacheSettings, ResonareConfig};
 use crate::error::{Error, Result};
-use crate::net::{Http, POOL_IDLE};
+use crate::net::{Http, POOL_IDLE, WARM_UP_EVERY};
 use crate::providers::ProviderContext;
 use crate::types::ProviderId;
 
 /// A connection used this recently will still be there for the next request.
 const STILL_OPEN: Duration = POOL_IDLE.saturating_sub(Duration::from_secs(5));
 const VISITOR_TTL: u64 = 6 * 3600;
+/// Age at which the next visitor is looked for, so that no lookup finds none.
+const VISITOR_OLD: Duration = Duration::from_secs(VISITOR_TTL - 3600);
+/// How long to wait after no visitor could be proven.
+const PROVE_AGAIN: Duration = Duration::from_secs(15 * 60);
 const PLAYER_ID_TTL: u64 = 3600;
 const PLAYER_TTL: u64 = 24 * 3600;
 /// The `ias` build keeps the string literals the solver relies on.
@@ -34,9 +39,11 @@ pub(super) struct Shared {
     pub cookie: Option<Cookie>,
     /// When each host last answered.
     answered: Mutex<HashMap<&'static str, Instant>>,
-    visitor: Bounded<(), String>,
+    visitor: Bounded<(), Arc<Visitor>>,
     /// Held while a visitor is compared and dropped.
     replacing: tokio::sync::Mutex<()>,
+    /// Held while a visitor is proven; until when not to try that again.
+    preparing: tokio::sync::Mutex<Option<Instant>>,
     player_id: Bounded<(), String>,
     players: Bounded<String, Arc<PlayerScript>>,
     /// `player` replies read for a description and not yet used for a stream.
@@ -48,6 +55,24 @@ pub(super) struct Shared {
     /// Held while a player is compared with its copy.
     proving: tokio::sync::Mutex<()>,
     js: JsEngine,
+}
+
+/// An anonymous identity.
+struct Visitor {
+    data: String,
+    since: Instant,
+    /// A whole stream was delivered to it, which is not so for all of them.
+    delivers: AtomicBool,
+}
+
+impl Visitor {
+    fn new(data: String, delivers: bool) -> Arc<Self> {
+        Arc::new(Self {
+            data,
+            since: Instant::now(),
+            delivers: AtomicBool::new(delivers),
+        })
+    }
 }
 
 /// A `player` reply, when it came and for which visitor.
@@ -98,8 +123,9 @@ impl Shared {
             region,
             cookie,
             answered: Mutex::default(),
-            visitor: Bounded::new(CacheSettings::new(VISITOR_TTL, 1), |_, v| v.len()),
+            visitor: Bounded::new(CacheSettings::new(VISITOR_TTL, 1), |_, v| v.data.len()),
             replacing: tokio::sync::Mutex::default(),
+            preparing: tokio::sync::Mutex::default(),
             player_id: Bounded::new(CacheSettings::new(PLAYER_ID_TTL, 1), |_, v| v.len()),
             players: Bounded::new(CacheSettings::new(PLAYER_TTL, 2), |_, p| p.weight()),
             // A reply is some hundred kilobytes and wanted within seconds.
@@ -179,21 +205,97 @@ impl Shared {
         Ok(())
     }
 
+    /// Keeps the connection to `host` open until the next time this is asked.
+    pub async fn keep_open(&self, host: &'static str) -> Result<()> {
+        let last = self.answers().get(host).copied();
+        if last.is_some_and(|last| last.elapsed() + WARM_UP_EVERY < STILL_OPEN) {
+            return Ok(());
+        }
+        self.http.keep_open(&format!("https://{host}/")).await?;
+        self.note_answer(host);
+        Ok(())
+    }
+
     /// Anonymous visitor identity. Player requests without one are much more
     /// likely to be challenged, but its absence is not fatal.
     pub async fn visitor(&self, provider: ProviderId) -> Option<String> {
         self.visitor
             .get_or_try((), async {
-                let response = self
-                    .call(provider, &WEB, "visitor_id", json!({}), None, false)
-                    .await?;
-                str_at(&response, "/responseContext/visitorData")
-                    .map(str::to_owned)
-                    .ok_or_else(|| Error::parse(provider, "no visitor data"))
+                let data = self.new_visitor(provider).await?;
+                Ok(Visitor::new(data, false))
             })
             .await
             .map_err(|error| tracing::debug!(%error, "visitor data unavailable"))
             .ok()
+            .map(|visitor| visitor.data.clone())
+    }
+
+    async fn new_visitor(&self, provider: ProviderId) -> Result<String> {
+        let response = self
+            .call(provider, &WEB, "visitor_id", json!({}), None, false)
+            .await?;
+        str_at(&response, "/responseContext/visitorData")
+            .map(str::to_owned)
+            .ok_or_else(|| Error::parse(provider, "no visitor data"))
+    }
+
+    /// A whole stream was delivered to `used`.
+    pub fn note_delivery(&self, used: &str) {
+        if let Some(visitor) = self.visitor.get(&()).filter(|v| v.data == used) {
+            visitor.delivers.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Has a visitor ready to whom whole streams are delivered, as `prove`
+    /// finds out. A lookup would only learn it while somebody waits. An old
+    /// one stays in use until the next is proven.
+    pub async fn prepare_visitor<P: Future<Output = Result<bool>>>(
+        &self,
+        provider: ProviderId,
+        attempts: usize,
+        prove: impl Fn(String) -> P,
+    ) -> Result<()> {
+        let fetch = || self.new_visitor(provider);
+        self.prepare_with(attempts, fetch, prove).await
+    }
+
+    async fn prepare_with<F, P>(
+        &self,
+        attempts: usize,
+        fetch: impl Fn() -> F,
+        prove: impl Fn(String) -> P,
+    ) -> Result<()>
+    where
+        F: Future<Output = Result<String>>,
+        P: Future<Output = Result<bool>>,
+    {
+        let mut not_before = self.preparing.lock().await;
+        let current = self.visitor.get(&());
+        let delivers = current
+            .as_ref()
+            .is_some_and(|v| v.delivers.load(Ordering::Relaxed));
+        let young = current
+            .as_ref()
+            .is_some_and(|v| v.since.elapsed() < VISITOR_OLD);
+        if delivers && young || not_before.is_some_and(|at| Instant::now() < at) {
+            return Ok(());
+        }
+        *not_before = Some(Instant::now() + PROVE_AGAIN);
+        let mut next = current.filter(|_| young).map(|v| v.data.clone());
+        for _ in 0..attempts {
+            let candidate = match next.take() {
+                Some(candidate) => candidate,
+                None => fetch().await?,
+            };
+            if prove(candidate.clone()).await? {
+                self.visitor.insert((), Visitor::new(candidate, true));
+                *not_before = None;
+                return Ok(());
+            }
+            self.replace_visitor(&candidate).await;
+        }
+        tracing::debug!("streams are withheld from every visitor");
+        Ok(())
     }
 
     pub fn keep_reply(&self, id: &str, visitor: Option<String>, reply: Value) {
@@ -219,7 +321,7 @@ impl Shared {
     /// Forgets `used` unless another request has already replaced it.
     pub async fn replace_visitor(&self, used: &str) {
         let _replacing = self.replacing.lock().await;
-        if self.visitor.get(&()).as_deref() == Some(used) {
+        if self.visitor.get(&()).is_some_and(|v| v.data == used) {
             self.forget_visitor();
         }
     }
@@ -512,11 +614,65 @@ mod tests {
             http: Http::new(std::time::Duration::from_secs(1), 1, 16, false).unwrap(),
             config: Arc::new(crate::config::ResonareConfig::default()),
         });
-        shared.visitor.insert((), "new".into());
+        shared.visitor.insert((), Visitor::new("new".into(), false));
         shared.replace_visitor("old").await;
-        assert_eq!(shared.visitor.get(&()).as_deref(), Some("new"));
+        assert_eq!(shared.visitor.get(&()).unwrap().data, "new");
         shared.replace_visitor("new").await;
-        assert_eq!(shared.visitor.get(&()), None);
+        assert!(shared.visitor.get(&()).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_visitor_is_proven_before_somebody_waits_and_replaced_before_it_ends() {
+        use std::cell::{Cell, RefCell};
+        let shared = Shared::new(&ProviderContext {
+            http: Http::new(std::time::Duration::from_secs(1), 1, 16, false).unwrap(),
+            config: Arc::new(crate::config::ResonareConfig::default()),
+        });
+        let (fetched, proven) = (Cell::new(0), RefCell::new(Vec::new()));
+        // Every visitor whose number is in `good` gets whole streams.
+        let prepare = async |good: &[&str]| {
+            let fetch = || {
+                fetched.set(fetched.get() + 1);
+                let name = fetched.get().to_string();
+                async { Ok(name) }
+            };
+            let prove = |who: String| {
+                let delivers = good.contains(&who.as_str());
+                proven.borrow_mut().push(who);
+                async move { Ok(delivers) }
+            };
+            shared.prepare_with(3, fetch, prove).await.unwrap();
+            let now = shared.visitor.get(&()).map(|v| v.data.clone());
+            (now, std::mem::take(&mut *proven.borrow_mut()))
+        };
+        let some = |who: &str| Some(who.to_owned());
+        assert_eq!(
+            prepare(&["2"]).await,
+            (some("2"), vec!["1".into(), "2".into()])
+        );
+        assert_eq!(prepare(&["2"]).await, (some("2"), vec![]));
+
+        // Old, but the next one is not in use before it is proven.
+        tokio::time::advance(VISITOR_OLD).await;
+        assert_eq!(
+            prepare(&["4"]).await,
+            (some("4"), vec!["3".into(), "4".into()])
+        );
+        tokio::time::advance(VISITOR_OLD).await;
+        let tried = vec!["5".into(), "6".into(), "7".into()];
+        assert_eq!(prepare(&[]).await, (some("4"), tried));
+        // Not at every opportunity.
+        assert_eq!(prepare(&["8"]).await, (some("4"), vec![]));
+        tokio::time::advance(PROVE_AGAIN).await;
+        assert_eq!(prepare(&["8"]).await, (some("8"), vec!["8".into()]));
+
+        // One that a lookup found is tried first, and not if it delivered.
+        shared.visitor.insert((), Visitor::new("x".into(), false));
+        assert_eq!(prepare(&["x"]).await, (some("x"), vec!["x".into()]));
+        shared.visitor.insert((), Visitor::new("y".into(), false));
+        shared.note_delivery("x");
+        shared.note_delivery("y");
+        assert_eq!(prepare(&[]).await, (some("y"), vec![]));
     }
 
     #[tokio::test]

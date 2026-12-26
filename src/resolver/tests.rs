@@ -20,6 +20,8 @@ struct Fake {
     searches: AtomicUsize,
     /// Searches announced before they came.
     expected: AtomicUsize,
+    warmed: AtomicUsize,
+    fail_warm_up: bool,
     search_delay: Duration,
     audio_delay: Duration,
     /// Audio resolutions started and not yet finished or dropped.
@@ -56,6 +58,8 @@ impl Fake {
             audio_calls: AtomicUsize::new(0),
             searches: AtomicUsize::new(0),
             expected: AtomicUsize::new(0),
+            warmed: AtomicUsize::new(0),
+            fail_warm_up: false,
             search_delay: Duration::ZERO,
             audio_delay: Duration::ZERO,
             audio_live: Arc::new(AtomicUsize::new(0)),
@@ -99,6 +103,13 @@ impl Provider for Fake {
     }
     async fn guess(&self, _wanted: &TrackInfo) -> Result<Vec<TrackInfo>> {
         self.guesses.clone().ok_or(Error::Timeout)
+    }
+    async fn warm_up(&self) -> Result<()> {
+        self.warmed.fetch_add(1, Ordering::SeqCst);
+        if self.fail_warm_up {
+            return Err(Error::Timeout);
+        }
+        Ok(())
     }
     async fn expect_search(&self) -> Result<()> {
         self.expected.fetch_add(1, Ordering::SeqCst);
@@ -1119,4 +1130,24 @@ async fn a_guess_that_is_another_recording_or_fails_leaves_the_search() {
             "{missing:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_provider_that_cannot_be_warmed_up_is_left_alone_for_a_while() {
+    let works = Arc::new(Fake::new(YouTube, true, Vec::new()));
+    let mut fails = Fake::new(Spotify, false, Vec::new());
+    fails.fail_warm_up = true;
+    let fails = Arc::new(fails);
+    let resolver = resolver(vec![works.clone(), fails.clone()]);
+    let warmed = |fake: &Fake| fake.warmed.load(Ordering::SeqCst);
+    resolver.warm_up().await;
+    resolver.warm_up().await;
+    assert_eq!((warmed(&works), warmed(&fails)), (2, 1));
+    // Its pause is over.
+    resolver.cold_map().insert(Spotify, Instant::now());
+    resolver.warm_up().await;
+    assert_eq!((warmed(&works), warmed(&fails)), (3, 2));
+    resolver.take_offline(YouTube, "startup check failed");
+    resolver.warm_up().await;
+    assert_eq!(warmed(&works), 3);
 }

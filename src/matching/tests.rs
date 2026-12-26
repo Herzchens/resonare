@@ -871,6 +871,40 @@ fn a_version_with_a_name_is_not_the_song_itself() {
     }
 }
 
+/// A bracket or a suffix that says which film a song is from says the version
+/// behind a slash, and each shop in its own language.
+#[test]
+fn the_film_a_song_is_from_does_not_hide_its_version() {
+    let wanted = reference(
+        "Magic - From \"Hexed\"/Korean Single Version",
+        "RESCENE",
+        227,
+    );
+    let judge = |title: &str, by: &str| verify(&wanted, &track(title, by, 229));
+    let same = judge(
+        "RESCENE - Magic (From \"\u{d5e5}\u{c2a4}: \u{b9c8}\u{b140}\u{c655}\u{ad6d}\"/Korean Single Version/Audio Only)",
+        "DisneyMusicKoreaVEVO",
+    );
+    assert_eq!(same.verdict, Verdict::Same, "{same:?}");
+    for title in [
+        "RESCENE - Magic (From \"Hexed\")",
+        "RESCENE - Magic (From \"Hexed\"/Japanese Single Version)",
+        "RESCENE - Magic (From \"Hexed\"/Instrumental)",
+        "RESCENE - Glow Up (From \"Hexed\"/Korean Single Version)",
+    ] {
+        let other = judge(title, "DisneyMusicKoreaVEVO");
+        assert_ne!(other.verdict, Verdict::Same, "{title}: {other:?}");
+    }
+    // The name of the song may have a slash in its bracket too.
+    assert_eq!(
+        between(
+            ("Song (Whenever/Wherever)", "Artist"),
+            ("Song (Whenever, Wherever)", "Artist")
+        ),
+        Verdict::Same
+    );
+}
+
 #[test]
 fn a_song_somebody_else_sings_with_the_performer_is_another() {
     let own = ("Christmas (Baby Please Come Home)", "Darlene Love");

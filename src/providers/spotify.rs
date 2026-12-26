@@ -1149,12 +1149,19 @@ impl Spotify {
 
 #[async_trait]
 impl Provider for Spotify {
-    /// With an account there is a better way to describe a track.
     async fn warm_up(&self) -> Result<()> {
-        if self.has_credentials() || self.embed_token.get(&()).is_some() {
-            return Ok(());
+        // With an account there is a better way to describe a track.
+        if self.app_credentials().is_some() {
+            return self.http.keep_open(WEB_API).await;
         }
-        self.embed("track", PROBE_TRACK).await.map(drop)
+        if self.sp_dc().is_some() {
+            return self.http.keep_open(PARTNER_URL).await;
+        }
+        if self.embed_token.get(&()).is_none() {
+            self.embed("track", PROBE_TRACK).await?;
+        }
+        self.http.keep_open(&self.metadata_url).await?;
+        self.http.keep_open(&self.site).await
     }
 
     fn trim(&self) {
@@ -1536,6 +1543,8 @@ mod tests {
                     let (status, body) = if request.starts_with("get /embed/") {
                         count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         ("200 OK", PAGE)
+                    } else if request.starts_with("head /generate_204") {
+                        ("404 Not Found", "")
                     } else {
                         assert!(request.contains("authorization: bearer anonymous"));
                         std::thread::sleep(wait);

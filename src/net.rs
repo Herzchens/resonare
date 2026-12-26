@@ -190,6 +190,9 @@ const SILENCE: Duration = Duration::from_secs(4);
 const NO_PONG: Duration = Duration::from_secs(3);
 /// How long a connection nobody uses is kept.
 pub(crate) const POOL_IDLE: Duration = Duration::from_secs(30);
+/// How often [`Resonare::warm_up`](crate::Resonare::warm_up) has to be called
+/// for the connections of the next lookup to stay open.
+pub const WARM_UP_EVERY: Duration = Duration::from_secs(20);
 /// All response bodies together, whatever the number of requests.
 const BODY_BUDGET_KIB: usize = 32 * 1024;
 /// How long a body waits for room in that budget.
@@ -303,6 +306,18 @@ impl Http {
 
     pub(crate) fn post(&self, url: impl AsRef<str>) -> reqwest::RequestBuilder {
         self.client.post(url.as_ref())
+    }
+
+    /// Opens a connection to the server of `url`, or keeps the one there is
+    /// from being closed. One that has died is found here, and not by the next
+    /// lookup. Whatever the server answers will do.
+    pub(crate) async fn keep_open(&self, url: &str) -> Result<()> {
+        let url = self
+            .check_url(url)?
+            .join("/generate_204")
+            .map_err(|_| Error::Blocked("invalid URL".into()))?;
+        let request = self.client.head(url).timeout(self.timeout);
+        request.send().await.map(drop).map_err(Error::from_http)
     }
 
     /// The body of a link that came from a user, at most `limit` bytes. The
@@ -758,6 +773,34 @@ mod tests {
         assert!(http.check_url("http://127.0.0.1/").is_err());
         let fetched = http.fetch("http://127.0.0.1/", 10).await;
         assert!(matches!(fetched, Err(Error::Blocked(_))), "{fetched:?}");
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_is_kept_open_serves_the_next_request() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/a/b?c", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            // Only one connection is ever taken.
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut asked = Vec::new();
+            for answer in ["404 Not Found", "404 Not Found", "200 OK"] {
+                let mut request = [0; 1024];
+                let length = socket.read(&mut request).await.unwrap();
+                let line = String::from_utf8_lossy(&request[..length]);
+                asked.push(line.lines().next().unwrap().to_owned());
+                let answer = format!("HTTP/1.1 {answer}\r\ncontent-length: 0\r\n\r\n");
+                socket.write_all(answer.as_bytes()).await.unwrap();
+            }
+            asked
+        });
+        let http = Http::new(Duration::from_secs(2), 1, 16, true).unwrap();
+        http.keep_open(&url).await.unwrap();
+        http.keep_open(&url).await.unwrap();
+        http.send(ProviderId::Direct, http.get(&url)).await.unwrap();
+        let kept = "HEAD /generate_204 HTTP/1.1";
+        assert_eq!(server.await.unwrap(), [kept, kept, "GET /a/b?c HTTP/1.1"]);
+        assert_eq!(http.request_counts(ProviderId::Direct).requests, 1);
     }
 
     /// A connection that died was given every later request to its server.
