@@ -102,7 +102,13 @@ pub(super) async fn resolve(
             visitors,
             || shared.visitor(provider),
             |used| async move { shared.replace_visitor(&used).await },
-            |visitor| attempt(shared, provider, profile, id, visitor),
+            |visitor| async move {
+                let result = attempt(shared, provider, profile, id, visitor.clone()).await;
+                if let (Ok(_), Some(visitor)) = (&result, visitor) {
+                    shared.note_delivery(&visitor);
+                }
+                result
+            },
         )
         .await;
         match result {
@@ -140,6 +146,23 @@ pub(super) async fn resolve(
             .unwrap_or(Error::Timeout));
     }
     Err(failures.into_error(provider))
+}
+
+/// Has a visitor ready to whom the whole stream of `id` is delivered, and with
+/// it whatever else a stream needs.
+pub(super) async fn prepare(shared: &Shared, provider: ProviderId, id: &str) -> Result<()> {
+    let prove = |visitor: String| async move {
+        match attempt(shared, provider, &VISIONOS, id, Some(visitor)).await {
+            Ok(_) => Ok(true),
+            Err(Failure::Withheld(_)) => Ok(false),
+            Err(failure) => {
+                let mut failures = Failures::default();
+                failures.record(provider, failure);
+                Err(failures.into_error(provider))
+            }
+        }
+    };
+    shared.prepare_visitor(provider, VISITORS, prove).await
 }
 
 /// Repeats `attempt` as another visitor while the stream is withheld.

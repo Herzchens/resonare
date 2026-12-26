@@ -87,9 +87,13 @@ macro_rules! youtube_provider {
         #[async_trait]
         impl Provider for $name {
             async fn warm_up(&self) -> Result<()> {
-                // Lookups do without a visitor when there is none.
+                // The visitor first: with one, streams can already be found.
                 self.shared.visitor($id).await;
-                Ok(())
+                let (visitor, connections) = tokio::join!(
+                    stream::prepare(&self.shared, $id, HEALTH_VIDEO),
+                    catalog::keep_open(&self.shared, $id),
+                );
+                visitor.and(connections)
             }
 
             async fn expect_search(&self) -> Result<()> {

@@ -115,6 +115,16 @@ pub(super) async fn expect_search(shared: &Shared, provider: ProviderId) -> Resu
         .await
 }
 
+/// Keeps the connections of searches and of streams open.
+pub(super) async fn keep_open(shared: &Shared, provider: ProviderId) -> Result<()> {
+    let search = profile(is_music(provider)).host;
+    shared.keep_open(search).await?;
+    if search != VISIONOS.host {
+        shared.keep_open(VISIONOS.host).await?;
+    }
+    Ok(())
+}
+
 pub(super) async fn search(
     shared: &Shared,
     provider: ProviderId,

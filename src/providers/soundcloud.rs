@@ -446,7 +446,8 @@ fn parse_link(url: &Url) -> Option<Link> {
 #[async_trait]
 impl Provider for SoundCloud {
     async fn warm_up(&self) -> Result<()> {
-        self.client_id().await.map(drop)
+        self.client_id().await?;
+        self.http.keep_open(&self.api).await
     }
 
     fn trim(&self) {
@@ -714,6 +715,8 @@ mod tests {
                 let mut status = "200 OK";
                 let body = match path.as_str() {
                     "/" => PAGE.to_owned(),
+                    // Only keeps the connection open.
+                    "/generate_204" => String::new(),
                     _ if std::mem::take(&mut refused) => {
                         status = "401 Unauthorized";
                         String::new()
@@ -760,9 +763,9 @@ mod tests {
     async fn the_client_id_is_there_before_the_first_lookup() {
         let (provider, asked) = stand_in(None, false);
         provider.warm_up().await.unwrap();
-        assert_eq!(*asked.lock().unwrap(), ["/"]);
+        assert_eq!(*asked.lock().unwrap(), ["/", "/generate_204"]);
         provider.track("artist/t").await.unwrap();
-        assert_eq!(asked.lock().unwrap()[1..], ["/resolve"]);
+        assert_eq!(asked.lock().unwrap()[2..], ["/resolve"]);
     }
 
     #[tokio::test]
@@ -774,7 +777,10 @@ mod tests {
         tokio::time::advance(Duration::from_secs(20 * 24 * 3600)).await;
         tokio::time::resume();
         provider.track("artist/t").await.unwrap();
-        assert_eq!(*asked.lock().unwrap(), ["/", "/resolve", "/", "/resolve"]);
+        assert_eq!(
+            *asked.lock().unwrap(),
+            ["/", "/generate_204", "/resolve", "/", "/resolve"]
+        );
     }
 
     #[test]

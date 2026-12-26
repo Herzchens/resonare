@@ -42,6 +42,8 @@ const STAND_IN_SECONDS: u64 = 24 * 3600;
 /// single YouTube stream check may take, so no lane is cut before one check.
 const FALLBACK_DEADLINE: Duration = Duration::from_secs(45);
 const BREAKER_THRESHOLD: u32 = 3;
+/// How long a provider is left alone that could not be warmed up.
+const WARM_UP_AGAIN: Duration = Duration::from_secs(120);
 const BREAKER_BASE: Duration = Duration::from_secs(30);
 const BREAKER_MAX: Duration = Duration::from_secs(300);
 
@@ -198,6 +200,8 @@ struct Inner {
     providers: Vec<Arc<dyn Provider>>,
     health: Mutex<HashMap<(ProviderId, Operation), HealthState>>,
     offline: Mutex<HashMap<ProviderId, Offline>>,
+    /// Until when not to warm up a provider again that could not be.
+    cold: Mutex<HashMap<ProviderId, Instant>>,
     search: Bounded<String, Arc<Resolution>>,
     metadata: Bounded<ItemKey, Arc<TrackInfo>>,
     stream: Bounded<ItemKey, Arc<MediaSource>>,
@@ -359,6 +363,7 @@ impl Resonare {
                 providers,
                 health: Mutex::default(),
                 offline: Mutex::default(),
+                cold: Mutex::default(),
                 searched: Lookups::default(),
                 described: Lookups::default(),
                 streamed: Lookups::default(),
@@ -465,6 +470,13 @@ impl Resonare {
     fn offline_map(&self) -> MutexGuard<'_, HashMap<ProviderId, Offline>> {
         self.inner
             .offline
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn cold_map(&self) -> MutexGuard<'_, HashMap<ProviderId, Instant>> {
+        self.inner
+            .cold
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     }
@@ -1370,14 +1382,24 @@ impl Resonare {
     }
 
     /// Has every provider that is not offline fetch what each of its lookups
-    /// needs, so that the first one after a start does not wait for it. What
+    /// needs and open its connections, so that nobody waits for that. What
     /// cannot be fetched now is fetched by the lookup that needs it.
+    ///
+    /// Called every [`WARM_UP_EVERY`](crate::net::WARM_UP_EVERY), it also
+    /// replaces what is about to expire and keeps the connections open. That
+    /// takes one small request to each server.
     pub async fn warm_up(&self) {
-        let ready = self.inner.providers.iter();
-        let ready = ready.filter(|provider| !self.is_offline(provider.id()));
+        let now = Instant::now();
+        let cold = |id| self.cold_map().get(&id).is_some_and(|at| now < *at);
+        let ready = self.inner.providers.iter().filter(|provider| {
+            let id = provider.id();
+            !self.is_offline(id) && !cold(id)
+        });
         join_all(ready.map(|provider| async move {
             if let Err(error) = provider.warm_up().await {
                 tracing::debug!(provider = %provider.id(), %error, "cannot warm up");
+                let again = Instant::now() + WARM_UP_AGAIN;
+                self.cold_map().insert(provider.id(), again);
             }
         }))
         .await;

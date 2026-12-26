@@ -32,7 +32,7 @@ A runnable version:
 cargo run --example resolve -- "artist title"
 ```
 
-A host that has just started can call `Resonare::warm_up` in the background, so that the first lookup does not wait for what every lookup needs. A host that goes quiet can call `Resonare::trim` now and then: expired cache entries are never used, but otherwise stay in memory until they are asked for.
+A host can call `Resonare::warm_up` in the background when it starts and every `net::WARM_UP_EVERY` from then on, so that no lookup waits for a connection or for what every lookup needs. A host that goes quiet can call `Resonare::trim` now and then: expired cache entries are never used, but otherwise stay in memory until they are asked for.
 
 Rust 1.96 or later. The build needs a C compiler and CMake for `aws-lc-rs`, and for QuickJS with `youtube`.
 
