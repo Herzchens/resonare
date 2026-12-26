@@ -248,6 +248,7 @@ const NOISE: &[&str] = &[
     "official music video",
     "official video",
     "official audio",
+    "audio only",
     "official mv",
     "official m v",
     "official lyric video",
@@ -727,6 +728,15 @@ pub fn parse_by(title: &str, performers: &[String]) -> ParsedTitle {
 
     let mut aliases = Vec::new();
     let mut quotes_name = false;
+    // "From "Film"/Single Version" says two things, unlike a name with a slash.
+    let groups = groups.into_iter().flat_map(|(quoted, group)| {
+        let says_more = normalize(&group).starts_with("from ");
+        let parts: Vec<_> = match says_more {
+            true => group.split('/').map(str::to_owned).collect(),
+            false => vec![group],
+        };
+        parts.into_iter().map(move |part| (quoted, part))
+    });
     for (quoted, group) in groups {
         let norm = normalize(&group);
         if norm.is_empty() || norm == "original" {
