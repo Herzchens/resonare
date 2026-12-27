@@ -54,7 +54,7 @@ Providers are third-party services without compatibility promises, and their ter
 
 In the repository, `cargo run --release --example precision -- eval/auto_select.tsv` resolves labeled queries with automatic selection on.
 
-Measured 2026-12-05 from one residential connection in Vietnam, default configuration: 50 queries (English, Korean, Japanese, Chinese, Vietnamese), 49 picked automatically, 1 offered as a menu. The checker accepted 46 picks. The other 3 were read by hand and are the intended recordings under another credit or spelling. Two of the picks are video uploads, which may not match the released audio exactly.
+Measured 2026-12-27 from one residential connection in Vietnam, default configuration: 50 queries (English, Korean, Japanese, Chinese, Vietnamese), 47 picked automatically, 3 offered as a menu. The checker accepted 44 picks. The other 3 were read by hand and name the intended recording under another credit or spelling. On 2026-12-05 it was 49 picks and 1 menu.
 
 A sample this small with no confirmed error only bounds the error rate at about 6% (95% confidence). It does not show the 99% target; that needs about 300 queries without an error, and labels checked by someone other than their author.
 
