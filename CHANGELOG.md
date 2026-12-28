@@ -25,3 +25,4 @@ First release. For those who used the crate from Git:
 - One provider holds at most three quarters of `max_concurrent_requests`.
 - Replies of YouTube are read without the menus, buttons and tracking in them, which takes a third of the time and memory. After a playlist of 500 songs a process kept 43 MiB and now keeps 18 MiB.
 - `Resonare::warm_up` also keeps a connection for searches on Bandcamp, Deezer and Apple Music.
+- A search asks its second three providers as soon as the first answer does not fit, and waits for the rest at most 250 ms once a song that can be played fits. It took twice as long for a song the first three do not know, and 800 ms longer when one of them hung.

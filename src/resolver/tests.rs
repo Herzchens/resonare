@@ -983,19 +983,57 @@ async fn a_slow_provider_does_not_hold_back_a_good_answer() {
     let found = |id| vec![track(id, "real", "Song", "Artist")];
     let took = async |fast: Vec<TrackInfo>, slow_ms| {
         let slow = Fake::new(Spotify, false, found(Spotify)).slow(slow_ms, 0);
-        let slow = Arc::new(slow);
-        let r = resolver(vec![Arc::new(Fake::new(YouTube, true, fast)), slow.clone()]);
+        let plays = fast[0].provider == YouTube;
+        let fast = Fake::new(fast[0].provider, plays, fast);
+        let r = resolver(vec![Arc::new(fast), Arc::new(slow)]);
         let start = tokio::time::Instant::now();
         let answer = r.resolve("Artist - Song", &ResolveOptions::default()).await;
         answer.unwrap();
         start.elapsed()
     };
-    assert_eq!(took(found(YouTube), 3000).await, SEARCH_GRACE);
+    assert_eq!(took(found(YouTube), 3000).await, PLAYABLE_GRACE);
     // One that is only a little later still has its say.
-    assert_eq!(took(found(YouTube), 300).await, Duration::from_millis(300));
+    assert_eq!(took(found(YouTube), 200).await, Duration::from_millis(200));
+    // What cannot be played has to be found elsewhere, so more time is given.
+    let told = found(ProviderId::Deezer);
+    assert_eq!(took(told, 3000).await, SEARCH_GRACE);
     // Without a good answer there is nothing better to do than wait.
     let other = vec![track(YouTube, "x", "Something else", "Nobody")];
     assert_eq!(took(other, 3000).await, Duration::from_secs(3));
+}
+
+/// Asked one round after the other, a song the first three do not know took
+/// twice as long as any other.
+#[tokio::test(start_paused = true)]
+async fn the_next_providers_are_asked_once_an_answer_does_not_fit() {
+    let other = |id| vec![track(id, "x", "Something else", "Nobody")];
+    let song = |id| vec![track(id, "real", "Song", "Artist")];
+    let took = async |first, second| {
+        let lane = |id, results, ms| Arc::new(Fake::new(id, true, results).slow(ms, 0));
+        let last = lane(SoundCloud, song(SoundCloud), 400);
+        let r = resolver(vec![
+            lane(YouTube, first, 50),
+            lane(YouTubeMusic, second, 300),
+            lane(ProviderId::Deezer, vec![], 200),
+            last.clone(),
+        ]);
+        let start = tokio::time::Instant::now();
+        let options = ResolveOptions::default();
+        let found = r.resolve("Artist - Song", &options).await.unwrap();
+        let Resolution::Track(found) = found else {
+            panic!("{found:?}");
+        };
+        let asked = last.searches.load(Ordering::SeqCst);
+        (found.provider, start.elapsed().as_millis(), asked)
+    };
+    let (none, all) = (other(YouTube), other(YouTubeMusic));
+    assert_eq!(took(none, all).await, (SoundCloud, 450, 1));
+    // The first three still decide when one of them has it after all.
+    let late = took(other(YouTube), song(YouTubeMusic)).await;
+    assert_eq!(late, (YouTubeMusic, 300, 1));
+    // A first answer that fits leaves the others alone.
+    let first = took(song(YouTube), other(YouTubeMusic)).await;
+    assert_eq!(first, (YouTube, 300, 0));
 }
 
 /// A provider that is always late would otherwise be asked every time.

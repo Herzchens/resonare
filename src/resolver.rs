@@ -6,8 +6,9 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use futures_util::future::join_all;
+use futures_util::future::{join_all, maybe_done, select};
 use futures_util::stream::{FuturesUnordered, StreamExt};
+use tokio::sync::Notify;
 use url::Url;
 
 use crate::cache::Bounded;
@@ -27,6 +28,9 @@ const SEARCH_FAN_OUT: usize = 3;
 /// How long the other providers may take once one has a good answer. Theirs
 /// tell namesakes and covers apart, and mostly come within half a second.
 const SEARCH_GRACE: Duration = Duration::from_millis(800);
+/// The same when the good answer can be played as it is. In 126 of 128 searches
+/// from a server, the others had answered by then.
+const PLAYABLE_GRACE: Duration = Duration::from_millis(250);
 /// Score of an answer that is good enough to ask no further providers.
 const GOOD_SCORE: f64 = 0.75;
 const SEARCH_LIMIT: usize = 8;
@@ -725,12 +729,15 @@ impl Resonare {
     }
 
     /// Results of `providers` by their place among them. Those that take much
-    /// longer than one that `is_good` are left out.
+    /// longer than one that `is_good` are left out unless `everyone` counts.
+    /// An answer that is not good before any that is gives cause for `doubt`.
     async fn search_each(
         &self,
         providers: &[Arc<dyn Provider>],
         request: &SearchRequest,
+        everyone: bool,
         is_good: impl Fn(&[SearchHit]) -> bool,
+        doubt: &Notify,
     ) -> Vec<(usize, Result<Vec<SearchHit>>)> {
         let mut running: FuturesUnordered<_> = providers
             .iter()
@@ -741,7 +748,8 @@ impl Resonare {
             })
             .collect();
         let mut results = Vec::with_capacity(providers.len());
-        let mut grace = None;
+        let mut grace: Option<tokio::time::Instant> = None;
+        let mut found = false;
         loop {
             let next = running.next();
             let next = match grace {
@@ -756,8 +764,19 @@ impl Resonare {
                 },
             };
             let Some((place, result)) = next else { break };
-            if grace.is_none() && result.as_ref().is_ok_and(|hits| is_good(hits)) {
-                grace = Some(tokio::time::Instant::now() + SEARCH_GRACE);
+            // One that failed says nothing about what the others know.
+            let good = result.as_ref().ok().map(|hits| is_good(hits));
+            found |= good == Some(true);
+            if good == Some(false) && !found {
+                doubt.notify_one();
+            }
+            if good == Some(true) && !everyone {
+                let longest = match providers[place].capabilities().audio {
+                    true => PLAYABLE_GRACE,
+                    false => SEARCH_GRACE,
+                };
+                let end = tokio::time::Instant::now() + longest;
+                grace = Some(grace.map_or(end, |before| before.min(end)));
             }
             results.push((place, result));
         }
@@ -869,9 +888,33 @@ impl Resonare {
         let mut scored: Vec<(TrackInfo, f64)> = Vec::new();
         let mut others: Vec<(TrackInfo, f64)> = Vec::new();
         let mut first_error = None;
-        for (round, batch) in providers.chunks(SEARCH_FAN_OUT).enumerate() {
-            let results = self.search_each(batch, &request, |hits| !by_hand && is_good(hits));
-            for (offset, result) in results.await {
+        // Those first in line know nearly every song. When the first to answer
+        // does not, the next are asked while the others are still busy, and
+        // count only if none of these has it.
+        let rounds: Vec<_> = providers.chunks(SEARCH_FAN_OUT).collect();
+        let doubts: Vec<_> = rounds.iter().map(|_| Notify::new()).collect();
+        let ask = |round: usize| {
+            let (batch, doubts, request) = (rounds[round], &doubts, &request);
+            let is_good = &is_good;
+            Box::pin(maybe_done(async move {
+                if let Some(before) = round.checked_sub(1) {
+                    doubts[before].notified().await;
+                }
+                let doubt = &doubts[round];
+                self.search_each(batch, request, by_hand, is_good, doubt)
+                    .await
+            }))
+        };
+        let mut current = ask(0);
+        for (round, doubt) in doubts.iter().enumerate() {
+            let mut next = (round + 1 < rounds.len()).then(|| ask(round + 1));
+            if let Some(next) = &mut next {
+                // This round is waited for also when the next is done first.
+                select(&mut current, next).await;
+            }
+            current.as_mut().await;
+            let results = current.as_mut().take_output().unwrap_or_default();
+            for (offset, result) in results {
                 // Earlier configured providers win near ties.
                 let priority = round * SEARCH_FAN_OUT + offset;
                 match result {
@@ -893,6 +936,9 @@ impl Resonare {
             if scored.iter().any(|(_, score)| *score >= GOOD_SCORE) {
                 break;
             }
+            let Some(next) = next else { break };
+            doubt.notify_one();
+            current = next;
         }
         if scored.is_empty() {
             scored = others;
