@@ -654,10 +654,20 @@ impl Provider for Twitch {
         Ok(source)
     }
 
+    /// Whether links play. Twitch refuses searches at times, and links do not
+    /// need any.
     async fn health(&self) -> Result<()> {
-        self.search(&SearchRequest::tracks("music", 1))
-            .await
-            .map(|_| ())
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Data {
+            stream_playback_access_token: Option<Access>,
+        }
+        // A channel need not be live for that.
+        let query =
+            format!("query($id:String!){{streamPlaybackAccessToken(channelName:$id,{ACCESS}}}");
+        let data: Data = self.ask(query, json!({"id": "twitch"})).await?;
+        let access = data.stream_playback_access_token;
+        access.map(|_| ()).ok_or_else(|| missing("channel"))
     }
 }
 
@@ -794,6 +804,17 @@ mod tests {
 mod live_tests {
     use super::*;
     use crate::{MatchMode, Resonare, ResonareConfig};
+
+    /// Says so whether or not Twitch takes searches just then.
+    #[tokio::test]
+    async fn live_health_needs_no_search() {
+        let engine = Resonare::new(ResonareConfig {
+            providers: vec![ID],
+            ..ResonareConfig::default()
+        })
+        .unwrap();
+        engine.health_check(ID).await.unwrap();
+    }
 
     #[tokio::test]
     async fn live_search_lists_and_audio() {
