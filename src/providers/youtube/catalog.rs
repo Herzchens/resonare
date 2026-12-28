@@ -517,6 +517,8 @@ pub(super) async fn collection(
         }
     }
     let header = parse::header(&first);
+    // Not needed while the other pages are read, and as large as each of them.
+    drop(first);
 
     let mut seen_tokens = HashSet::new();
     let mut pages = 1;

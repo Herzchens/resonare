@@ -3,7 +3,10 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, COOKIE, HeaderValue, ORIGIN, USER_AGENT};
-use serde_json::{Map, Value, json};
+use serde::de::{
+    Deserialize, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor,
+};
+use serde_json::{Map, Number, Value, json};
 use sha1::{Digest, Sha1};
 
 use crate::error::{Error, Result};
@@ -197,6 +200,142 @@ fn context(profile: &Profile, region: &str, visitor: Option<&str>) -> Value {
     json!({ "client": client })
 }
 
+/// Members that describe buttons, menus, colours and tracking. They are most of
+/// a reply, and nothing here reads them.
+const UNREAD: [&str; 22] = [
+    "accessibility",
+    "accessibilityData",
+    "clickTrackingParams",
+    "commandMetadata",
+    "endScreen",
+    "engagementPanels",
+    "expandableMetadata",
+    "frameworkUpdates",
+    "inlinePlaybackEndpoint",
+    "loggingContext",
+    "loggingDirectives",
+    "menu",
+    "menuButton",
+    "modalEndpoint",
+    "queueAddEndpoint",
+    "serviceTrackingParams",
+    "signalServiceEndpoint",
+    "themedPalette",
+    "thumbnailHoverOverlayToggleActionsViewModel",
+    "thumbnailOverlayToggleButtonRenderer",
+    "topLevelButtons",
+    "trackingParams",
+];
+
+/// A reply without its [`UNREAD`] members, which are passed over while reading.
+/// The page of a search is 4 MB of text and three times that as a tree.
+struct Reply(Value);
+
+impl<'de> Deserialize<'de> for Reply {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        Tree.deserialize(deserializer).map(Self)
+    }
+}
+
+/// Builds a [`Value`] as its own implementation does, less what is unread.
+struct Tree;
+
+impl<'de> DeserializeSeed<'de> for Tree {
+    type Value = Value;
+
+    fn deserialize<D: Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> std::result::Result<Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Tree {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("any JSON value")
+    }
+
+    fn visit_unit<E>(self) -> std::result::Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_bool<E>(self, value: bool) -> std::result::Result<Value, E> {
+        Ok(Value::Bool(value))
+    }
+
+    fn visit_i64<E>(self, value: i64) -> std::result::Result<Value, E> {
+        Ok(Value::Number(value.into()))
+    }
+
+    fn visit_u64<E>(self, value: u64) -> std::result::Result<Value, E> {
+        Ok(Value::Number(value.into()))
+    }
+
+    fn visit_f64<E>(self, value: f64) -> std::result::Result<Value, E> {
+        Ok(Number::from_f64(value).map_or(Value::Null, Value::Number))
+    }
+
+    fn visit_str<E>(self, value: &str) -> std::result::Result<Value, E> {
+        Ok(Value::String(value.to_owned()))
+    }
+
+    fn visit_string<E>(self, value: String) -> std::result::Result<Value, E> {
+        Ok(Value::String(value))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> std::result::Result<Value, A::Error> {
+        let mut list = Vec::new();
+        while let Some(item) = items.next_element_seed(Self)? {
+            list.push(item);
+        }
+        Ok(Value::Array(list))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut members: A) -> std::result::Result<Value, A::Error> {
+        let mut object = Map::new();
+        while let Some(key) = members.next_key_seed(Member)? {
+            match key {
+                Some(key) => {
+                    object.insert(key, members.next_value_seed(Self)?);
+                }
+                None => {
+                    members.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(Value::Object(object))
+    }
+}
+
+/// The name of a member, or nothing for one that is unread.
+struct Member;
+
+impl<'de> DeserializeSeed<'de> for Member {
+    type Value = Option<String>;
+
+    fn deserialize<D: Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> std::result::Result<Self::Value, D::Error> {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl Visitor<'_> for Member {
+    type Value = Option<String>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the name of a member")
+    }
+
+    fn visit_str<E>(self, name: &str) -> std::result::Result<Self::Value, E> {
+        Ok((!UNREAD.contains(&name)).then(|| name.to_owned()))
+    }
+}
+
 pub(super) async fn call(http: &Http, call: Call<'_>) -> Result<Value> {
     let Call {
         provider,
@@ -241,7 +380,7 @@ pub(super) async fn call(http: &Http, call: Call<'_>) -> Result<Value> {
                 .header("X-Goog-AuthUser", "0");
         }
     }
-    let value: Value = http.json(provider, request).await?;
+    let Reply(value) = http.json(provider, request).await?;
     if let Some(error) = value.get("error") {
         let status = error
             .get("status")
@@ -269,6 +408,22 @@ mod tests {
         assert!(auth.starts_with("SAPISIDHASH 1700000000_"));
         assert_eq!(auth.len(), "SAPISIDHASH 1700000000_".len() + 40);
         assert!(!auth.contains("secretvalue"));
+    }
+
+    #[test]
+    fn a_reply_is_read_without_its_menus_and_tracking() {
+        let text = r#"{"menu": {"items": [1, {"a": [null]}]}, "trackingParams": "CAA=",
+            "contents": [{"videoId": "a\u00e9\"", "menu": 5, "n": [-1, 2, 1.5, true, null, {}]}]}"#;
+        let Reply(value) = serde_json::from_str(text).unwrap();
+        assert_eq!(
+            value,
+            json!({"contents": [{"videoId": "a\u{e9}\"", "n": [-1, 2, 1.5, true, null, {}]}]})
+        );
+        let text = r#"{"responseContext": {"visitorData": "v", "serviceTrackingParams": []}}"#;
+        let Reply(visitor) = serde_json::from_str(text).unwrap();
+        assert_eq!(visitor, json!({"responseContext": {"visitorData": "v"}}));
+        assert!(serde_json::from_str::<Reply>(r#"{"menu": [1, 2}"#).is_err());
+        assert!(serde_json::from_str::<Reply>(r#"{"menu": 1} x"#).is_err());
     }
 
     #[test]
