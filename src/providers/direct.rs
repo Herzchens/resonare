@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use percent_encoding::percent_decode_str;
 use reqwest::header::{
     ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, HeaderMap,
-    HeaderName, RANGE, SERVER,
+    HeaderName, RANGE, SERVER, USER_AGENT,
 };
 use url::Url;
 
@@ -20,6 +20,8 @@ use crate::providers::ProviderContext;
 use crate::types::{Codec, Container, Delivery, EntityKind, MediaSource, ProviderId, TrackInfo};
 
 const ID: ProviderId = ProviderId::Direct;
+/// Some servers refuse a client that does not say what it is.
+const AGENT: &str = concat!("resonare/", env!("CARGO_PKG_VERSION"));
 const MAX_URL: usize = 2000;
 /// Station files followed before giving up.
 const MAX_HOPS: usize = 3;
@@ -354,6 +356,7 @@ impl Probe {
         source.codec = self.format.codec;
         source.delivery = self.format.delivery;
         source.seekable = self.seekable;
+        source.headers = vec![("User-Agent".into(), AGENT.into())];
         if source.delivery == Delivery::Progressive {
             source.content_length = self.length;
             if self.station.is_some() {
@@ -402,7 +405,11 @@ impl Direct {
     /// Reads only the start of a response: its first chunk, or all of a text.
     async fn look(&self, url: &Url) -> Result<Found> {
         let range = format!("bytes=0-{}", HEAD - 1);
-        let request = self.http.get(url.as_str()).header(RANGE, range);
+        let request = self
+            .http
+            .get(url.as_str())
+            .header(USER_AGENT, AGENT)
+            .header(RANGE, range);
         let mut response = self.http.send(ID, request).await?;
         let header = |name: HeaderName| response.headers().get(name).map(header_text);
         let partial = response.status() == reqwest::StatusCode::PARTIAL_CONTENT;
@@ -635,7 +642,17 @@ mod tests {
         tokio::spawn(async move {
             for body in bodies {
                 let (mut stream, _) = listener.accept().await.unwrap();
-                let _ = stream.read(&mut [0; 2048]).await.unwrap();
+                let mut request = [0; 2048];
+                let read = stream.read(&mut request).await.unwrap();
+                // As stations behind some proxies do.
+                let named = String::from_utf8_lossy(&request[..read])
+                    .to_ascii_lowercase()
+                    .contains("\r\nuser-agent: ");
+                let body = if named {
+                    body
+                } else {
+                    "HTTP/1.0 520 X\r\n\r\n"
+                };
                 // Each `~` is a pause, for a response that comes in pieces.
                 for piece in body.replace("BASE", &address).split('~') {
                     stream.write_all(piece.as_bytes()).await.unwrap();
@@ -665,6 +682,8 @@ mod tests {
         assert_eq!(source.url, format!("{base}/live"));
         assert_eq!(source.delivery, Delivery::Broadcast);
         assert!(!source.seekable && source.codec == Codec::Mp3);
+        // Whoever fetches the stream has to say it as well.
+        assert!(source.headers.iter().any(|(name, _)| name == "User-Agent"));
     }
 
     #[test]
