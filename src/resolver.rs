@@ -31,6 +31,8 @@ const SEARCH_GRACE: Duration = Duration::from_millis(800);
 /// The same when the good answer can be played as it is. In 126 of 128 searches
 /// from a server, the others had answered by then.
 const PLAYABLE_GRACE: Duration = Duration::from_millis(250);
+/// A search that takes this long is worth a line in the log.
+const SLOW_SEARCH_MS: u128 = 700;
 /// Score of an answer that is good enough to ask no further providers.
 const GOOD_SCORE: f64 = 0.75;
 const SEARCH_LIMIT: usize = 8;
@@ -789,10 +791,15 @@ impl Resonare {
         provider: &Arc<dyn Provider>,
         request: &SearchRequest,
     ) -> Result<Vec<SearchHit>> {
+        let asked = Instant::now();
         let result =
             tokio::time::timeout(self.inner.config.search_timeout(), provider.search(request))
                 .await
                 .unwrap_or(Err(Error::Timeout));
+        let ms = asked.elapsed().as_millis();
+        if ms >= SLOW_SEARCH_MS {
+            tracing::info!(provider = provider.id().key(), ms, "slow search");
+        }
         // Nothing found is an answer to most queries and a failure of few, so
         // on its own it neither opens nor closes the breaker.
         if !matches!(&result, Ok(hits) if hits.is_empty()) {
