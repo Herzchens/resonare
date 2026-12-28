@@ -408,6 +408,11 @@ fn hit(hit: Hit) -> Option<SearchHit> {
 
 #[async_trait]
 impl Provider for Bandcamp {
+    /// Artists have hosts of their own, so this is for searches.
+    async fn warm_up(&self) -> Result<()> {
+        self.http.keep_open(SEARCH).await
+    }
+
     fn trim(&self) {
         self.described.sweep();
     }
