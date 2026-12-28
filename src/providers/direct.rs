@@ -36,6 +36,8 @@ const SHORT_HOSTS: &[&str] = &[
     "c6.y.qq.com",
     "deezer.page.link",
     "dzr.page.link",
+    "facebook.com",
+    "fb.watch",
     "link.deezer.com",
     "on.soundcloud.com",
     "snd.sc",
@@ -460,7 +462,9 @@ impl Direct {
 
 fn parse_link(url: &Url) -> Option<Link> {
     if !matches!(url.scheme(), "http" | "https")
-        || url.host_str().is_none_or(|h| SHORT_HOSTS.contains(&h))
+        || url
+            .host_str()
+            .is_none_or(|h| h.ends_with(".facebook.com") || SHORT_HOSTS.contains(&h))
         || url.as_str().len() > MAX_URL
     {
         return None;
@@ -531,7 +535,13 @@ mod tests {
             "https://cdn.discordapp.com/attachments/1/2/a.ogg?ex=1",
         ));
         assert_eq!(link.unwrap().kind, EntityKind::Track);
-        assert!(parse_link(&url("https://on.soundcloud.com/x")).is_none());
+        for short in [
+            "https://on.soundcloud.com/x",
+            "https://fb.watch/x/",
+            "https://www.facebook.com/share/r/x/",
+        ] {
+            assert!(parse_link(&url(short)).is_none(), "{short}");
+        }
         assert!(parse_link(&url("ftp://example.com/a.mp3")).is_none());
     }
 

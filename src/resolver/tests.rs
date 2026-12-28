@@ -1189,3 +1189,86 @@ async fn a_provider_that_cannot_be_warmed_up_is_left_alone_for_a_while() {
     resolver.warm_up().await;
     assert_eq!(warmed(&works), 3);
 }
+
+/// A video that lasts 20 s and names the song in it.
+fn excerpt(title: &str, artist: &str) -> TrackInfo {
+    let mut part = track(ProviderId::Facebook, "clip", title, artist);
+    part.duration = Some(Duration::from_secs(20));
+    part.excerpt = true;
+    part
+}
+
+/// What `part` plays when YouTube finds `results`.
+async fn played(part: &TrackInfo, mode: MatchMode, results: Vec<TrackInfo>) -> AudioResolution {
+    let r = resolver(vec![
+        Arc::new(Fake::new(ProviderId::Facebook, true, vec![part.clone()])),
+        Arc::new(Fake::new(YouTube, true, results)),
+    ]);
+    r.resolve_audio(part, mode, &[]).await.unwrap()
+}
+
+fn released(id: &str, title: &str, artist: &str) -> TrackInfo {
+    let mut song = track(YouTube, id, title, artist);
+    song.official = true;
+    song
+}
+
+#[tokio::test]
+async fn a_part_of_a_song_plays_the_whole_song() {
+    let part = excerpt("Quiet Harbour", "Mira Vale");
+    let results = vec![
+        released("live", "Quiet Harbour (Live)", "Mira Vale"),
+        track(YouTube, "copy", "Quiet Harbour", "Mira Vale"),
+        released("song", "Quiet Harbour", "Mira Vale"),
+    ];
+    for mode in [MatchMode::Exact, MatchMode::Best] {
+        let found = played(&part, mode, results.clone()).await;
+        assert_eq!(found.track.id, "song");
+        assert!(found.substituted);
+    }
+    let found = played(&part, MatchMode::Strict, results).await;
+    assert_eq!(
+        (found.track.id.as_str(), found.substituted),
+        ("clip", false)
+    );
+}
+
+#[tokio::test]
+async fn a_part_plays_itself_when_the_song_is_not_certain() {
+    let part = excerpt("Quiet Harbour", "Mira Vale");
+    let mut short = released("piece", "Quiet Harbour", "Mira Vale");
+    short.duration = Some(Duration::from_secs(20));
+    let results = vec![
+        released("cover", "Quiet Harbour", "Somebody Else"),
+        released("other", "Loud Harbour Nights", "Mira Vale"),
+        released("remix", "Quiet Harbour (Remix)", "Mira Vale"),
+        track(YouTube, "copy", "Quiet Harbour", "Mira Vale"),
+        short,
+    ];
+    for mode in [MatchMode::Exact, MatchMode::Best] {
+        let found = played(&part, mode, results.clone()).await;
+        assert_eq!(
+            (found.track.id.as_str(), found.substituted),
+            ("clip", false)
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_part_plays_itself_when_the_song_takes_too_long() {
+    let part = excerpt("Quiet Harbour", "Mira Vale");
+    let mut slow = Fake::new(
+        YouTube,
+        true,
+        vec![released("song", "Quiet Harbour", "Mira Vale")],
+    );
+    slow.audio_delay = Duration::from_secs(30);
+    let r = resolver(vec![
+        Arc::new(Fake::new(ProviderId::Facebook, true, vec![part.clone()])),
+        Arc::new(slow),
+    ]);
+    let start = tokio::time::Instant::now();
+    let found = r.resolve_audio(&part, MatchMode::Exact, &[]).await.unwrap();
+    assert_eq!(found.track.id, "clip");
+    assert!(start.elapsed() < Duration::from_secs(10));
+}

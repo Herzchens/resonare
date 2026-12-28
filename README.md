@@ -38,7 +38,7 @@ Rust 1.96 or later. The build needs a C compiler and CMake for `aws-lc-rs`, and 
 
 ## Providers
 
-Each provider is a Cargo feature, and `all-providers` (default) enables all of them: `youtube` (also YouTube Music), `spotify`, `soundcloud`, `apple`, `deezer`, `netease`, `qqmusic`, `bilibili`, `niconico`, `audius`, `jamendo`, `audiomack`, `bandcamp`, `hearthis`, `archive`, `gdrive`, `twitch`, `radio`, `direct`. `lyrics` adds the lyrics engine. To build only what you need:
+Each provider is a Cargo feature, and `all-providers` (default) enables all of them: `youtube` (also YouTube Music), `spotify`, `soundcloud`, `apple`, `deezer`, `netease`, `qqmusic`, `bilibili`, `niconico`, `audius`, `jamendo`, `audiomack`, `bandcamp`, `hearthis`, `archive`, `gdrive`, `facebook`, `twitch`, `radio`, `direct`. `lyrics` adds the lyrics engine. To build only what you need:
 
 ```toml
 resonare = { version = "0.1", default-features = false, features = ["youtube", "deezer"] }

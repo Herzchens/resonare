@@ -438,7 +438,9 @@ impl Identity {
             return Assessment::new(Same, 1.0, "same ISRC");
         }
 
-        let duration = match (reference.duration, candidate.duration) {
+        // How long a part is says nothing about the song.
+        let length = reference.duration.filter(|_| !reference.excerpt);
+        let duration = match (length, candidate.duration) {
             (Some(a), Some(b)) => Some((seconds_between(a, b), a.as_secs_f64())),
             _ => None,
         };
@@ -535,6 +537,8 @@ impl Identity {
         }
         if (title >= 0.95 && near) || (title >= 0.90 && tight) {
             Assessment::new(Same, score, "title, performer and duration agree")
+        } else if title >= 0.95 && reference.excerpt && candidate.official && is_whole(candidate) {
+            Assessment::new(Same, score, "the song that an excerpt names")
         } else {
             Assessment::new(Uncertain, score, "identity not fully verified")
         }
@@ -697,6 +701,11 @@ pub(crate) fn has_popular_namesake(leader: (&TrackInfo, f64), others: &[(TrackIn
     })
 }
 
+/// Long enough to be a song and not another piece of it.
+fn is_whole(track: &TrackInfo) -> bool {
+    track.duration.is_some_and(|d| d >= Duration::from_secs(75))
+}
+
 /// True when the first of these is an upload to YouTube that is watched at
 /// least twice as much as any other: views there follow the original. It has to
 /// be compared with something, and with every other upload to YouTube, as those
@@ -722,14 +731,14 @@ pub(crate) fn is_dominant_upload(ranked: &[(TrackInfo, f64)]) -> bool {
 /// channel the platform marks as official is trusted.
 pub(crate) fn is_unattested_upload(query: &str, track: &TrackInfo) -> bool {
     use crate::types::ProviderId::{
-        Bilibili, GoogleDrive, InternetArchive, NicoNico, SoundCloud, YouTube,
+        Bilibili, Facebook, GoogleDrive, InternetArchive, NicoNico, SoundCloud, YouTube,
     };
     // SoundCloud sets the flag for any track with an ISRC, which covers
     // distributed through an aggregator also have.
     if (track.official && track.provider != SoundCloud)
         || !matches!(
             track.provider,
-            YouTube | SoundCloud | Bilibili | NicoNico | InternetArchive | GoogleDrive
+            YouTube | SoundCloud | Bilibili | NicoNico | InternetArchive | GoogleDrive | Facebook
         )
     {
         return false;

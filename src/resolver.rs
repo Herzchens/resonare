@@ -47,6 +47,8 @@ const STAND_IN_SECONDS: u64 = 24 * 3600;
 /// The whole fallback ends by then, losers included. It equals the longest a
 /// single YouTube stream check may take, so no lane is cut before one check.
 const FALLBACK_DEADLINE: Duration = Duration::from_secs(45);
+/// The same where the part of the song that was asked for can be played.
+const WHOLE_SONG_DEADLINE: Duration = Duration::from_secs(8);
 const BREAKER_THRESHOLD: u32 = 3;
 /// How long a provider is left alone that could not be warmed up.
 const WARM_UP_AGAIN: Duration = Duration::from_secs(120);
@@ -1059,6 +1061,17 @@ impl Resonare {
         let delivers = self
             .provider(track.provider)
             .is_ok_and(|p| p.capabilities().audio);
+        // Who sends a part of a song wants to hear the song.
+        if delivers && track.excerpt && mode != MatchMode::Strict {
+            let part = Error::Unsupported("only a part of the song".into());
+            // The closest one is worse here than the sound of the video.
+            let found = self.stand_in(track, MatchMode::Exact, exclude, part);
+            match tokio::time::timeout(WHOLE_SONG_DEADLINE, found).await {
+                Ok(Ok(found)) => return Ok(found),
+                Ok(Err(error)) => tracing::debug!(%error, "only the part is played"),
+                Err(_) => tracing::debug!("only the part is played: the song took too long"),
+            }
+        }
         let original = if delivers && exclude.contains(&track.provider) {
             Error::unavailable(track.provider, "delivery previously failed")
         } else {

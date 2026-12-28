@@ -43,6 +43,8 @@ pub enum ProviderId {
     InternetArchive,
     /// Public files on Google Drive.
     GoogleDrive,
+    /// Public videos on Facebook.
+    Facebook,
     /// Twitch channels, recordings and clips.
     Twitch,
     /// Broadcasts found in a station directory.
@@ -55,7 +57,7 @@ impl ProviderId {
     /// Every provider, also those this build leaves out.
     pub const ALL: &'static [Self] = &Self::EVERY;
 
-    pub(crate) const EVERY: [Self; 20] = [
+    pub(crate) const EVERY: [Self; 21] = [
         Self::YouTube,
         Self::YouTubeMusic,
         Self::Spotify,
@@ -73,6 +75,7 @@ impl ProviderId {
         Self::HearThis,
         Self::InternetArchive,
         Self::GoogleDrive,
+        Self::Facebook,
         Self::Twitch,
         Self::Radio,
         Self::Direct,
@@ -98,6 +101,7 @@ impl ProviderId {
             Self::HearThis => "hearthis",
             Self::InternetArchive => "archive",
             Self::GoogleDrive => "gdrive",
+            Self::Facebook => "facebook",
             Self::Twitch => "twitch",
             Self::Radio => "radio",
             Self::Direct => "direct",
@@ -123,6 +127,7 @@ impl ProviderId {
             Self::HearThis => cfg!(feature = "hearthis"),
             Self::InternetArchive => cfg!(feature = "archive"),
             Self::GoogleDrive => cfg!(feature = "gdrive"),
+            Self::Facebook => cfg!(feature = "facebook"),
             Self::Twitch => cfg!(feature = "twitch"),
             Self::Radio => cfg!(feature = "radio"),
             Self::Direct => cfg!(feature = "direct"),
@@ -155,6 +160,7 @@ impl ProviderId {
             Self::HearThis => "hearthis.at",
             Self::InternetArchive => "Internet Archive",
             Self::GoogleDrive => "Google Drive",
+            Self::Facebook => "Facebook",
             Self::Twitch => "Twitch",
             Self::Radio => "Internet Radio",
             Self::Direct => "Direct link",
@@ -191,6 +197,7 @@ impl FromStr for ProviderId {
             "hearthis" | "hearthis.at" => Self::HearThis,
             "archive" | "internetarchive" | "ia" => Self::InternetArchive,
             "gdrive" | "googledrive" => Self::GoogleDrive,
+            "facebook" | "fb" => Self::Facebook,
             "twitch" => Self::Twitch,
             "radio" | "internetradio" => Self::Radio,
             "direct" | "url" => Self::Direct,
@@ -252,6 +259,9 @@ pub struct TrackInfo {
     pub popularity: Option<u64>,
     /// A broadcast that is on now.
     pub live: bool,
+    /// Only a part of the song it names, as in a short video.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub excerpt: bool,
 }
 
 impl TrackInfo {
@@ -278,6 +288,7 @@ impl TrackInfo {
             official: false,
             popularity: None,
             live: false,
+            excerpt: false,
         }
     }
 

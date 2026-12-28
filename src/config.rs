@@ -275,6 +275,7 @@ impl Default for ResonareConfig {
                 P::HearThis,
                 P::InternetArchive,
                 P::GoogleDrive,
+                P::Facebook,
                 P::Twitch,
                 P::Radio,
                 P::Direct,
