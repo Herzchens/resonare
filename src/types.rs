@@ -45,6 +45,8 @@ pub enum ProviderId {
     GoogleDrive,
     /// Public videos on Facebook.
     Facebook,
+    /// Public videos on TikTok.
+    TikTok,
     /// Twitch channels, recordings and clips.
     Twitch,
     /// Broadcasts found in a station directory.
@@ -57,7 +59,7 @@ impl ProviderId {
     /// Every provider, also those this build leaves out.
     pub const ALL: &'static [Self] = &Self::EVERY;
 
-    pub(crate) const EVERY: [Self; 21] = [
+    pub(crate) const EVERY: [Self; 22] = [
         Self::YouTube,
         Self::YouTubeMusic,
         Self::Spotify,
@@ -76,6 +78,7 @@ impl ProviderId {
         Self::InternetArchive,
         Self::GoogleDrive,
         Self::Facebook,
+        Self::TikTok,
         Self::Twitch,
         Self::Radio,
         Self::Direct,
@@ -102,6 +105,7 @@ impl ProviderId {
             Self::InternetArchive => "archive",
             Self::GoogleDrive => "gdrive",
             Self::Facebook => "facebook",
+            Self::TikTok => "tiktok",
             Self::Twitch => "twitch",
             Self::Radio => "radio",
             Self::Direct => "direct",
@@ -128,6 +132,7 @@ impl ProviderId {
             Self::InternetArchive => cfg!(feature = "archive"),
             Self::GoogleDrive => cfg!(feature = "gdrive"),
             Self::Facebook => cfg!(feature = "facebook"),
+            Self::TikTok => cfg!(feature = "tiktok"),
             Self::Twitch => cfg!(feature = "twitch"),
             Self::Radio => cfg!(feature = "radio"),
             Self::Direct => cfg!(feature = "direct"),
@@ -161,6 +166,7 @@ impl ProviderId {
             Self::InternetArchive => "Internet Archive",
             Self::GoogleDrive => "Google Drive",
             Self::Facebook => "Facebook",
+            Self::TikTok => "TikTok",
             Self::Twitch => "Twitch",
             Self::Radio => "Internet Radio",
             Self::Direct => "Direct link",
@@ -198,6 +204,7 @@ impl FromStr for ProviderId {
             "archive" | "internetarchive" | "ia" => Self::InternetArchive,
             "gdrive" | "googledrive" => Self::GoogleDrive,
             "facebook" | "fb" => Self::Facebook,
+            "tiktok" => Self::TikTok,
             "twitch" => Self::Twitch,
             "radio" | "internetradio" => Self::Radio,
             "direct" | "url" => Self::Direct,

@@ -45,6 +45,7 @@ const SHORT_HOSTS: &[&str] = &[
     "snd.sc",
     "spotify.app.link",
     "spotify.link",
+    "tiktok.com",
 ];
 
 pub struct Direct {
@@ -469,9 +470,12 @@ impl Direct {
 
 fn parse_link(url: &Url) -> Option<Link> {
     if !matches!(url.scheme(), "http" | "https")
-        || url
-            .host_str()
-            .is_none_or(|h| h.ends_with(".facebook.com") || SHORT_HOSTS.contains(&h))
+        || url.host_str().is_none_or(|h| {
+            let page = [".facebook.com", ".tiktok.com"]
+                .iter()
+                .any(|s| h.ends_with(s));
+            page || SHORT_HOSTS.contains(&h)
+        })
         || url.as_str().len() > MAX_URL
     {
         return None;
@@ -546,6 +550,7 @@ mod tests {
             "https://on.soundcloud.com/x",
             "https://fb.watch/x/",
             "https://www.facebook.com/share/r/x/",
+            "https://vm.tiktok.com/x/",
         ] {
             assert!(parse_link(&url(short)).is_none(), "{short}");
         }

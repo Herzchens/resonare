@@ -44,6 +44,8 @@ pub mod radio;
 pub mod soundcloud;
 #[cfg(feature = "spotify")]
 pub mod spotify;
+#[cfg(feature = "tiktok")]
+pub mod tiktok;
 #[cfg(feature = "twitch")]
 pub mod twitch;
 #[cfg(feature = "youtube")]
@@ -132,7 +134,8 @@ pub struct ProviderContext {
         feature = "hearthis",
         feature = "jamendo",
         feature = "niconico",
-        feature = "qqmusic"
+        feature = "qqmusic",
+        feature = "tiktok"
     )
 ))]
 impl ProviderContext {
@@ -181,6 +184,7 @@ pub fn build(id: ProviderId, ctx: &ProviderContext) -> Result<Arc<dyn Provider>>
         ProviderId::InternetArchive => provider!("archive", archive::InternetArchive::new(ctx)),
         ProviderId::GoogleDrive => provider!("gdrive", gdrive::GoogleDrive::new(ctx)),
         ProviderId::Facebook => provider!("facebook", facebook::Facebook::new(ctx)),
+        ProviderId::TikTok => provider!("tiktok", tiktok::TikTok::new(ctx)),
         ProviderId::Twitch => provider!("twitch", twitch::Twitch::new(ctx)),
         ProviderId::Radio => provider!("radio", radio::Radio::new(ctx)),
         ProviderId::Direct => provider!("direct", direct::Direct::new(ctx)),

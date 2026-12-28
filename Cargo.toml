@@ -18,7 +18,7 @@ default = ["all-providers", "lyrics"]
 all-providers = [
     "youtube", "spotify", "soundcloud", "apple", "deezer", "netease", "qqmusic",
     "bilibili", "niconico", "audius", "jamendo", "audiomack", "bandcamp", "hearthis",
-    "archive", "gdrive", "facebook", "twitch", "radio", "direct",
+    "archive", "gdrive", "facebook", "tiktok", "twitch", "radio", "direct",
 ]
 youtube = ["dep:flate2", "dep:rquickjs", "dep:sha1"]
 spotify = ["dep:hmac", "dep:sha1", "dep:base64"]
@@ -37,6 +37,7 @@ hearthis = []
 archive = []
 gdrive = []
 facebook = []
+tiktok = []
 radio = ["direct"]
 twitch = []
 direct = []

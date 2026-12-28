@@ -731,14 +731,21 @@ pub(crate) fn is_dominant_upload(ranked: &[(TrackInfo, f64)]) -> bool {
 /// channel the platform marks as official is trusted.
 pub(crate) fn is_unattested_upload(query: &str, track: &TrackInfo) -> bool {
     use crate::types::ProviderId::{
-        Bilibili, Facebook, GoogleDrive, InternetArchive, NicoNico, SoundCloud, YouTube,
+        Bilibili, Facebook, GoogleDrive, InternetArchive, NicoNico, SoundCloud, TikTok, YouTube,
     };
     // SoundCloud sets the flag for any track with an ISRC, which covers
     // distributed through an aggregator also have.
     if (track.official && track.provider != SoundCloud)
         || !matches!(
             track.provider,
-            YouTube | SoundCloud | Bilibili | NicoNico | InternetArchive | GoogleDrive | Facebook
+            YouTube
+                | SoundCloud
+                | Bilibili
+                | NicoNico
+                | InternetArchive
+                | GoogleDrive
+                | Facebook
+                | TikTok
         )
     {
         return false;

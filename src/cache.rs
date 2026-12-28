@@ -197,6 +197,7 @@ where
         feature = "niconico",
         feature = "qqmusic",
         feature = "soundcloud",
+        feature = "tiktok",
         feature = "youtube"
     ))]
     pub fn take(&self, key: &K) -> Option<V> {
@@ -276,7 +277,8 @@ where
     feature = "hearthis",
     feature = "jamendo",
     feature = "niconico",
-    feature = "qqmusic"
+    feature = "qqmusic",
+    feature = "tiktok"
 ))]
 pub struct Described<T>(Bounded<String, T>);
 
@@ -289,7 +291,8 @@ pub struct Described<T>(Bounded<String, T>);
     feature = "hearthis",
     feature = "jamendo",
     feature = "niconico",
-    feature = "qqmusic"
+    feature = "qqmusic",
+    feature = "tiktok"
 ))]
 impl<T: Clone> Described<T> {
     pub fn new() -> Self {
