@@ -322,6 +322,10 @@ impl Provider for AppleMusic {
         ID
     }
 
+    async fn warm_up(&self) -> Result<()> {
+        self.http.keep_open(API).await
+    }
+
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             search: true,
