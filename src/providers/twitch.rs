@@ -208,6 +208,9 @@ struct Access {
 #[derive(Deserialize)]
 struct Grant {
     authorization: Option<Authorization>,
+    /// The viewer paid for not seeing advertisements.
+    #[serde(default)]
+    hide_ads: bool,
     #[serde(default)]
     geoblock_reason: String,
     expires: Option<u64>,
@@ -265,6 +268,22 @@ impl Twitch {
         let query = format!("query($id:String!){{user(login:$id){{{CHANNEL}}}}}");
         let data: Data = self.ask(query, json!({"id": login})).await?;
         data.user.ok_or_else(|| missing("channel"))
+    }
+
+    /// A video, or the recording of a broadcast that is still `live`.
+    async fn video(&self, id: &str, live: bool) -> Result<MediaSource> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Data {
+            video_playback_access_token: Option<Access>,
+        }
+        let query = format!("query($id:ID!){{videoPlaybackAccessToken(id:$id,{ACCESS}}}");
+        let data: Data = self.ask_access(&query, &json!({"id": id})).await?;
+        let access = data.video_playback_access_token;
+        let access = access.ok_or_else(|| missing("video"))?;
+        let grant = grant(&access)?;
+        let path = format!("vod/{id}.m3u8");
+        Ok(hls(self.playlist(&path, &access).await?, live, &grant))
     }
 
     /// The playlist with the audio alone, or else the smallest picture.
@@ -650,8 +669,21 @@ impl Provider for Twitch {
         #[serde(rename_all = "camelCase")]
         struct Data {
             stream_playback_access_token: Option<Access>,
-            video_playback_access_token: Option<Access>,
+            user: Option<Broadcaster>,
             clip: Option<Files>,
+        }
+        #[derive(Deserialize)]
+        struct Broadcaster {
+            stream: Option<Broadcast>,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Broadcast {
+            archive_video: Option<Recording>,
+        }
+        #[derive(Deserialize)]
+        struct Recording {
+            id: String,
         }
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -667,13 +699,13 @@ impl Provider for Twitch {
         }
         let (query, id) = match track.id.split_once('/') {
             None => (
-                format!("query($id:String!){{streamPlaybackAccessToken(channelName:$id,{ACCESS}}}"),
+                format!(
+                    "query($id:String!){{streamPlaybackAccessToken(channelName:$id,{ACCESS} \
+                     user(login:$id){{stream{{archiveVideo{{id}}}}}}}}"
+                ),
                 track.id.as_str(),
             ),
-            Some(("video", id)) => (
-                format!("query($id:ID!){{videoPlaybackAccessToken(id:$id,{ACCESS}}}"),
-                id,
-            ),
+            Some(("video", id)) => return self.video(id, false).await,
             Some(("clip", slug)) => (
                 format!(
                     "query($id:ID!){{clip(slug:$id){{playbackAccessToken({ACCESS} \
@@ -686,13 +718,18 @@ impl Provider for Twitch {
         let data: Data = self.ask_access(&query, &json!({"id": id})).await?;
         if let Some(access) = data.stream_playback_access_token {
             let grant = grant(&access)?;
+            let stream = data.user.and_then(|user| user.stream);
+            let recording = stream.and_then(|stream| stream.archive_video);
+            // Half a minute of advertisements comes before the broadcast, and
+            // none before its public recording, some seconds behind it.
+            if let Some(recording) = recording.filter(|_| !grant.hide_ads) {
+                match self.video(&recording.id, true).await {
+                    Ok(source) => return Ok(source),
+                    Err(error) => tracing::debug!(%error, "the recording is not public"),
+                }
+            }
             let path = format!("api/channel/hls/{id}.m3u8");
             return Ok(hls(self.playlist(&path, &access).await?, true, &grant));
-        }
-        if let Some(access) = data.video_playback_access_token {
-            let grant = grant(&access)?;
-            let path = format!("vod/{id}.m3u8");
-            return Ok(hls(self.playlist(&path, &access).await?, false, &grant));
         }
         let files = data.clip.ok_or_else(|| missing("video"))?;
         let access = files.playback_access_token.ok_or_else(|| missing("clip"))?;
@@ -904,6 +941,43 @@ mod live_tests {
         })
         .unwrap();
         engine.health_check(ID).await.unwrap();
+    }
+
+    /// Of whoever broadcasts music now, somebody has a public recording.
+    #[tokio::test]
+    async fn live_broadcasts_are_heard_from_their_recording() {
+        #[derive(Debug, Deserialize)]
+        struct Data {
+            game: Value,
+        }
+        let engine = Resonare::new(ResonareConfig {
+            providers: vec![ID],
+            ..ResonareConfig::default()
+        })
+        .unwrap();
+        let provider = Twitch::new(&ProviderContext {
+            http: engine.http().clone(),
+            config: ResonareConfig::default().into(),
+        });
+        let query =
+            "query{game(name:\"Music\"){streams(first:10){edges{node{broadcaster{login}}}}}}";
+        let data: Data = provider.ask(query.into(), json!({})).await.unwrap();
+        let mut recorded = 0;
+        for edge in data.game["streams"]["edges"].as_array().unwrap() {
+            let login = edge["node"]["broadcaster"]["login"].as_str().unwrap();
+            let track = provider.track(login).await.unwrap();
+            let began = std::time::Instant::now();
+            let source = provider.resolve_audio(&track).await.unwrap();
+            assert!(!source.seekable);
+            let recording = !source.host().contains("playlist");
+            println!(
+                "{login} {} {:?} {recording}",
+                source.host(),
+                began.elapsed()
+            );
+            recorded += u32::from(recording);
+        }
+        assert!(recorded > 0);
     }
 
     #[tokio::test]
