@@ -148,6 +148,9 @@ pub struct ProviderCredentials {
     pub bilibili_cookie: Option<String>,
     /// SoundCloud client, instead of the one its website uses.
     pub soundcloud_client_id: Option<String>,
+    /// `auth-token` cookie of a Twitch account. Twitch shows no advertisements
+    /// to those who pay for Turbo, or for the channel.
+    pub twitch_auth_token: Option<String>,
 }
 
 impl fmt::Debug for ProviderCredentials {
@@ -166,6 +169,7 @@ impl fmt::Debug for ProviderCredentials {
             qqmusic_cookie,
             bilibili_cookie,
             soundcloud_client_id,
+            twitch_auth_token,
         } = self;
         let all = [
             ("spotify_sp_dc", spotify_sp_dc),
@@ -180,6 +184,7 @@ impl fmt::Debug for ProviderCredentials {
             ("qqmusic_cookie", qqmusic_cookie),
             ("bilibili_cookie", bilibili_cookie),
             ("soundcloud_client_id", soundcloud_client_id),
+            ("twitch_auth_token", twitch_auth_token),
         ];
         let set = all.iter().filter(|(_, value)| value.is_some());
         f.write_str("ProviderCredentials ")?;

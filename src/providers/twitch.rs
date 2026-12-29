@@ -1,9 +1,12 @@
 //! Twitch through the endpoint its site uses: live channels, videos, clips and
-//! collections. Only what an anonymous viewer may watch is played.
+//! collections. Only what an anonymous viewer may watch is played, or the
+//! account whose token is configured.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
 use async_trait::async_trait;
+use reqwest::header::{AUTHORIZATION, HeaderValue};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -60,6 +63,42 @@ const ACCESS: &str =
 
 pub struct Twitch {
     http: Http,
+    account: Option<Account>,
+}
+
+/// Who watches. It is told only where the right to watch something is given.
+struct Account {
+    authorization: HeaderValue,
+    /// Twitch does not know the token, or not any more.
+    refused: AtomicBool,
+}
+
+impl Account {
+    fn new(token: &str) -> Option<Self> {
+        let mut authorization = HeaderValue::from_str(&format!("OAuth {token}")).ok()?;
+        authorization.set_sensitive(true);
+        Some(Self {
+            authorization,
+            refused: AtomicBool::new(false),
+        })
+    }
+
+    /// What `ask` gets for the account, or for anybody once that is refused.
+    async fn or_anybody<T, F: Future<Output = Result<T>>>(
+        account: Option<&Self>,
+        ask: impl Fn(Option<HeaderValue>) -> F,
+    ) -> Result<T> {
+        if let Some(account) = account.filter(|a| !a.refused.load(Ordering::Relaxed)) {
+            match ask(Some(account.authorization.clone())).await {
+                Err(Error::Auth { .. }) => {
+                    account.refused.store(true, Ordering::Relaxed);
+                    tracing::warn!("Twitch refuses the token of the account; watching without it");
+                }
+                answer => return answer,
+            }
+        }
+        ask(None).await
+    }
 }
 
 #[derive(Deserialize)]
@@ -186,7 +225,29 @@ impl Twitch {
     pub fn new(ctx: &ProviderContext) -> Self {
         Self {
             http: ctx.http.clone(),
+            account: ctx
+                .config
+                .credentials
+                .twitch_auth_token
+                .as_deref()
+                .map(str::trim)
+                .filter(|token| !token.is_empty())
+                .and_then(Account::new),
         }
+    }
+
+    /// [`ask`](Self::ask), for the right to watch something.
+    async fn ask_access<T: DeserializeOwned>(&self, query: &str, variables: &Value) -> Result<T> {
+        Account::or_anybody(self.account.as_ref(), |authorization| async move {
+            let body = json!({"query": query, "variables": variables});
+            let mut request = self.http.post(API).header("Client-Id", CLIENT_ID);
+            if let Some(authorization) = authorization {
+                request = request.header(AUTHORIZATION, authorization);
+            }
+            let answer: Answer = self.http.json(ID, request.json(&body)).await?;
+            answer.data()
+        })
+        .await
     }
 
     async fn ask<T: DeserializeOwned>(&self, query: String, variables: Value) -> Result<T> {
@@ -622,7 +683,7 @@ impl Provider for Twitch {
             ),
             Some(_) => return Err(missing("video")),
         };
-        let data: Data = self.ask(query, json!({"id": id})).await?;
+        let data: Data = self.ask_access(&query, &json!({"id": id})).await?;
         if let Some(access) = data.stream_playback_access_token {
             let grant = grant(&access)?;
             let path = format!("api/channel/hls/{id}.m3u8");
@@ -665,7 +726,7 @@ impl Provider for Twitch {
         // A channel need not be live for that.
         let query =
             format!("query($id:String!){{streamPlaybackAccessToken(channelName:$id,{ACCESS}}}");
-        let data: Data = self.ask(query, json!({"id": "twitch"})).await?;
+        let data: Data = self.ask_access(&query, &json!({"id": "twitch"})).await?;
         let access = data.stream_playback_access_token;
         access.map(|_| ()).ok_or_else(|| missing("channel"))
     }
@@ -674,6 +735,35 @@ impl Provider for Twitch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_token_that_is_refused_does_not_end_the_music() {
+        let account = Account::new("secret").unwrap();
+        assert!(!format!("{:?}", account.authorization).contains("secret"));
+        let asked = std::cell::RefCell::new(Vec::new());
+        let ask = |authorization: Option<HeaderValue>| {
+            asked.borrow_mut().push(authorization.is_some());
+            std::future::ready(match authorization {
+                Some(_) => Err(Error::auth(ID, "HTTP 401")),
+                None => Ok(()),
+            })
+        };
+        for _ in 0..2 {
+            Account::or_anybody(Some(&account), &ask).await.unwrap();
+        }
+        // It is not tried again.
+        assert_eq!(asked.take(), [true, false, false]);
+        Account::or_anybody(None, &ask).await.unwrap();
+        assert_eq!(asked.take(), [false]);
+
+        // Anything else is not the fault of the token.
+        let account = Account::new("secret").unwrap();
+        let failed = Account::or_anybody(Some(&account), |_| {
+            std::future::ready(Err::<(), _>(Error::unavailable(ID, "down")))
+        });
+        assert!(matches!(failed.await, Err(Error::Unavailable { .. })));
+        assert!(!account.refused.load(Ordering::Relaxed));
+    }
 
     #[test]
     fn parses_links() {
