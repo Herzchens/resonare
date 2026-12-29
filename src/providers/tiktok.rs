@@ -1,10 +1,11 @@
 //! Public videos and photo posts on TikTok, without an account. There is no
-//! search. The feed of the app describes a post by its number and needs no
-//! signature when asked with `OPTIONS`; the page of a post wants a browser.
+//! search. The page of a post describes it to whoever says what they are, and
+//! has nothing for a program that calls itself a browser. The feed of the app
+//! needs no signature when asked with `OPTIONS`, but takes six times as long.
 
 use async_trait::async_trait;
 use reqwest::Method;
-use reqwest::header::USER_AGENT;
+use reqwest::header::{SET_COOKIE, USER_AGENT};
 use serde::Deserialize;
 use std::time::{Duration, SystemTime};
 use url::Url;
@@ -18,6 +19,11 @@ use crate::types::{Codec, Container, EntityKind, MediaSource, ProviderId, TrackI
 
 const ID: ProviderId = ProviderId::TikTok;
 const AGENT: &str = concat!("resonare/", env!("CARGO_PKG_VERSION"));
+const SITE: &str = "https://www.tiktok.com";
+/// The page mostly answers within 0.6 s.
+const PAGE_PATIENCE: Duration = Duration::from_millis(1500);
+/// What the page says of a video that is not there, or not for everybody.
+const GONE: std::ops::Range<i64> = 10_200..10_300;
 /// Both take about 3 s and now and then twice that, and the second leaves one
 /// request in fourteen without an answer. They are asked at the same time.
 const FEEDS: [&str; 2] = [
@@ -47,6 +53,92 @@ struct Post {
     video: Option<Video>,
     /// The pictures of a post without a video.
     image_post_info: Option<serde::de::IgnoredAny>,
+    /// What the host of the video wants to see again.
+    #[serde(skip)]
+    cookie: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Page {
+    #[serde(rename = "__DEFAULT_SCOPE__")]
+    scope: Scope,
+}
+
+#[derive(Deserialize)]
+struct Scope {
+    #[serde(rename = "webapp.video-detail")]
+    detail: Option<Detail>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Detail {
+    #[serde(default)]
+    status_code: i64,
+    item_info: Option<ItemInfo>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ItemInfo {
+    item_struct: Option<Item>,
+}
+
+/// A post as its page has it.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Item {
+    id: String,
+    #[serde(default)]
+    desc: String,
+    author: Option<ItemAuthor>,
+    music: Option<ItemMusic>,
+    video: Option<ItemVideo>,
+    image_post: Option<serde::de::IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ItemAuthor {
+    id: Option<String>,
+    nickname: Option<String>,
+    unique_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ItemMusic {
+    id: Option<String>,
+    title: Option<String>,
+    author_name: Option<String>,
+    original: Option<bool>,
+    duration: Option<f64>,
+    play_url: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ItemVideo {
+    /// In seconds.
+    duration: Option<f64>,
+    play_addr: Option<String>,
+    cover: Option<String>,
+    #[serde(default)]
+    bitrate_info: Option<Vec<ItemRendition>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ItemRendition {
+    bitrate: Option<u64>,
+    play_addr: Option<ItemFile>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ItemFile {
+    #[serde(default)]
+    url_list: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -91,10 +183,22 @@ struct File {
 }
 
 impl File {
+    fn one(url: Option<String>) -> Option<Self> {
+        let url = url.filter(|url| !url.is_empty())?;
+        Some(Self {
+            url_list: Some(vec![url]),
+        })
+    }
+
     fn url(&self) -> Option<&str> {
         let urls = self.url_list.as_deref()?;
         urls.iter().map(String::as_str).find(|url| !url.is_empty())
     }
+}
+
+/// When something with this id was made, in seconds.
+fn made(id: &str) -> Option<u64> {
+    Some(id.parse::<u64>().ok()? >> 32)
 }
 
 fn is_id(s: &str) -> bool {
@@ -133,6 +237,85 @@ fn expiry(url: &str) -> Option<SystemTime> {
     let at = url.path_segments()?.nth(1)?;
     let seconds = (at.len() == 8).then(|| u64::from_str_radix(at, 16).ok())??;
     SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(seconds))
+}
+
+impl Item {
+    fn into_post(self, cookie: Option<String>) -> Post {
+        let author = self.author.map(|author| Author {
+            uid: author.id,
+            nickname: author.nickname,
+            unique_id: author.unique_id,
+        });
+        let music = self.music.map(|music| {
+            // The page does not say whose sound it is, only by what name. The
+            // sound of a post is made with it.
+            let sound = music.id.as_deref().and_then(made);
+            let together = (sound.zip(made(&self.id))).is_some_and(|(a, b)| a.abs_diff(b) <= 3600);
+            let owner = author.as_ref().filter(|author| {
+                let known = music.author_name.as_ref().is_some_and(|n| !n.is_empty());
+                together && known && author.nickname == music.author_name
+            });
+            Music {
+                owner_id: owner.and_then(|author| author.uid.clone()),
+                title: music.title,
+                author: music.author_name,
+                is_pgc: music.original == Some(false),
+                duration: music.duration,
+                play_url: File::one(music.play_url),
+            }
+        });
+        let video = self.video.map(|video| {
+            let rendition = |r: ItemRendition| Rendition {
+                bit_rate: r.bitrate,
+                play_addr: r.play_addr.map(|file| File {
+                    url_list: file.url_list,
+                }),
+            };
+            Video {
+                duration: video.duration.map(|s| (s.max(0.0) * 1000.0) as u64),
+                play_addr: File::one(video.play_addr),
+                bit_rate: video
+                    .bitrate_info
+                    .map(|all| all.into_iter().map(rendition).collect()),
+                cover: File::one(video.cover),
+            }
+        });
+        Post {
+            aweme_id: self.id,
+            desc: self.desc,
+            author,
+            music,
+            video,
+            image_post_info: self.image_post,
+            cookie,
+        }
+    }
+}
+
+/// A page that cannot be had, for whatever reason, says nothing about the post:
+/// the feed may still have it.
+fn no_page(error: Error) -> Error {
+    Error::unavailable(ID, format!("no page: {error}"))
+}
+
+/// What the page of the post `id` says about it.
+fn read_page(html: &str, id: &str, cookie: Option<String>) -> Result<Post> {
+    // It answers programs that call themselves browsers with a test.
+    let data = html
+        .split_once(r#"id="__UNIVERSAL_DATA_FOR_REHYDRATION__""#)
+        .and_then(|(_, rest)| rest.split_once('>'))
+        .and_then(|(_, rest)| rest.split_once("</script>"))
+        .map(|(data, _)| data)
+        .ok_or_else(|| Error::unavailable(ID, "the page has no data"))?;
+    let page: Page = serde_json::from_str(data).map_err(|e| Error::parse(ID, e.to_string()))?;
+    let nothing = || Error::unavailable(ID, "the page does not describe the post");
+    let detail = page.scope.detail.ok_or_else(nothing)?;
+    if GONE.contains(&detail.status_code) {
+        return Err(Error::denied(ID, "the video is not public, or gone"));
+    }
+    let item = detail.item_info.and_then(|info| info.item_struct);
+    let item = item.filter(|item| item.id == id).ok_or_else(nothing)?;
+    Ok(item.into_post(cookie))
 }
 
 impl Post {
@@ -180,6 +363,15 @@ impl Post {
             source
         };
         source.expires_at = expiry(&source.url);
+        let site = Url::parse(&source.url).ok();
+        let site = site.is_some_and(|url| url.host_str().is_some_and(is_tiktok));
+        if let (Some(cookie), true) = (&self.cookie, site) {
+            source.headers = vec![
+                ("User-Agent".into(), AGENT.into()),
+                ("Referer".into(), format!("{SITE}/")),
+                ("Cookie".into(), cookie.clone()),
+            ];
+        }
         Ok(source)
     }
 
@@ -265,6 +457,21 @@ async fn either<T>(
     }
 }
 
+/// `first`, and from `patience` on or after its failure `second` too. A refusal
+/// of `first` counts, whatever `second` may say.
+async fn sooner<T>(
+    patience: Duration,
+    first: impl Future<Output = Result<T>>,
+    second: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    let mut first = std::pin::pin!(first);
+    match tokio::time::timeout(patience, &mut first).await {
+        Ok(Err(error)) if error.is_provider_fault() => second.await,
+        Ok(answer) => answer,
+        Err(_) => either(first, second).await,
+    }
+}
+
 impl TikTok {
     pub fn new(ctx: &ProviderContext) -> Self {
         Self {
@@ -279,11 +486,25 @@ impl TikTok {
         find(self.http.json(ID, request).await?, id)
     }
 
+    async fn page(&self, id: &str) -> Result<Post> {
+        // Any name leads there.
+        let request = self.http.get(format!("{SITE}/@_/video/{id}"));
+        let request = request.header(USER_AGENT, AGENT);
+        let answer = self.http.text_with_headers(ID, request).await;
+        let (headers, html) = answer.map_err(no_page)?;
+        let cookies = headers.get_all(SET_COOKIE).iter();
+        let cookie = cookies
+            .filter_map(|cookie| cookie.to_str().ok()?.split(';').next())
+            .find(|cookie| cookie.starts_with("tt_chain_token="));
+        read_page(&html, id, cookie.map(str::to_owned))
+    }
+
     async fn post(&self, id: &str) -> Result<Post> {
         if !is_id(id) {
             return Err(Error::NotFound(format!("{ID}: invalid video id")));
         }
-        either(self.ask(FEEDS[0], id), self.ask(FEEDS[1], id)).await
+        let feeds = either(self.ask(FEEDS[0], id), self.ask(FEEDS[1], id));
+        sooner(PAGE_PATIENCE, self.page(id), feeds).await
     }
 }
 
@@ -291,6 +512,10 @@ impl TikTok {
 impl Provider for TikTok {
     fn trim(&self) {
         self.described.sweep();
+    }
+
+    async fn warm_up(&self) -> Result<()> {
+        self.http.keep_open(SITE).await
     }
 
     fn id(&self) -> ProviderId {
@@ -543,6 +768,111 @@ mod tests {
         assert!(answer.is_err() && start.elapsed() < Duration::from_secs(1));
     }
 
+    fn page(detail: Value) -> String {
+        let data = json!({ "__DEFAULT_SCOPE__": { "webapp.video-detail": detail } });
+        format!(
+            r#"<html><script id="__UNIVERSAL_DATA_FOR_REHYDRATION__" type="application/json">{data}</script></html>"#
+        )
+    }
+
+    fn item(music: Value) -> Value {
+        let at = |name: &str| format!("https://v16-webapp-prime.tiktok.com/0a1b/6a000000/{name}");
+        json!({ "statusCode": 0, "itemInfo": { "itemStruct": {
+            "id": VIDEO,
+            "desc": "Live at the harbour",
+            "author": { "id": "11", "nickname": "Harbour Club", "uniqueId": "harbour" },
+            "music": music,
+            "video": {
+                "duration": 25, "playAddr": at("play"), "cover": at("cover"),
+                "bitrateInfo": [
+                    { "Bitrate": 900_000, "PlayAddr": { "UrlList": [at("large")] } },
+                    { "Bitrate": 200_000, "PlayAddr": { "UrlList": [at("small")] } },
+                ],
+            },
+        } } })
+    }
+
+    #[test]
+    fn a_page_says_the_same_as_the_feed() {
+        let cookie = || Some("tt_chain_token=abc".to_owned());
+        let read = |music| read_page(&page(item(music)), VIDEO, cookie()).unwrap();
+        let sound = |name: &str, author: &str, original: bool| {
+            json!({
+                "id": "7431473560050290000", "title": name, "authorName": author,
+                "original": original, "duration": 25,
+                "playUrl": "https://v77.tiktokcdn.example/0a1b/6a000000/sound",
+            })
+        };
+        let released = read(sound("Quiet Harbour", "Mira Vale", false));
+        let track = released.track();
+        assert_eq!(
+            (track.title.as_str(), track.excerpt),
+            ("Quiet Harbour", true)
+        );
+        assert_eq!(track.duration, Some(Duration::from_secs(25)));
+        let source = released.source().unwrap();
+        assert!(source.url.ends_with("/small"), "{}", source.url);
+        // The host refuses whoever does not come from the page.
+        let sent = |name: &str| source.headers.iter().any(|(n, _)| n == name);
+        assert!(sent("Cookie") && sent("Referer") && sent("User-Agent"));
+
+        let own = read(sound("original sound", "Harbour Club", true));
+        assert_eq!(own.track().title, "Live at the harbour");
+        let source = own.source().unwrap();
+        assert!(source.url.ends_with("/sound"));
+        assert!(source.headers.is_empty(), "it is for the site alone");
+
+        let other = read(sound("original sound", "Somebody Else", true));
+        assert!(other.source().unwrap().url.ends_with("/small"));
+        assert!(!other.track().excerpt);
+
+        // Somebody of the same name, months before.
+        let mut namesake = sound("original sound", "Harbour Club", true);
+        namesake["id"] = "7315017186528250629".into();
+        let source = read(namesake).source().unwrap();
+        assert!(source.url.ends_with("/small"));
+    }
+
+    #[test]
+    fn a_page_without_the_post_says_why() {
+        let read = |html: &str| read_page(html, VIDEO, None).map(|post| post.aweme_id);
+        let gone = read(&page(json!({ "statusCode": 10_204, "statusMsg": "gone" })));
+        assert!(matches!(gone, Err(Error::AccessDenied { .. })), "{gone:?}");
+        let mut other = item(own());
+        other["itemInfo"]["itemStruct"]["id"] = json!("7431473521395584289");
+        for html in [
+            "<html>Please wait</html>".to_owned(),
+            page(Value::Null),
+            page(json!({ "statusCode": 100_004 })),
+            page(other),
+        ] {
+            let failed = read(&html).unwrap_err();
+            assert!(failed.is_provider_fault(), "{failed}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_feed_is_asked_when_the_page_takes_long_or_fails() {
+        let patience = Duration::from_millis(1500);
+        for (page, feed, expected, takes) in [
+            (after(600, Ok(1)), after(3000, Ok(2)), 1, 600),
+            (after(2000, Ok(1)), after(3000, Ok(2)), 1, 2000),
+            (after(60_000, Ok(1)), after(3000, Ok(2)), 2, 4500),
+            (after(100, Err(Error::Timeout)), after(3000, Ok(2)), 2, 3100),
+        ] {
+            let start = tokio::time::Instant::now();
+            assert_eq!(sooner(patience, page, feed).await.unwrap(), expected);
+            assert_eq!(start.elapsed(), Duration::from_millis(takes));
+        }
+        let large = Error::LimitExceeded("a large page".into());
+        for error in [large, Error::denied(ID, "HTTP 403")] {
+            let page = after(100, Err(no_page(error)));
+            assert_eq!(sooner(patience, page, after(0, Ok(2))).await.unwrap(), 2);
+        }
+        let gone = after(100, Err(Error::denied(ID, "gone")));
+        assert!(sooner(patience, gone, after(0, Ok(2))).await.is_err());
+    }
+
     #[tokio::test]
     async fn a_described_video_is_not_looked_up_again() {
         let provider = TikTok::new(&ProviderContext::offline());
@@ -570,13 +900,21 @@ mod live {
             ("7381878311552601365", true, Codec::Aac),
             ("7489192907279256874", false, Codec::Mp3),
         ] {
+            let asked = std::time::Instant::now();
             let video = p.track(id).await.unwrap();
+            println!("{id}: {:?}", asked.elapsed());
             assert_eq!(video.excerpt, song, "{video:?}");
             let source = p.resolve_audio(&video).await.unwrap();
             assert_eq!(source.codec, codec);
             // Some addresses of sounds are good for ever.
             let good = |at| at > SystemTime::now();
-            assert!(source.expires_at.is_none_or(good), "{source:?}");
+            assert!(source.expires_at.is_none_or(good));
+            let mut request = p.http.get(&source.url).header("Range", "bytes=0-65535");
+            for (name, value) in &source.headers {
+                request = request.header(name, value);
+            }
+            let answer = p.http.send_media(ID, request).await.unwrap();
+            assert_eq!(answer.status(), 206);
         }
         let missing = p.track("7000000000000000001").await;
         assert!(matches!(missing, Err(Error::AccessDenied { .. })));

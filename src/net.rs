@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+use reqwest::header::HeaderMap;
 use serde::de::DeserializeOwned;
 use tokio::sync::{Semaphore, SemaphorePermit};
 
@@ -511,10 +512,20 @@ impl Http {
         provider: ProviderId,
         request: reqwest::RequestBuilder,
     ) -> Result<String> {
+        let (_, text) = self.text_with_headers(provider, request).await?;
+        Ok(text)
+    }
+
+    pub(crate) async fn text_with_headers(
+        &self,
+        provider: ProviderId,
+        request: reqwest::RequestBuilder,
+    ) -> Result<(HeaderMap, String)> {
         // The permit bounds the bodies in memory, not only the requests.
-        let (response, _permit) = self.dispatch(provider, request).await?;
+        let (mut response, _permit) = self.dispatch(provider, request).await?;
+        let headers = std::mem::take(response.headers_mut());
         let (body, _held) = self.read_within(response, self.max_body).await?;
-        Ok(String::from_utf8_lossy(&body).into_owned())
+        Ok((headers, String::from_utf8_lossy(&body).into_owned()))
     }
 
     pub(crate) async fn json<T: DeserializeOwned>(
