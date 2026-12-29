@@ -18,14 +18,12 @@ use crate::types::{Codec, Container, EntityKind, MediaSource, ProviderId, TrackI
 
 const ID: ProviderId = ProviderId::TikTok;
 const AGENT: &str = concat!("resonare/", env!("CARGO_PKG_VERSION"));
-/// The first is the steadier one. The second leaves one request in fourteen
-/// without an answer, and is asked when the first has none.
+/// Both take about 3 s and now and then twice that, and the second leaves one
+/// request in fourteen without an answer. They are asked at the same time.
 const FEEDS: [&str; 2] = [
     "https://api16-normal-useast5.tiktokv.us/aweme/v1/feed/",
     "https://api16-normal-c-useast2a.tiktokv.com/aweme/v1/feed/",
 ];
-/// How long to wait for the first alone. It takes 3.4 to 5.6 s.
-const PATIENCE: Duration = Duration::from_millis(5800);
 const LONGEST_TITLE: usize = 100;
 
 pub struct TikTok {
@@ -251,35 +249,19 @@ fn find(feed: Feed, id: &str) -> Result<Post> {
         .ok_or_else(|| Error::denied(ID, "the video is not public, or gone"))
 }
 
-/// The answer of `first`, or that of `second` if the first fails or takes
-/// longer than `PATIENCE`. A refusal is an answer, and so is being told to ask
-/// less.
+/// Whichever answers first. A refusal is an answer, and a failure is not.
 async fn either<T>(
     first: impl Future<Output = Result<T>>,
     second: impl Future<Output = Result<T>>,
 ) -> Result<T> {
-    let failed =
-        |error: &Error| error.is_provider_fault() && !matches!(error, Error::RateLimited { .. });
-    let mut first = std::pin::pin!(first);
-    match tokio::time::timeout(PATIENCE, &mut first).await {
-        Ok(Err(error)) if failed(&error) => {
-            tracing::debug!(%error, "asking the other feed");
-            return second.await;
-        }
-        Ok(answer) => return answer,
-        Err(_) => tracing::debug!("asking the other feed as well"),
-    }
-    let mut second = std::pin::pin!(second);
+    let failed = |answer: &Result<T>| match answer {
+        Err(error) => error.is_provider_fault(),
+        Ok(_) => false,
+    };
+    let (mut first, mut second) = (std::pin::pin!(first), std::pin::pin!(second));
     tokio::select! {
-        answer = &mut first => match answer {
-            Err(error) if failed(&error) => second.await,
-            answer => answer,
-        },
-        answer = &mut second => match answer {
-            // The first was asked alone for a while, so it has the last word.
-            Err(_) => first.await,
-            answer => answer,
-        },
+        answer = &mut first => if failed(&answer) { second.await } else { answer },
+        answer = &mut second => if failed(&answer) { first.await } else { answer },
     }
 }
 
@@ -529,33 +511,36 @@ mod tests {
         answer
     }
 
+    /// One feed was asked for up to 5.8 s before the other.
     #[tokio::test(start_paused = true)]
-    async fn a_silent_feed_does_not_hold_up_the_other() {
+    async fn the_faster_feed_is_not_waited_for_in_vain() {
         let start = tokio::time::Instant::now();
-        let answer = either(after(60_000, Ok(1)), after(3000, Ok(2))).await;
-        assert_eq!(answer.unwrap(), 2);
-        assert_eq!(start.elapsed(), PATIENCE + Duration::from_secs(3));
-        // One that is only slow still counts.
-        let answer = either(after(6000, Ok(1)), after(3000, Ok(2))).await;
-        assert_eq!(answer.unwrap(), 1);
-        let answer = either(after(9000, Ok(1)), after(100, Err(Error::Timeout))).await;
-        assert_eq!(answer.unwrap(), 1);
-        for ms in [10, 6000] {
-            let answer = either(after(ms, Err(Error::Timeout)), after(3000, Ok(2))).await;
-            assert_eq!(answer.unwrap(), 2, "{ms}");
+        for (first, second, expected) in [(60_000, 3000, 2), (3000, 60_000, 1)] {
+            let answer = either(after(first, Ok(1)), after(second, Ok(2))).await;
+            assert_eq!(answer.unwrap(), expected);
         }
+        assert_eq!(start.elapsed(), Duration::from_secs(6));
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_refusal_is_not_taken_to_the_other_feed() {
+    async fn a_feed_that_fails_leaves_it_to_the_other() {
         let limited = || Error::RateLimited {
             provider: ID,
             retry_after: None,
         };
-        for refusal in [Error::denied(ID, "private"), limited()] {
-            let answer = either(after(10, Err(refusal)), after(10, Ok(2))).await;
-            assert!(answer.is_err(), "{answer:?}");
+        for failure in [Error::Timeout, limited()] {
+            let answer = either(after(10, Err(failure)), after(3000, Ok(2))).await;
+            assert_eq!(answer.unwrap(), 2);
         }
+        let answer = either(after(3000, Ok(1)), after(10, Err(limited()))).await;
+        assert_eq!(answer.unwrap(), 1);
+        let answer = either(after(10, Err(Error::Timeout)), after(20, Err(limited()))).await;
+        assert!(answer.is_err());
+        // It would say the same.
+        let start = tokio::time::Instant::now();
+        let refusal = Error::denied(ID, "private");
+        let answer = either(after(10, Err(refusal)), after(3000, Ok(2))).await;
+        assert!(answer.is_err() && start.elapsed() < Duration::from_secs(1));
     }
 
     #[tokio::test]
