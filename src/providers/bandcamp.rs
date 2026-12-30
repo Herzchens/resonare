@@ -119,7 +119,12 @@ impl Bandcamp {
     }
 
     async fn page(&self, id: &str) -> Result<(Page, String)> {
-        let html = self.html(&page_url(id)?).await?;
+        // Both are in the first fifth of the page.
+        let request = self.http.get(&page_url(id)?);
+        let html = self
+            .http
+            .text_with(ID, request, &["data-tralbum", "data-embed"])
+            .await?;
         let page = attribute(&html, "data-tralbum")?
             .ok_or_else(|| Error::NotFound(format!("{ID}: not a release")))?;
         Ok((page, html))

@@ -8,7 +8,7 @@ use futures_util::StreamExt;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::HeaderMap;
 use serde::de::DeserializeOwned;
-use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit};
 
 use crate::config::{ClientTuning, RequestRates};
 use crate::limit::Limiter;
@@ -200,9 +200,9 @@ const BODY_BUDGET_KIB: usize = 32 * 1024;
 const BODY_WAIT: Duration = Duration::from_secs(2);
 
 /// A request's place in the concurrency limit, for as long as it is held.
-pub(crate) struct Place<'a> {
-    _share: SemaphorePermit<'a>,
-    _permit: SemaphorePermit<'a>,
+pub(crate) struct Place {
+    _share: OwnedSemaphorePermit,
+    _permit: OwnedSemaphorePermit,
 }
 
 /// A small, cloneable HTTP facade shared by all providers.
@@ -218,7 +218,7 @@ pub struct Http {
     client: reqwest::Client,
     permits: Arc<Semaphore>,
     /// The part of `permits` one provider may hold, for each of them.
-    shares: Arc<[Semaphore; ProviderId::EVERY.len()]>,
+    shares: Arc<[Arc<Semaphore>; ProviderId::EVERY.len()]>,
     traffic: Arc<Traffic>,
     limiter: Arc<Limiter>,
     /// KiB of response bodies that may be held at once, by all requests.
@@ -272,7 +272,7 @@ impl Http {
         Ok(Self {
             client: builder.build().map_err(Error::from_http)?,
             permits: Arc::new(Semaphore::new(places)),
-            shares: Arc::new(ProviderId::EVERY.map(|_| Semaphore::new(share))),
+            shares: Arc::new(ProviderId::EVERY.map(|_| Arc::new(Semaphore::new(share)))),
             traffic: Arc::default(),
             limiter: Arc::new(Limiter::new(rates)),
             bytes: Arc::new(Semaphore::new(BODY_BUDGET_KIB.max(max_body.div_ceil(1024)))),
@@ -366,7 +366,7 @@ impl Http {
         &self,
         provider: ProviderId,
         request: reqwest::RequestBuilder,
-    ) -> Result<(reqwest::Response, Place<'_>)> {
+    ) -> Result<(reqwest::Response, Place)> {
         self.dispatch_as(provider, request, provider.is_one_service())
             .await
     }
@@ -376,7 +376,7 @@ impl Http {
         provider: ProviderId,
         request: reqwest::RequestBuilder,
         speaks_for_provider: bool,
-    ) -> Result<(reqwest::Response, Place<'_>)> {
+    ) -> Result<(reqwest::Response, Place)> {
         let request = request
             .timeout(self.timeout)
             .build()
@@ -391,10 +391,10 @@ impl Http {
                 retry_after: Some(left),
             })?;
         let closed = |_| Error::unavailable(provider, "client closed");
-        let share = &self.shares[provider as usize];
+        let share = self.shares[provider as usize].clone();
         let place = Place {
-            _share: share.acquire().await.map_err(closed)?,
-            _permit: self.permits.acquire().await.map_err(closed)?,
+            _share: share.acquire_owned().await.map_err(closed)?,
+            _permit: self.permits.clone().acquire_owned().await.map_err(closed)?,
         };
         // A request ahead of this one may have been told to back off.
         if let Some(left) = self.limiter.held(provider) {
@@ -470,6 +470,18 @@ impl Http {
         response: reqwest::Response,
         limit: usize,
     ) -> Result<(Vec<u8>, Option<SemaphorePermit<'_>>)> {
+        self.read_until(response, None, limit, |_| false).await
+    }
+
+    /// The same, but no longer than until there is `enough` of it. What is left
+    /// is read in the background, and keeps the `place` for as long.
+    async fn read_until(
+        &self,
+        response: reqwest::Response,
+        place: Option<Place>,
+        limit: usize,
+        mut enough: impl FnMut(&[u8]) -> bool,
+    ) -> Result<(Vec<u8>, Option<SemaphorePermit<'_>>)> {
         let too_big = || Error::LimitExceeded(format!("response larger than {limit}"));
         if response
             .content_length()
@@ -503,8 +515,40 @@ impl Http {
                 }
             }
             body.extend_from_slice(&chunk);
+            if enough(&body) {
+                // Read to its end, the connection serves the next request.
+                let mut left = limit - body.len();
+                tokio::spawn(async move {
+                    let _place = place;
+                    while let Some(Ok(chunk)) = stream.next().await
+                        && chunk.len() <= left
+                    {
+                        left -= chunk.len();
+                    }
+                });
+                break;
+            }
         }
         Ok((body, held))
+    }
+
+    /// A page as far as it holds the values of all these attributes. One that
+    /// lacks any of them is read whole.
+    pub(crate) async fn text_with(
+        &self,
+        provider: ProviderId,
+        request: reqwest::RequestBuilder,
+        attributes: &[&str],
+    ) -> Result<String> {
+        let (response, place) = self.dispatch(provider, request).await?;
+        let mut missing: Vec<Attribute> = attributes.iter().copied().map(Attribute::new).collect();
+        let (body, _held) = self
+            .read_until(response, Some(place), self.max_body, |body| {
+                missing.retain_mut(|attribute| !attribute.ended(body));
+                missing.is_empty()
+            })
+            .await?;
+        Ok(String::from_utf8_lossy(&body).into_owned())
     }
 
     pub(crate) async fn text(
@@ -540,8 +584,129 @@ impl Http {
     }
 }
 
+/// Looks for `name="value"` in a page that is still arriving.
+struct Attribute {
+    /// What comes next: the name, then the end of the value.
+    awaited: Vec<u8>,
+    begun: bool,
+    /// Where to go on looking.
+    from: usize,
+}
+
+impl Attribute {
+    fn new(name: &str) -> Self {
+        Self {
+            awaited: format!("{name}=\"").into_bytes(),
+            begun: false,
+            from: 0,
+        }
+    }
+
+    fn ended(&mut self, page: &[u8]) -> bool {
+        loop {
+            let unread = &page[self.from..];
+            let found = unread
+                .windows(self.awaited.len())
+                .position(|bytes| bytes == self.awaited);
+            let Some(at) = found else {
+                // The rest of it may be in the next chunk.
+                self.from += (unread.len() + 1).saturating_sub(self.awaited.len());
+                return false;
+            };
+            if self.begun {
+                return true;
+            }
+            self.from += at + self.awaited.len();
+            self.awaited = vec![b'"'];
+            self.begun = true;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn an_attribute_is_found_however_the_page_arrives() {
+        let page = br#"<a data-x="1" data-xy="{&quot;}" data-x="2">"#;
+        let ends = |name: &str, step: usize| {
+            let mut attribute = Attribute::new(name);
+            (1..=page.len())
+                .filter(|end| end % step == 0 || *end == page.len())
+                .find(|end| attribute.ended(&page[..*end]))
+        };
+        assert_eq!(ends("data-x", 1), Some(13));
+        assert_eq!(ends("data-xy", 1), Some(32));
+        assert_eq!(ends("data-xy", 5), Some(35));
+        assert_eq!(ends("data-xy", 1000), Some(page.len()));
+        assert_eq!(ends("data-z", 1), None);
+    }
+
+    /// Sends the first part of a page at once and the rest when `rest` allows.
+    async fn slow_page(first: &'static str, rest: Arc<Semaphore>) -> (String, Arc<AtomicUsize>) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let connections = Arc::new(AtomicUsize::new(0));
+        let count = connections.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                count.fetch_add(1, Ordering::SeqCst);
+                let rest = rest.clone();
+                tokio::spawn(async move {
+                    let mut buffer = [0; 4096];
+                    while socket.read(&mut buffer).await.is_ok_and(|n| n > 0) {
+                        let length = first.len() + 4;
+                        let page =
+                            format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n{first}");
+                        socket.write_all(page.as_bytes()).await.unwrap();
+                        rest.acquire().await.unwrap().forget();
+                        socket.write_all(b"rest").await.unwrap();
+                    }
+                });
+            }
+        });
+        (url, connections)
+    }
+
+    #[tokio::test]
+    async fn a_page_is_used_as_soon_as_it_says_enough() {
+        let page = r#"<a data-x="1" data-y="2">"#;
+        let rest = Arc::new(Semaphore::new(0));
+        let (url, connections) = slow_page(page, rest.clone()).await;
+        let http = Http::new(Duration::from_secs(5), 4, 8192, true).unwrap();
+        let ask = |names| http.text_with(ProviderId::Direct, http.get(url.as_str()), names);
+        assert_eq!(ask(&["data-y", "data-x"]).await.unwrap(), page);
+        rest.add_permits(1000);
+        let whole = ask(&["data-x", "data-z"]).await.unwrap();
+        assert_eq!(whole, format!("{page}rest"));
+        // What is left of a page is read all the same, which keeps its
+        // connection for the next one.
+        let before = connections.load(Ordering::SeqCst);
+        for _ in 0..50 {
+            assert_eq!(ask(&["data-x"]).await.unwrap()[..page.len()], *page);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(connections.load(Ordering::SeqCst) - before < 25);
+    }
+
+    #[tokio::test]
+    async fn the_rest_of_a_page_counts_as_a_request() {
+        let page = r#"<a data-x="1">"#;
+        let rest = Arc::new(Semaphore::new(0));
+        let (url, _) = slow_page(page, rest.clone()).await;
+        let http = Http::new(Duration::from_secs(5), 1, 8192, true).unwrap();
+        let ask = || http.text_with(ProviderId::Direct, http.get(url.as_str()), &["data-x"]);
+        assert_eq!(ask().await.unwrap(), page);
+        // The first is still being read, and there is one place.
+        let wait = Duration::from_millis(200);
+        assert!(tokio::time::timeout(wait, ask()).await.is_err());
+        rest.add_permits(1);
+        assert_eq!(ask().await.unwrap(), page);
+    }
+
     #[test]
     fn both_providers_prefer_post_quantum_key_exchange() {
         for graviola in [true, false] {
