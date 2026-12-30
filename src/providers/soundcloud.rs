@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
+use futures_util::{StreamExt, TryStreamExt, stream};
 use serde_json::{Value, json};
 use url::Url;
 
@@ -28,6 +29,8 @@ const HOME: &str = "https://soundcloud.com";
 const CLIENT_ID_TTL: u64 = 30 * 24 * 3600;
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0 Safari/537.36";
 const BULK: usize = 50;
+/// Requests for the tracks of one set at once.
+const BULKS_AT_ONCE: usize = 4;
 /// First path segments that are site pages rather than user names.
 const RESERVED: &[&str] = &[
     "charts",
@@ -204,11 +207,15 @@ impl SoundCloud {
             .filter_map(|t| t["id"].as_u64().map(|id| id.to_string()))
             .collect();
         let mut full = std::collections::HashMap::new();
-        for chunk in stubs.chunks(BULK) {
-            let ids = chunk.join(",");
-            let value = self
-                .api(&format!("{}/tracks", self.api), &[("ids", &ids)])
-                .await?;
+        let url = format!("{}/tracks", self.api);
+        let bulks: Vec<String> = stubs.chunks(BULK).map(|chunk| chunk.join(",")).collect();
+        let mut replies = stream::iter(bulks)
+            .map(|ids| {
+                let url = &url;
+                async move { self.api(url, &[("ids", &ids)]).await }
+            })
+            .buffer_unordered(BULKS_AT_ONCE);
+        while let Some(value) = replies.try_next().await? {
             for item in value.as_array().into_iter().flatten() {
                 if let Some(id) = item["id"].as_u64() {
                     full.insert(id, item.clone());
@@ -781,6 +788,50 @@ mod tests {
             *asked.lock().unwrap(),
             ["/", "/generate_204", "/resolve", "/", "/resolve"]
         );
+    }
+
+    /// Answers a request for tracks only once another one is there, the later
+    /// tracks first.
+    #[tokio::test]
+    async fn the_tracks_of_a_long_set_are_asked_for_at_once() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (mut provider, _) = stand_in(Some("id"), false);
+        provider.api = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            loop {
+                let mut both = [(); 2].map(|()| {
+                    let mut socket = listener.accept().unwrap().0;
+                    let mut buffer = [0; 4096];
+                    let read = socket.read(&mut buffer).unwrap();
+                    let request = String::from_utf8_lossy(&buffer[..read]).to_string();
+                    let ids = request.split_once("ids=").unwrap().1;
+                    let ids = ids.split(['&', ' ']).next().unwrap();
+                    let ids: Vec<u64> = ids.split("%2C").map(|id| id.parse().unwrap()).collect();
+                    (ids, socket)
+                });
+                both.sort_by_key(|(ids, _)| std::cmp::Reverse(ids[0]));
+                for (ids, socket) in &mut both {
+                    let tracks: Vec<_> = ids
+                        .iter()
+                        .map(|id| json!({"id": id, "title": id.to_string()}))
+                        .collect();
+                    let body = json!(tracks).to_string();
+                    let length = body.len();
+                    let _ = write!(
+                        socket,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"
+                    );
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        });
+        let stubs: Vec<_> = (1..=2 * BULK).map(|id| json!({"id": id})).collect();
+        let asked = tokio::time::timeout(Duration::from_secs(4), provider.hydrate(&stubs));
+        let tracks = asked.await.expect("one after the other").unwrap();
+        let titles: Vec<_> = tracks.iter().map(|t| t.title.clone()).collect();
+        let order: Vec<_> = (1..=2 * BULK).map(|id| id.to_string()).collect();
+        assert_eq!(titles, order);
     }
 
     #[test]
