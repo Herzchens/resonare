@@ -1272,3 +1272,63 @@ async fn a_part_plays_itself_when_the_song_takes_too_long() {
     assert_eq!(found.track.id, "clip");
     assert!(start.elapsed() < Duration::from_secs(10));
 }
+
+/// Takes every link and finds a web page, as the provider of direct links does.
+struct Page;
+
+#[async_trait]
+impl Provider for Page {
+    fn id(&self) -> ProviderId {
+        ProviderId::Direct
+    }
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::default()
+    }
+    fn parse_url(&self, url: &Url) -> Option<Link> {
+        Some(Link::new(EntityKind::Track, url.as_str()))
+    }
+    async fn search(&self, _: &SearchRequest) -> Result<Vec<SearchHit>> {
+        Ok(Vec::new())
+    }
+    async fn track(&self, _: &str) -> Result<TrackInfo> {
+        Err(Error::NotPlayable {
+            provider: ProviderId::Direct,
+            found: "the link is a web page, not audio".into(),
+        })
+    }
+    async fn resolve_audio(&self, _: &TrackInfo) -> Result<MediaSource> {
+        Err(Error::Timeout)
+    }
+    async fn health(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(feature = "spotify")]
+#[tokio::test]
+async fn a_link_of_a_provider_that_is_off_says_so() {
+    let link = "https://open.spotify.com/track/0DiWol3AO6WpXZgp0goxAV";
+    let options = ResolveOptions::default();
+    for others in [vec![Arc::new(Page) as Arc<dyn Provider>], Vec::new()] {
+        let error = resolver(others).resolve(link, &options).await.unwrap_err();
+        assert!(matches!(error, Error::Disabled(Spotify)), "{error}");
+    }
+}
+
+#[cfg(feature = "direct")]
+#[tokio::test]
+async fn a_file_says_that_direct_links_are_off() {
+    let r = resolver(Vec::new());
+    let options = ResolveOptions::default();
+    let error = r.resolve("https://example.com/song.mp3", &options).await;
+    let off = matches!(error, Err(Error::Disabled(ProviderId::Direct)));
+    assert!(off, "{error:?}");
+}
+
+#[tokio::test]
+async fn a_web_page_nobody_knows_is_still_called_one() {
+    let r = resolver(vec![Arc::new(Page)]);
+    let options = ResolveOptions::default();
+    let error = r.resolve("https://example.com/", &options).await;
+    assert!(matches!(error, Err(Error::NotPlayable { .. })), "{error:?}");
+}

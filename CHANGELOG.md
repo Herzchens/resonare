@@ -32,3 +32,4 @@ First release. For those who used the crate from Git:
 - A search asks its second three providers as soon as the first answer does not fit, and waits for the rest at most 250 ms once a song that can be played fits. It took twice as long for a song the first three do not know, and 800 ms longer when one of them hung.
 - A link to Bandcamp is answered as soon as the page has said what is needed, about 130 ms before the rest of it has arrived.
 - The songs of a SoundCloud set are still asked for 50 at a time, but up to four such requests are now under way at once.
+- A link of a provider that is not configured, such as one to Spotify, fails with `Error::Disabled` and its name. It used to be read as a direct link and called a web page.

@@ -626,6 +626,40 @@ impl Resonare {
     }
 
     async fn resolve_link(&self, input: &str) -> Result<Resolution> {
+        match self.follow_link(input).await {
+            Err(error @ (Error::NotPlayable { .. } | Error::Unsupported(_))) => {
+                Err(self.turned_off(input).map_or(error, Error::Disabled))
+            }
+            other => other,
+        }
+    }
+
+    /// The provider that would have known this link, if it is one that is not
+    /// configured and no other knows it. Any file plays from a direct link, so
+    /// this is only asked once that has failed.
+    fn turned_off(&self, input: &str) -> Option<ProviderId> {
+        let url = Url::parse(input).ok()?;
+        let known = |provider: &Arc<dyn Provider>| provider.parse_url(&url).is_some();
+        let on = &self.inner.providers;
+        let direct = ProviderId::Direct;
+        if on
+            .iter()
+            .any(|provider| provider.id() != direct && known(provider))
+        {
+            return None;
+        }
+        let ctx = ProviderContext {
+            http: self.inner.http.clone(),
+            config: self.inner.config.clone(),
+        };
+        let off = |id: &ProviderId| on.iter().all(|provider| provider.id() != *id);
+        // Direct links come last here: they are what no other provider knows.
+        let others = ProviderId::ALL.iter().filter(|&&id| id != direct);
+        let mut off = others.chain([&direct]).copied().filter(off);
+        off.find(|&id| providers::build(id, &ctx).is_ok_and(|provider| known(&provider)))
+    }
+
+    async fn follow_link(&self, input: &str) -> Result<Resolution> {
         let (provider, link) = self.identify(input).await?;
         let id = provider.id();
         if !provider.capabilities().audio {
