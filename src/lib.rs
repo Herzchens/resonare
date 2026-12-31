@@ -47,7 +47,7 @@ pub use types::*;
 pub use async_trait::async_trait;
 pub use url::Url;
 
-// Keeps the example in the README compiling.
-#[cfg(doctest)]
+// Keeps the examples in the README compiling. They need the default features.
+#[cfg(all(doctest, feature = "lyrics"))]
 #[doc = include_str!("../README.md")]
 struct Readme;
