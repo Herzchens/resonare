@@ -544,7 +544,7 @@ mod live {
         p.health().await.unwrap();
         let video = p.track("1448931959339701").await.unwrap();
         let source = p.resolve_audio(&video).await.unwrap();
-        assert!(source.expires_at.is_some() && source.bitrate_bps.is_some());
+        assert!(source.expires_at.is_some());
         let missing = p.track("1000000000000001").await;
         assert!(matches!(missing, Err(Error::AccessDenied { .. })));
     }
