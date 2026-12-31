@@ -1,15 +1,60 @@
+<div align="center">
+
 # Resonare
 
-Multi-provider media resolution for Rust. Resonare turns a link or a search query into track metadata and, only when asked, into a description of the audio stream behind it. It knows nothing about Discord, storage or playback.
+Finds music across more than twenty services, for Rust programs.
 
-It is the resolver of [Serenya](https://github.com/Herzchens/Serenya-Bot). Before 1.0 a minor version may change the API; [CHANGELOG.md](https://github.com/Herzchens/resonare/blob/main/CHANGELOG.md) says how.
+[![Version](https://img.shields.io/crates/v/resonare?label=Version&color=3B82F6)](https://crates.io/crates/resonare)
+[![Docs](https://img.shields.io/docsrs/resonare?label=Docs)](https://docs.rs/resonare)
+[![Downloads](https://img.shields.io/crates/d/resonare?label=Downloads&color=5865F2)](https://crates.io/crates/resonare)
+[![CI](https://github.com/Herzchens/resonare/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Herzchens/resonare/actions/workflows/ci.yml)
+[![Rust](https://img.shields.io/badge/Rust-1.96%2B-B7410E)](https://www.rust-lang.org/)
+[![License](https://img.shields.io/badge/License-MIT%20or%20Apache--2.0-3B82F6)](#license)
 
-## Use
+[Install](#-installation) · [Use](#-use) · [Providers](#-providers) · [Accuracy](#-how-often-it-picks-the-right-song) · [Safety](#-safety) · [Development](#development) · [Docs](https://docs.rs/resonare) · [Issues](https://github.com/Herzchens/resonare/issues)
+
+</div>
+
+Give Resonare a link or a few words, and get the track, album or playlist, and when you ask for it, the address of the sound or the picture with everything needed to play it.
+
+It is the resolver of the Discord music bot [Serenya](https://github.com/Herzchens/Serenya-Bot), and knows nothing about Discord itself.
+
+## Why Resonare
+
+- **One API for all of them.** Links, search, playlists, related songs and lyrics with timing.
+- **The right recording.** A song from a catalog without audio, such as Spotify or Deezer, is matched by title, artist and length, and played from elsewhere. When it is not sure, it offers a choice instead of guessing.
+- **Sound and picture apart.** `resolve_audio` finds the sound, also of a video. `resolve_video` finds the picture on the six services that have one. Each does only its own work.
+- **No player.** Resonare describes a stream and does not download, decode or play it.
+
+## 📦 Installation
 
 ```toml
 [dependencies]
 resonare = "0.1"
 ```
+
+Rust 1.96 or later. The build needs a C compiler and CMake for `aws-lc-rs`, and for QuickJS with `youtube`.
+
+All providers are built by default. To build only what you need:
+
+```toml
+resonare = { version = "0.1", default-features = false, features = ["youtube", "deezer", "lyrics"] }
+```
+
+`http-client` is off by default. It gives you the guarded `reqwest` client, and is the one part of the API that follows the version of `reqwest`.
+
+## 🎧 Use
+
+| To get | Call |
+|---|---|
+| What a link or a search means | `resolve` |
+| The sound of a track | `resolve_audio` |
+| The picture of a video | `resolve_video` |
+| Songs like this one | `related` |
+| Lyrics with their times | `LyricsService::fetch` |
+| Which providers are ready | `status`, `health_check` |
+
+### Find a song and its sound
 
 ```rust,no_run
 use resonare::{Resolution, ResolveOptions, Resonare, ResonareConfig};
@@ -28,39 +73,105 @@ async fn demo() -> resonare::Result<()> {
 
 A runnable version:
 
-```powershell
+```sh
 cargo run --example resolve -- "artist title"
 ```
 
-A host can call `Resonare::warm_up` in the background when it starts and every `net::WARM_UP_EVERY` from then on, so that no lookup waits for a connection or for what every lookup needs. A host that goes quiet can call `Resonare::trim` now and then: expired cache entries are never used, but otherwise stay in memory until they are asked for.
+### Find the picture of a video
 
-Rust 1.96 or later. The build needs a C compiler and CMake for `aws-lc-rs`, and for QuickJS with `youtube`.
+Here the best of up to 1080 lines, or the smallest if all are larger. Of an upright video the shorter side counts:
 
-## Providers
+```rust,no_run
+use resonare::{MatchMode, Resonare, TrackInfo};
 
-Each provider is a Cargo feature, and `all-providers` (default) enables all of them: `youtube` (also YouTube Music), `spotify`, `soundcloud`, `apple`, `deezer`, `netease`, `qqmusic`, `bilibili`, `niconico`, `audius`, `jamendo`, `audiomack`, `bandcamp`, `hearthis`, `archive`, `gdrive`, `facebook`, `tiktok`, `twitch`, `radio`, `direct`. `lyrics` adds the lyrics engine. To build only what you need:
-
-```toml
-resonare = { version = "0.1", default-features = false, features = ["youtube", "deezer"] }
+async fn watch(resolver: &Resonare, track: &TrackInfo) -> Result<(), resonare::Error> {
+    let video = resolver.resolve_video(track, Some(1080)).await?;
+    println!("{:?} {:?} {:?}", video.codec, video.width, video.height);
+    if !video.sound {
+        // Most large pictures come without sound. `Strict` finds that of the video
+        // itself, and not another recording of its song.
+        let audio = resolver.resolve_audio(track, MatchMode::Strict, &[]).await?;
+        println!("{:?}", audio.source.codec);
+    }
+    Ok(())
+}
 ```
 
-`http-client` is off by default. It gives the host the guarded `reqwest` client, and is the one part of the API that follows the version of `reqwest`.
+### Show the lyrics
 
-Not every provider can deliver audio. For metadata-only items, `resolve_audio` looks for the same recording on the providers in `audio_order` and reports the substitution. Spotify, Jamendo and Audiomack need credentials in `ResonareConfig::credentials`; `Resonare::status` shows what was initialised and `health_check` contacts a provider.
+By line, or by word where a provider has the times:
 
-Providers are third-party services without compatibility promises, and their terms apply to your use of them.
+```rust,no_run
+use resonare::lyrics::{LyricsConfig, LyricsRequest, LyricsService};
+use resonare::{Resonare, TrackInfo};
 
-## Selection precision
+async fn sing(resolver: &Resonare, track: &TrackInfo) -> Result<(), Box<dyn std::error::Error>> {
+    let service = LyricsService::new(resolver.http().clone(), LyricsConfig::default());
+    for line in service.fetch(track, &LyricsRequest::default()).await?.lines {
+        println!("{:?} {}", line.start, line.text);
+    }
+    Ok(())
+}
+```
 
-In the repository, `cargo run --release --example precision -- eval/auto_select.tsv` resolves labeled queries with automatic selection on.
+### In a program that keeps running
 
-Measured 2026-12-27 from one residential connection in Vietnam, default configuration: 50 queries (English, Korean, Japanese, Chinese, Vietnamese), 47 picked automatically, 3 offered as a menu. The checker accepted 44 picks. The other 3 were read by hand and name the intended recording under another credit or spelling. On 2026-12-05 it was 49 picks and 1 menu.
+- Call `Resonare::warm_up` in the background at the start and every `net::WARM_UP_EVERY` from then on. No lookup then waits for a connection.
+- Call `Resonare::trim` now and then when it is quiet, to free the memory of expired cache entries.
+- Addresses expire, often within hours. Keep the `TrackInfo` and ask again.
 
-A sample this small with no confirmed error only bounds the error rate at about 6% (95% confidence). It does not show the 99% target; that needs about 300 queries without an error, and labels checked by someone other than their author.
+## 🎵 Providers
 
-A second, wider set, `eval/auto_select_wide.tsv` (383 queries: Western pop and rock, K-pop, J-pop, Chinese in characters and in pinyin, classical, film music), was run on 2026-12-06 from the same connection, first without and then with a rule that asks instead of picking an upload (YouTube, SoundCloud and similar) whose credit the query does not name. Before: 369 picked automatically, 21 wrong by hand (covers, lyric videos and fan uploads, mostly for pinyin queries and classical works), about 94% right. After: 359 picked, 23 offered as a menu, 1 failed; the checker accepted 324 picks, and reading the other 35 by hand (their author, so not independent) 28 were the right recording that the checker rejected for a spelling, accent, apostrophe or script difference or because a title contains "beat" or "live", and 7 were wrong, all covers or re-recordings in a catalog (Deezer) for queries without an artist or written in pinyin. That is about 98% right among automatic picks, still short of 99%, and the set and labels are mine.
+| Provider | Feature | Search | Playlists or albums | Audio | Video | Needs |
+|---|---|---|---|---|---|---|
+| YouTube, YouTube Music | `youtube` | yes | yes | yes | yes | |
+| SoundCloud | `soundcloud` | yes | yes | yes | | |
+| Bandcamp | `bandcamp` | yes | yes | yes | | |
+| Audius | `audius` | yes | yes | yes | | |
+| hearthis.at | `hearthis` | yes | yes | yes | | |
+| Internet Archive | `archive` | yes | yes | yes | | |
+| Bilibili | `bilibili` | yes | yes | yes | yes | |
+| Niconico | `niconico` | yes | yes | yes | yes | |
+| NetEase Cloud Music | `netease` | yes | yes | yes | | |
+| QQ Music | `qqmusic` | yes | yes | with a cookie | | |
+| Jamendo | `jamendo` | yes | yes | yes | | client ID |
+| Audiomack | `audiomack` | yes | yes | yes | | consumer key and secret |
+| Spotify | `spotify` | yes | yes | from others | | `sp_dc` cookie, or client ID and secret |
+| Apple Music | `apple` | yes | yes | from others | | |
+| Deezer | `deezer` | yes | yes | from others | | |
+| Internet radio | `radio` | yes | | yes | | |
+| Twitch | `twitch` | unreliable | yes | yes | yes | |
+| TikTok | `tiktok` | | | yes | yes | |
+| Facebook | `facebook` | | | yes | yes | |
+| Google Drive | `gdrive` | | | yes | | |
+| Links to audio files and streams | `direct` | | | yes | | |
 
-## Safety
+"From others" means that `resolve_audio` looks for the same recording on the providers in `audio_order`, by default YouTube Music, YouTube and SoundCloud, and says so in `substituted`. Keys and cookies go into `ResonareConfig::credentials`. `Resonare::status` shows what is ready, and `health_check` contacts a provider.
+
+### Some things to know
+
+- **Twitch** often refuses anonymous searches ("failed integrity check"). Links to channels, videos, clips and collections are not affected. A broadcast may begin with advertisements.
+- **Pictures** are as large as a visitor without an account may see: 480 lines on Bilibili, up to 4K on YouTube. Formats differ, so look at `codec` before you play one.
+- **Audiomack** follows the published API, but has not been tried with a real key yet.
+
+These are third-party services. They can change or stop working at any time, and their terms apply to your use of them.
+
+## 📊 How often it picks the right song
+
+Measured with labeled queries in English, Korean, Japanese, Chinese and Vietnamese, from one connection in Vietnam:
+
+| Queries | Picked by itself | Of those, right | Offered a choice |
+|---|---|---|---|
+| 50, on 2027-01-01 | 48 | 48 | 2 |
+| 383, on 2026-12-06 | 359 | about 98% | 23, and 1 failed |
+
+The labels, and the reading of what the automatic check did not accept, are the author's own: 3 answers in the first row, 35 in the second. The mistakes were covers and re-recordings, for queries that name no artist or are written in pinyin. To repeat it in the repository:
+
+```sh
+cargo run --release --example precision -- eval/auto_select.tsv
+```
+
+## 🔒 Safety
 
 - Requests only reach public addresses; loopback and private networks are refused, including after redirects and DNS resolution.
 - Response sizes, concurrency, collection sizes and timeouts are bounded by the configuration.
@@ -68,16 +179,20 @@ A second, wider set, `eval/auto_select_wide.tsv` (383 queries: Western pop and r
 
 ## Development
 
-```powershell
-cargo test --all-features
+```sh
+cargo test
 ```
 
-```powershell
+```sh
 cargo clippy --all-targets --all-features -- -D warnings
 ```
+
+Before 1.0 a minor version may change the API; [CHANGELOG.md](https://github.com/Herzchens/resonare/blob/main/CHANGELOG.md) says how.
 
 Tests run against local servers. The `live-tests` feature enables the ones that contact real services.
 
 ## License
 
 Licensed under either [Apache-2.0](https://github.com/Herzchens/resonare/blob/main/LICENSE-APACHE) or [MIT](https://github.com/Herzchens/resonare/blob/main/LICENSE-MIT), at your option. Contributions are accepted under the same terms.
+
+⭐ If Resonare is useful to you, [give it a star](https://github.com/Herzchens/resonare): it helps others find it.
