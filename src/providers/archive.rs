@@ -399,6 +399,7 @@ impl Provider for InternetArchive {
             search_playlists: false,
             collections: true,
             audio: true,
+            video: false,
             related: false,
             requires_auth: false,
         }

@@ -1,5 +1,6 @@
-//! Audio resolution: client rotation, format selection and delivery proof.
+//! Stream resolution: client rotation, format selection and delivery proof.
 
+use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,11 +11,12 @@ use tokio::time::Instant;
 use url::Url;
 
 use super::client::{ANDROID_VR, Profile, TV, VISIONOS};
-use super::player::{self, AudioFormat, Playability};
+use super::player::{self, Format, Playability};
 use super::session::Shared;
 use super::solver::Challenge;
 use crate::error::{Error, Result};
-use crate::types::{Codec, Container, Delivery, MediaSource, ProviderId, Rendition};
+use crate::providers::picture;
+use crate::types::{Codec, Container, Delivery, MediaSource, ProviderId, Rendition, VideoSource};
 
 /// Tried in order. VISIONOS needs no JavaScript; TV covers what it refuses.
 const CLIENTS: [&Profile; 3] = [&VISIONOS, &TV, &ANDROID_VR];
@@ -86,6 +88,30 @@ pub(super) async fn resolve(
     provider: ProviderId,
     id: &str,
 ) -> Result<MediaSource> {
+    let audio = |profile, visitor| attempt(shared, provider, profile, id, visitor);
+    rotate(shared, provider, id, audio).await
+}
+
+/// The best picture of at most `max_height` lines, or else the smallest.
+pub(super) async fn resolve_video(
+    shared: &Shared,
+    provider: ProviderId,
+    id: &str,
+    max_height: Option<u32>,
+) -> Result<VideoSource> {
+    let video =
+        |profile, visitor| attempt_video(shared, provider, profile, id, visitor, max_height);
+    rotate(shared, provider, id, video).await
+}
+
+/// Attempts it as one client after another.
+async fn rotate<T: fmt::Debug, A: Future<Output = Result<T, Failure>>>(
+    shared: &Shared,
+    provider: ProviderId,
+    id: &str,
+    attempt: impl Fn(&'static Profile, Option<String>) -> A,
+) -> Result<T> {
+    let attempt = &attempt;
     let mut failures = Failures::default();
     let mut challenged = false;
     for profile in CLIENTS {
@@ -103,7 +129,7 @@ pub(super) async fn resolve(
             || shared.visitor(provider),
             |used| async move { shared.replace_visitor(&used).await },
             |visitor| async move {
-                let result = attempt(shared, provider, profile, id, visitor.clone()).await;
+                let result = attempt(profile, visitor.clone()).await;
                 if let (Ok(_), Some(visitor)) = (&result, visitor) {
                     shared.note_delivery(&visitor);
                 }
@@ -113,12 +139,7 @@ pub(super) async fn resolve(
         .await;
         match result {
             Ok(source) => {
-                tracing::debug!(
-                    client = profile.name,
-                    video = id,
-                    host = %source.host(),
-                    "resolved audio"
-                );
+                tracing::debug!(client = profile.name, video = id, ?source, "resolved");
                 return Ok(source);
             }
             Err(Failure::Refused(Playability::BotCheck)) => {
@@ -206,30 +227,11 @@ async fn attempt(
     let (response, answered) = match kept {
         Some(kept) => kept,
         None => {
-            let sts = match profile.needs_player {
-                true => Some(shared.player_ahead(provider).await?.sts),
-                false => None,
-            };
-            let response = shared
-                .call(
-                    provider,
-                    profile,
-                    "player",
-                    player::request(id, sts),
-                    visitor.as_deref(),
-                    true,
-                )
-                .await?;
+            let response = ask(shared, provider, profile, id, visitor).await?;
             (Arc::new(response), Instant::now())
         }
     };
-    if !player::is_for(&response, id) {
-        return Err(Failure::Delivery("a different video was returned".into()));
-    }
-    let playability = Playability::of(&response);
-    if playability != Playability::Ok {
-        return Err(Failure::Refused(playability));
-    }
+    playable(&response, id)?;
     let formats = player::audio_formats(&response);
     if player::is_live(&response) || formats.is_empty() {
         return live(shared, provider, profile, &response).await;
@@ -240,19 +242,7 @@ async fn attempt(
     let alternative = formats.iter().find(|f| f.codec != formats[0].codec);
     let mut last = Failure::Delivery("no stream address".into());
     for format in formats.first().into_iter().chain(alternative) {
-        let mut result = progressive(shared, provider, profile, format, ready_at).await;
-        if let Err(Failure::Withheld(_)) = &result {
-            // Perhaps for a wrong answer to its challenge.
-            let (url, cipher) = (format.url.as_deref(), format.cipher.as_deref());
-            match shared.was_mistaken(provider, url, cipher).await {
-                Ok(true) => {
-                    result = progressive(shared, provider, profile, format, ready_at).await;
-                }
-                Ok(false) => {}
-                Err(error) => tracing::debug!(%error, "the player could not be checked"),
-            }
-        }
-        match result {
+        match proven(shared, provider, profile, format, ready_at).await {
             Ok(mut source) => {
                 source.lighter = lighter(shared, provider, format, &formats).await;
                 return Ok(source);
@@ -263,11 +253,76 @@ async fn attempt(
     Err(last)
 }
 
+async fn ask(
+    shared: &Shared,
+    provider: ProviderId,
+    profile: &Profile,
+    id: &str,
+    visitor: Option<String>,
+) -> Result<Value, Failure> {
+    let sts = match profile.needs_player {
+        true => Some(shared.player_ahead(provider).await?.sts),
+        false => None,
+    };
+    let body = player::request(id, sts);
+    let visitor = visitor.as_deref();
+    let response = shared.call(provider, profile, "player", body, visitor, true);
+    Ok(response.await?)
+}
+
+fn playable(response: &Value, id: &str) -> Result<(), Failure> {
+    if !player::is_for(response, id) {
+        return Err(Failure::Delivery("a different video was returned".into()));
+    }
+    match Playability::of(response) {
+        Playability::Ok => Ok(()),
+        playability => Err(Failure::Refused(playability)),
+    }
+}
+
+/// Like [`attempt`], but leaves a kept reply to it: whoever wants the picture
+/// may want the sound next.
+async fn attempt_video(
+    shared: &Shared,
+    provider: ProviderId,
+    profile: &Profile,
+    id: &str,
+    visitor: Option<String>,
+    max_height: Option<u32>,
+) -> Result<VideoSource, Failure> {
+    let response = ask(shared, provider, profile, id, visitor).await?;
+    let ready_at = Instant::now() + player::ad_delay(&response);
+    playable(&response, id)?;
+    let formats = player::video_formats(provider, &response);
+    if player::is_live(&response) || formats.is_empty() {
+        let (address, playlist) = master(shared, provider, profile, &response).await?;
+        let mut media = MediaSource::progressive(provider, String::from(address));
+        media.delivery = Delivery::Hls;
+        media.headers = vec![("User-Agent".into(), profile.user_agent.into())];
+        media.expires_at = player::expiry(&media.url);
+        let all = picture::variants(&playlist, &media);
+        let video = picture::best(all, max_height, |video| video).ok_or_else(no_manifest)?;
+        let address = Url::parse(&video.url).map_err(|_| no_manifest())?;
+        newest_segment(shared, provider, profile, &address).await?;
+        return Ok(video);
+    }
+    let (format, picture) = picture::best(formats, max_height, |(_, video)| video)
+        .ok_or_else(|| Failure::Delivery("no video formats".into()))?;
+    let media = proven(shared, provider, profile, &format, ready_at).await?;
+    Ok(VideoSource {
+        url: media.url,
+        headers: media.headers,
+        expires_at: media.expires_at,
+        content_length: media.content_length,
+        ..picture
+    })
+}
+
 /// The formats that differ from `chosen` only in being smaller.
 fn smaller<'a>(
-    chosen: &'a AudioFormat,
-    formats: &'a [AudioFormat],
-) -> impl Iterator<Item = (&'a AudioFormat, u32)> {
+    chosen: &'a Format,
+    formats: &'a [Format],
+) -> impl Iterator<Item = (&'a Format, u32)> {
     formats.iter().filter_map(move |f| {
         let bitrate = f.bitrate?;
         let same = (f.codec, f.container, f.original, f.drc)
@@ -281,8 +336,8 @@ fn smaller<'a>(
 async fn lighter(
     shared: &Shared,
     provider: ProviderId,
-    chosen: &AudioFormat,
-    formats: &[AudioFormat],
+    chosen: &Format,
+    formats: &[Format],
 ) -> Vec<Rendition> {
     let mut found = Vec::new();
     for (format, bitrate_bps) in smaller(chosen, formats) {
@@ -313,11 +368,31 @@ fn throttling(url: &str) -> Option<String> {
     Some(value.into_owned())
 }
 
+/// [`progressive`], once more where a challenge had been answered wrongly.
+async fn proven(
+    shared: &Shared,
+    provider: ProviderId,
+    profile: &Profile,
+    format: &Format,
+    ready_at: Instant,
+) -> Result<MediaSource, Failure> {
+    let result = progressive(shared, provider, profile, format, ready_at).await;
+    if let Err(Failure::Withheld(_)) = &result {
+        let (url, cipher) = (format.url.as_deref(), format.cipher.as_deref());
+        match shared.was_mistaken(provider, url, cipher).await {
+            Ok(true) => return progressive(shared, provider, profile, format, ready_at).await,
+            Ok(false) => {}
+            Err(error) => tracing::debug!(%error, "the player could not be checked"),
+        }
+    }
+    result
+}
+
 async fn progressive(
     shared: &Shared,
     provider: ProviderId,
     profile: &Profile,
-    format: &AudioFormat,
+    format: &Format,
     ready_at: Instant,
 ) -> Result<MediaSource, Failure> {
     let url = shared
@@ -438,18 +513,21 @@ async fn fetch_playlist(
         .await
 }
 
-/// Live streams are delivered as HLS.
-async fn live(
+fn no_manifest() -> Failure {
+    Failure::Delivery("no formats or HLS manifest".into())
+}
+
+/// The playlist of all renditions, and where it is.
+async fn master(
     shared: &Shared,
     provider: ProviderId,
     profile: &Profile,
     response: &Value,
-) -> Result<MediaSource, Failure> {
-    let missing = || Failure::Delivery("no audio formats or HLS manifest".into());
+) -> Result<(Url, String), Failure> {
     let mut manifest = player::hls_manifest(response)
         .and_then(|m| Url::parse(m).ok())
         .filter(|m| m.scheme() == "https")
-        .ok_or_else(missing)?;
+        .ok_or_else(no_manifest)?;
     if profile.needs_player {
         let n = manifest.path_segments().and_then(|mut segments| {
             segments.find(|s| *s == "n")?;
@@ -469,12 +547,33 @@ async fn live(
             }
         }
     }
-    let master = fetch_playlist(shared, provider, profile, &manifest).await?;
-    let media = player::hls_audio(&master, &manifest).ok_or_else(missing)?;
-    let playlist = fetch_playlist(shared, provider, profile, &media).await?;
-    let segment = player::last_segment(&playlist, &media)
+    let playlist = fetch_playlist(shared, provider, profile, &manifest).await?;
+    Ok((manifest, playlist))
+}
+
+/// Proves that what a media playlist names is delivered.
+async fn newest_segment(
+    shared: &Shared,
+    provider: ProviderId,
+    profile: &Profile,
+    media: &Url,
+) -> Result<Probe, Failure> {
+    let playlist = fetch_playlist(shared, provider, profile, media).await?;
+    let segment = player::last_segment(&playlist, media)
         .ok_or_else(|| Failure::Delivery("empty HLS playlist".into()))?;
-    let probe = probe(shared, provider, profile, &segment, 0, PROBE_BYTES - 1).await?;
+    probe(shared, provider, profile, &segment, 0, PROBE_BYTES - 1).await
+}
+
+/// Live streams are delivered as HLS.
+async fn live(
+    shared: &Shared,
+    provider: ProviderId,
+    profile: &Profile,
+    response: &Value,
+) -> Result<MediaSource, Failure> {
+    let (manifest, master) = master(shared, provider, profile, response).await?;
+    let media = player::hls_audio(&master, &manifest).ok_or_else(no_manifest)?;
+    let probe = newest_segment(shared, provider, profile, &media).await?;
 
     let mut source = MediaSource::progressive(provider, String::from(media));
     source.delivery = Delivery::Hls;
@@ -502,7 +601,7 @@ mod tests {
 
     #[test]
     fn only_smaller_formats_of_the_same_kind_are_lighter() {
-        let format = |itag, codec, bitrate, original| AudioFormat {
+        let format = |itag, codec, bitrate, original| Format {
             itag,
             container: Container::WebM,
             codec,

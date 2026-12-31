@@ -615,6 +615,92 @@ impl fmt::Debug for MediaSource {
     }
 }
 
+/// The compression of a picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum VideoCodec {
+    /// H.264 (AVC), which plays nearly everywhere.
+    H264,
+    /// H.265 (HEVC).
+    H265,
+    /// VP9.
+    Vp9,
+    /// AV1.
+    Av1,
+    /// Not stated by the provider.
+    #[default]
+    Unknown,
+}
+
+/// Everything required to fetch the picture of a video.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct VideoSource {
+    /// Who serves it.
+    pub provider: ProviderId,
+    /// Often signed and short lived; never log or persist it.
+    pub url: String,
+    /// Request headers the delivery host requires (user agent, referer, ...).
+    pub headers: Vec<(String, String)>,
+    /// When `url` stops working, when stated.
+    pub expires_at: Option<SystemTime>,
+    /// How it is sent.
+    pub delivery: Delivery,
+    /// The file format.
+    pub container: Container,
+    /// The compression.
+    pub codec: VideoCodec,
+    /// Pixels from left to right, when stated.
+    pub width: Option<u32>,
+    /// Pixels from top to bottom, when stated.
+    pub height: Option<u32>,
+    /// Bits a second, when stated.
+    pub bitrate_bps: Option<u32>,
+    /// Size in bytes, when stated.
+    pub content_length: Option<u64>,
+    /// Whether the sound comes with it. If not, `resolve_audio` finds it as a
+    /// stream of its own.
+    pub sound: bool,
+}
+
+/// A file or stream that holds the sound as well, of a picture of which nothing
+/// is known.
+impl From<MediaSource> for VideoSource {
+    fn from(media: MediaSource) -> Self {
+        Self {
+            provider: media.provider,
+            url: media.url,
+            headers: media.headers,
+            expires_at: media.expires_at,
+            delivery: media.delivery,
+            container: media.container,
+            codec: VideoCodec::Unknown,
+            width: None,
+            height: None,
+            bitrate_bps: None,
+            content_length: media.content_length,
+            sound: true,
+        }
+    }
+}
+
+impl fmt::Debug for VideoSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VideoSource")
+            .field("provider", &self.provider)
+            .field("delivery", &self.delivery)
+            .field("container", &self.container)
+            .field("codec", &self.codec)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("bitrate_bps", &self.bitrate_bps)
+            .field("sound", &self.sound)
+            .finish_non_exhaustive()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -631,6 +717,7 @@ mod tests {
         let source =
             MediaSource::progressive(ProviderId::YouTube, "https://cdn.example.com/a?sig=SECRET");
         assert!(!format!("{source:?}").contains("SECRET"));
+        assert!(!format!("{:?}", VideoSource::from(source)).contains("SECRET"));
     }
 
     #[test]

@@ -226,6 +226,7 @@ impl Provider for Jamendo {
             search_playlists: ready,
             collections: ready,
             audio: ready,
+            video: false,
             related: false,
             requires_auth: true,
         }

@@ -1184,6 +1184,7 @@ impl Provider for Spotify {
             search_playlists: search,
             collections: true,
             audio: false,
+            video: false,
             related: false,
             requires_auth: true,
         }

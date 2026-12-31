@@ -21,7 +21,7 @@ use crate::metrics::{Lookups, Metrics};
 use crate::net::Http;
 use crate::provider::{Capabilities, Link, Provider, SearchHit, SearchRequest};
 use crate::providers::{self, ProviderContext};
-use crate::types::{Collection, EntityKind, MediaSource, ProviderId, TrackInfo};
+use crate::types::{Collection, EntityKind, MediaSource, ProviderId, TrackInfo, VideoSource};
 
 /// Providers queried together in the first search round.
 const SEARCH_FAN_OUT: usize = 3;
@@ -116,6 +116,8 @@ pub enum Operation {
     Catalog,
     /// Getting streams.
     Audio,
+    /// Getting pictures.
+    Video,
 }
 
 /// Passive health observed from real traffic.
@@ -544,7 +546,7 @@ impl Resonare {
         // The check asks for what is known to exist, so its failure confirms
         // a fault, and its success clears every breaker.
         if result.is_ok() {
-            for operation in [Operation::Catalog, Operation::Audio] {
+            for operation in [Operation::Catalog, Operation::Audio, Operation::Video] {
                 self.observe(id, operation, &result);
             }
         }
@@ -1130,6 +1132,30 @@ impl Resonare {
         }
         let key = ((track.provider, track.id.clone()), mode);
         self.inner.seeking.get_or_try(key, found).await
+    }
+
+    /// The picture of `track`: the best of at most `max_height` lines, or the
+    /// smallest there is. Of an upright video the shorter side counts, as in
+    /// "1080p". Among equals one with sound comes first, then H.264.
+    ///
+    /// It is looked up each time, and only where the track is from: other
+    /// providers are not searched. [`VideoSource::sound`] says whether
+    /// [`resolve_audio`](Self::resolve_audio) is needed as well.
+    pub async fn resolve_video(
+        &self,
+        track: &TrackInfo,
+        max_height: Option<u32>,
+    ) -> Result<VideoSource> {
+        let id = track.provider;
+        let provider = self.provider(id)?;
+        if !provider.capabilities().video {
+            return Err(Error::Unsupported(format!("{id} does not provide video")));
+        }
+        let result = provider.resolve_video(track, max_height).await;
+        self.observe_item(id, Operation::Video, Some(&track.id), &result);
+        let source = result?;
+        self.inner.http.check_url(&source.url)?;
+        Ok(source)
     }
 
     /// Another recording of `track`, which does not play itself because of

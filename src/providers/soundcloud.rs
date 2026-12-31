@@ -474,6 +474,7 @@ impl Provider for SoundCloud {
             search_playlists: true,
             collections: true,
             audio: true,
+            video: false,
             related: true,
             requires_auth: false,
         }

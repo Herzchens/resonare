@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use url::Url;
 
 use crate::error::{Error, Result};
-use crate::types::{Collection, EntityKind, MediaSource, ProviderId, TrackInfo};
+use crate::types::{Collection, EntityKind, MediaSource, ProviderId, TrackInfo, VideoSource};
 
 /// What a provider can do. Everything is off by default.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -22,6 +22,8 @@ pub struct Capabilities {
     pub collections: bool,
     /// `resolve_audio` can return a full-length stream.
     pub audio: bool,
+    /// `resolve_video` can return a picture.
+    pub video: bool,
     /// A provider-native continuation (radio/related) exists.
     pub related: bool,
     /// Some or all features need credentials.
@@ -183,6 +185,19 @@ pub trait Provider: Send + Sync {
     async fn resolve_audio(&self, _track: &TrackInfo) -> Result<MediaSource> {
         Err(Error::Unsupported(format!(
             "{} does not provide audio",
+            self.id()
+        )))
+    }
+
+    /// Resolves the picture of a track previously returned by this provider:
+    /// the best of at most `max_height` lines, or else the smallest.
+    async fn resolve_video(
+        &self,
+        _track: &TrackInfo,
+        _max_height: Option<u32>,
+    ) -> Result<VideoSource> {
+        Err(Error::Unsupported(format!(
+            "{} does not provide video",
             self.id()
         )))
     }

@@ -8,7 +8,8 @@ use url::Url;
 use super::parse::{self, str_at};
 use super::urls;
 use crate::error::Error;
-use crate::types::{Codec, Container, ProviderId, TrackInfo};
+use crate::providers::picture::{self, attribute};
+use crate::types::{Codec, Container, MediaSource, ProviderId, TrackInfo, VideoSource};
 
 /// Longest advertisement delay worth waiting for.
 const MAX_AD_DELAY: Duration = Duration::from_secs(15);
@@ -108,9 +109,9 @@ pub(super) fn track(provider: ProviderId, id: &str, response: &Value) -> Option<
     Some(track)
 }
 
-/// One audio-only format as listed by the player.
+/// One format as listed by the player.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct AudioFormat {
+pub(super) struct Format {
     pub itag: u64,
     pub container: Container,
     pub codec: Codec,
@@ -125,10 +126,11 @@ pub(super) struct AudioFormat {
     pub drc: bool,
 }
 
-impl AudioFormat {
-    fn parse(value: &Value) -> Option<Self> {
+impl Format {
+    /// `kind` is the start of its media type.
+    fn parse(value: &Value, kind: &str) -> Option<Self> {
         let mime = str_at(value, "/mimeType")?;
-        if !mime.starts_with("audio/") {
+        if !mime.starts_with(kind) {
             return None;
         }
         // DRM protected and fragmented live-only renditions cannot be fetched.
@@ -140,8 +142,8 @@ impl AudioFormat {
         }
         let (essence, parameters) = mime.split_once(';').unwrap_or((mime, ""));
         let container = match essence {
-            "audio/webm" => Container::WebM,
-            "audio/mp4" => Container::Mp4,
+            "audio/webm" | "video/webm" => Container::WebM,
+            "audio/mp4" | "video/mp4" => Container::Mp4,
             _ => Container::Unknown,
         };
         let codec = if parameters.contains("opus") {
@@ -203,16 +205,41 @@ impl AudioFormat {
 }
 
 /// Audio-only formats, best first.
-pub(super) fn audio_formats(response: &Value) -> Vec<AudioFormat> {
-    let mut formats: Vec<AudioFormat> = response
+pub(super) fn audio_formats(response: &Value) -> Vec<Format> {
+    let mut formats: Vec<Format> = response
         .pointer("/streamingData/adaptiveFormats")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter_map(AudioFormat::parse)
+        .filter_map(|format| Format::parse(format, "audio/"))
         .collect();
     formats.sort_by_key(|f| std::cmp::Reverse(f.rank()));
     formats
+}
+
+/// Formats with a picture, and what is known of it. Its address is that of the
+/// format.
+pub(super) fn video_formats(provider: ProviderId, response: &Value) -> Vec<(Format, VideoSource)> {
+    let number = |value: &Value, key: &str| value[key].as_u64().and_then(|n| n.try_into().ok());
+    let lists = ["formats", "adaptiveFormats"];
+    let lists = lists.iter().map(|name| &response["streamingData"][*name]);
+    lists
+        .filter_map(Value::as_array)
+        .flatten()
+        // Colours for screens of a wide range look washed out on others.
+        .filter(|value| !str_at(value, "/qualityLabel").is_some_and(|q| q.contains("HDR")))
+        .filter_map(|value| {
+            let format = Format::parse(value, "video/")?;
+            let mut video = VideoSource::from(MediaSource::progressive(provider, String::new()));
+            video.container = format.container;
+            video.codec = picture::codec(str_at(value, "/mimeType")?);
+            video.width = number(value, "width");
+            video.height = number(value, "height");
+            video.bitrate_bps = format.bitrate;
+            video.sound = format.codec != Codec::Unknown;
+            Some((format, video))
+        })
+        .collect()
 }
 
 pub(super) fn hls_manifest(response: &Value) -> Option<&str> {
@@ -285,24 +312,6 @@ fn collect_ad_delay(value: &Value, delay: &mut Duration) {
 /// Picks the audio rendition of an HLS master playlist: the best audio group,
 /// otherwise the smallest muxed variant that carries AAC.
 pub(super) fn hls_audio(master: &str, base: &Url) -> Option<Url> {
-    let attribute = |line: &str, name: &str| -> Option<String> {
-        let mut rest = line.split_once(':')?.1;
-        while !rest.is_empty() {
-            let (key, after) = rest.split_once('=')?;
-            let (value, next) = match after.strip_prefix('"') {
-                Some(quoted) => {
-                    let (value, next) = quoted.split_once('"')?;
-                    (value, next.strip_prefix(',').unwrap_or(next))
-                }
-                None => after.split_once(',').unwrap_or((after, "")),
-            };
-            if key == name {
-                return Some(value.to_owned());
-            }
-            rest = next;
-        }
-        None
-    };
     let rendition = master
         .lines()
         .filter(|line| line.starts_with("#EXT-X-MEDIA:"))
@@ -368,6 +377,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::types::VideoCodec;
 
     fn format(itag: u64, mime: &str, bitrate: u64, extra: Value) -> Value {
         let mut value = json!({
@@ -414,6 +424,34 @@ mod tests {
         assert_eq!((best.codec, best.container), (Codec::Opus, Container::WebM));
         assert_eq!(best.sample_rate, Some(48_000));
         assert_eq!(best.content_length, Some(1000));
+    }
+
+    #[test]
+    fn reads_the_pictures() {
+        let size = |width: u32, height: u32| json!({"width": width, "height": height});
+        let mut hdr = size(3840, 2160);
+        hdr["qualityLabel"] = json!("2160p60 HDR");
+        let response = json!({"streamingData": {
+            "formats": [
+                format(18, "video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"", 500_000, size(640, 360)),
+            ],
+            "adaptiveFormats": [
+                format(337, "video/webm; codecs=\"vp09.02.51.10\"", 9_000_000, hdr),
+                format(248, "video/webm; codecs=\"vp9\"", 2_000_000, size(1920, 1080)),
+                format(251, OPUS, 135_000, json!({})),
+            ],
+        }});
+        let found: Vec<_> = video_formats(ProviderId::YouTube, &response)
+            .into_iter()
+            .map(|(f, v)| (f.itag, v.codec, v.container, v.height, v.sound))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                (18, VideoCodec::H264, Container::Mp4, Some(360), true),
+                (248, VideoCodec::Vp9, Container::WebM, Some(1080), false),
+            ]
+        );
     }
 
     #[test]

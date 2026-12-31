@@ -15,9 +15,10 @@ use crate::cache::Described;
 use crate::error::{Error, Result};
 use crate::net::Http;
 use crate::provider::{Capabilities, Link, Provider, SearchHit, SearchRequest};
-use crate::providers::ProviderContext;
+use crate::providers::{ProviderContext, picture};
 use crate::types::{
     Codec, Collection, Container, Delivery, EntityKind, MediaSource, ProviderId, TrackInfo,
+    VideoSource,
 };
 
 const ID: ProviderId = ProviderId::NicoNico;
@@ -77,8 +78,37 @@ impl NicoNico {
 
     fn describe(&self, watch: &Value) -> Result<TrackInfo> {
         let track = watch_track(watch)?;
-        self.described.keep(&track.id, rights(watch));
+        self.described.keep(&track.id, rights(watch, None));
         Ok(track)
+    }
+
+    async fn access(&self, id: &str, rights: &Rights) -> Result<Access> {
+        let (video, audio) = &rights.outputs;
+        let request = self
+            .http
+            .post(format!("{API}/v1/watch/{id}/access-rights/hls"));
+        let request = Self::frontend(request)
+            .query(&[("actionTrackId", &rights.track_id)])
+            .header("X-Access-Right-Key", &rights.access_key)
+            .json(&json!({"outputs": [[video, audio]]}));
+        let (response, _permit) = self.http.dispatch(ID, request).await?;
+        let cookie = response
+            .headers()
+            .get_all(SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok()?.split(';').next())
+            .find(|c| c.starts_with("domand_bid="))
+            .map(str::to_owned)
+            .ok_or_else(|| Error::parse(ID, "no delivery cookie issued"))?;
+        let body = self.http.read_body(response).await?;
+        let access =
+            data(serde_json::from_slice(&body).map_err(|_| Error::parse(ID, "invalid JSON"))?)?;
+        Ok(Access {
+            url: text(&access["contentUrl"])
+                .ok_or_else(|| Error::parse(ID, "missing content URL"))?,
+            cookie,
+            expires_at: access["expireTime"].as_str().and_then(parse_rfc3339),
+        })
     }
 
     /// Items of a paged listing, following pages until `limit`.
@@ -196,15 +226,41 @@ fn watch_track(data: &Value) -> Result<TrackInfo> {
     Ok(track)
 }
 
+/// Where a video is for as long as its cookie holds.
+struct Access {
+    url: String,
+    cookie: String,
+    expires_at: Option<SystemTime>,
+}
+
+impl Access {
+    /// The playlist at `url`.
+    fn source(self, url: String) -> MediaSource {
+        let mut source = MediaSource::progressive(ID, url);
+        source.delivery = Delivery::Hls;
+        source.container = Container::Mp4;
+        source.expires_at = self.expires_at;
+        source.headers = vec![
+            ("User-Agent".into(), AGENT.into()),
+            (REFERER.as_str().into(), format!("{SITE}/")),
+            ("Cookie".into(), self.cookie),
+        ];
+        source
+    }
+}
+
 /// What is needed to request the HLS rendition.
 #[derive(Clone)]
 struct Rights {
     outputs: (String, String),
+    /// Width, height and bits a second of the first.
+    picture: [Option<u32>; 3],
     access_key: String,
     track_id: String,
 }
 
-fn rights(data: &Value) -> Result<Rights> {
+/// `wanted` is the most lines of the picture, or `None` for the sound alone.
+fn rights(data: &Value, wanted: Option<u32>) -> Result<Rights> {
     let payment = &data["payment"]["video"];
     if ["isPpv", "isAdmission", "isPremium", "isContinuationBenefit"]
         .iter()
@@ -225,8 +281,24 @@ fn rights(data: &Value) -> Result<Rights> {
         .into_iter()
         .max_by_key(|a| a["bitRate"].as_u64())
         .and_then(|a| text(&a["id"]));
-    // A video output is required by the endpoint; request the smallest.
-    let video = best("videos").last().and_then(|v| text(&v["id"]));
+    let videos = best("videos");
+    let size = |video: &Value| {
+        ["width", "height", "bitRate"].map(|key| video[key].as_u64()?.try_into().ok())
+    };
+    let video = match wanted {
+        // The endpoint requires a video output; request the smallest.
+        None => videos.last().copied(),
+        Some(lines) => {
+            let sized = videos.into_iter().map(|video| {
+                let mut picture = VideoSource::from(MediaSource::progressive(ID, ""));
+                [picture.width, picture.height, picture.bitrate_bps] = size(video);
+                (picture, video)
+            });
+            picture::best(sized.collect(), Some(lines), |(picture, _)| picture).map(|v| v.1)
+        }
+    };
+    let picture = video.map(size).unwrap_or_default();
+    let video = video.and_then(|v| text(&v["id"]));
     match (
         audio,
         video,
@@ -235,6 +307,7 @@ fn rights(data: &Value) -> Result<Rights> {
     ) {
         (Some(audio), Some(video), Some(access_key), Some(track_id)) => Ok(Rights {
             outputs: (video, audio),
+            picture,
             access_key,
             track_id,
         }),
@@ -331,6 +404,7 @@ impl Provider for NicoNico {
             search_playlists: false,
             collections: true,
             audio: true,
+            video: true,
             related: true,
             requires_auth: false,
         }
@@ -460,60 +534,39 @@ impl Provider for NicoNico {
     async fn resolve_audio(&self, track: &TrackInfo) -> Result<MediaSource> {
         let rights = match self.described.take(&track.id) {
             Some(rights) => rights,
-            None => rights(&self.watch(&track.id).await?)?,
+            None => rights(&self.watch(&track.id).await?, None)?,
         };
-        let (video, audio) = &rights.outputs;
-        let request = Self::frontend(
-            self.http
-                .post(format!("{API}/v1/watch/{}/access-rights/hls", track.id)),
-        )
-        .query(&[("actionTrackId", &rights.track_id)])
-        .header("X-Access-Right-Key", &rights.access_key)
-        .json(&json!({"outputs": [[video, audio]]}));
-        let (response, _permit) = self.http.dispatch(ID, request).await?;
-        let cookie = response
-            .headers()
-            .get_all(SET_COOKIE)
-            .iter()
-            .filter_map(|v| v.to_str().ok()?.split(';').next())
-            .find(|c| c.starts_with("domand_bid="))
-            .map(str::to_owned)
-            .ok_or_else(|| Error::parse(ID, "no delivery cookie issued"))?;
-        let body = self.http.read_body(response).await?;
-        let access =
-            data(serde_json::from_slice(&body).map_err(|_| Error::parse(ID, "invalid JSON"))?)?;
-        let master_url = access["contentUrl"]
-            .as_str()
-            .ok_or_else(|| Error::parse(ID, "missing content URL"))?;
-        let master = self
-            .http
-            .text(
-                ID,
-                self.http
-                    .get(master_url)
-                    .header(USER_AGENT, AGENT)
-                    .header(COOKIE, &cookie),
-            )
-            .await?;
+        let access = self.access(&track.id, &rights).await?;
+        let master = self.http.get(&access.url).header(USER_AGENT, AGENT);
+        let master = master.header(COOKIE, &access.cookie);
+        let master = self.http.text(ID, master).await?;
+        let audio = &rights.outputs.1;
         let url = audio_rendition(&master, audio)
             .ok_or_else(|| Error::parse(ID, "playlist without audio rendition"))?;
-
-        let mut source = MediaSource::progressive(ID, url);
-        source.delivery = Delivery::Hls;
-        source.container = Container::Mp4;
+        let mut source = access.source(url);
         source.codec = Codec::Aac;
         source.bitrate_bps = audio
             .rsplit('-')
             .next()
             .and_then(|s| s.strip_suffix("kbps")?.parse::<u32>().ok())
             .map(|k| k * 1000);
-        source.expires_at = access["expireTime"].as_str().and_then(parse_rfc3339);
-        source.headers = vec![
-            ("User-Agent".into(), AGENT.into()),
-            (REFERER.as_str().into(), format!("{SITE}/")),
-            ("Cookie".into(), cookie),
-        ];
         Ok(source)
+    }
+
+    async fn resolve_video(
+        &self,
+        track: &TrackInfo,
+        max_height: Option<u32>,
+    ) -> Result<VideoSource> {
+        let watch = self.watch(&track.id).await?;
+        let rights = rights(&watch, Some(max_height.unwrap_or(u32::MAX)))?;
+        let access = self.access(&track.id, &rights).await?;
+        let url = access.url.clone();
+        // It names the one picture and the sound.
+        let mut video = VideoSource::from(access.source(url));
+        video.codec = picture::codec(&rights.outputs.0);
+        [video.width, video.height, video.bitrate_bps] = rights.picture;
+        Ok(video)
     }
 
     async fn related(&self, seed: &TrackInfo, limit: usize) -> Result<Vec<TrackInfo>> {
@@ -592,13 +645,18 @@ mod tests {
             "media": {"domand": {"accessRightKey": "k",
                 "audios": [{"id": "audio-aac-64kbps", "isAvailable": true, "bitRate": 64},
                            {"id": "audio-aac-128kbps", "isAvailable": true, "bitRate": 128}],
-                "videos": [{"id": "v360", "isAvailable": true},
+                "videos": [{"id": "v1080", "isAvailable": false, "width": 1920, "height": 1080},
+                           {"id": "v720", "isAvailable": true, "width": 1280, "height": 720},
+                           {"id": "v360", "isAvailable": true, "width": 640, "height": 360},
                            {"id": "vlow", "isAvailable": true}]}}
         });
-        let found = rights(&data).unwrap();
+        let found = rights(&data, None).unwrap();
         assert_eq!(found.outputs, ("vlow".into(), "audio-aac-128kbps".into()));
+        for (lines, id) in [(u32::MAX, "v720"), (480, "v360")] {
+            assert_eq!(rights(&data, Some(lines)).unwrap().outputs.0, id);
+        }
         assert!(matches!(
-            rights(&json!({"payment": {"video": {"isPremium": true}}})),
+            rights(&json!({"payment": {"video": {"isPremium": true}}}), None),
             Err(Error::AccessDenied { .. })
         ));
         let master =

@@ -15,9 +15,10 @@ use url::Url;
 use crate::error::{Error, Result};
 use crate::net::Http;
 use crate::provider::{Capabilities, CollectionSummary, Link, Provider, SearchHit, SearchRequest};
-use crate::providers::ProviderContext;
+use crate::providers::{ProviderContext, picture};
 use crate::types::{
     Codec, Collection, Container, Delivery, EntityKind, MediaSource, ProviderId, TrackInfo,
+    VideoSource,
 };
 
 const ID: ProviderId = ProviderId::Twitch;
@@ -271,7 +272,7 @@ impl Twitch {
     }
 
     /// A video, or the recording of a broadcast that is still `live`.
-    async fn video(&self, id: &str, live: bool) -> Result<MediaSource> {
+    async fn video(&self, id: &str, live: bool) -> Result<(MediaSource, Streams)> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Data {
@@ -283,11 +284,17 @@ impl Twitch {
         let access = access.ok_or_else(|| missing("video"))?;
         let grant = grant(&access)?;
         let path = format!("vod/{id}.m3u8");
-        Ok(hls(self.playlist(&path, &access).await?, live, &grant))
+        self.playlist(&path, &access, live, &grant).await
     }
 
-    /// The playlist with the audio alone, or else the smallest picture.
-    async fn playlist(&self, path: &str, access: &Access) -> Result<String> {
+    /// The playlist of all renditions.
+    async fn playlist(
+        &self,
+        path: &str,
+        access: &Access,
+        live: bool,
+        grant: &Grant,
+    ) -> Result<(MediaSource, Streams)> {
         let mut url = Url::parse("https://usher.ttvnw.net/")
             .and_then(|base| base.join(path))
             .map_err(|_| Error::parse(ID, "invalid address"))?;
@@ -302,7 +309,92 @@ impl Twitch {
             }
             other => other?,
         };
-        audio_playlist(&text).ok_or_else(|| Error::parse(ID, "playlist without a stream"))
+        if audio_playlist(&text).is_none() {
+            return Err(Error::parse(ID, "playlist without a stream"));
+        }
+        Ok((hls(url.into(), live, grant), Streams::Playlist(text)))
+    }
+
+    /// What there is of `track`, and how to ask for it. `fields` are those
+    /// wanted of the files of a clip.
+    async fn streams(&self, track: &TrackInfo, fields: &str) -> Result<(MediaSource, Streams)> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Data {
+            stream_playback_access_token: Option<Access>,
+            user: Option<Broadcaster>,
+            clip: Option<Files>,
+        }
+        #[derive(Deserialize)]
+        struct Broadcaster {
+            stream: Option<Broadcast>,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Broadcast {
+            archive_video: Option<Recording>,
+        }
+        #[derive(Deserialize)]
+        struct Recording {
+            id: String,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Files {
+            playback_access_token: Option<Access>,
+            #[serde(default)]
+            video_qualities: Vec<File>,
+        }
+        let (query, id) = match track.id.split_once('/') {
+            None => (
+                format!(
+                    "query($id:String!){{streamPlaybackAccessToken(channelName:$id,{ACCESS} \
+                     user(login:$id){{stream{{archiveVideo{{id}}}}}}}}"
+                ),
+                track.id.as_str(),
+            ),
+            Some(("video", id)) => return self.video(id, false).await,
+            Some(("clip", slug)) => (
+                format!(
+                    "query($id:ID!){{clip(slug:$id){{playbackAccessToken({ACCESS} \
+                     videoQualities{{{fields}}}}}}}"
+                ),
+                slug,
+            ),
+            Some(_) => return Err(missing("video")),
+        };
+        let data: Data = self.ask_access(&query, &json!({"id": id})).await?;
+        if let Some(access) = data.stream_playback_access_token {
+            let grant = grant(&access)?;
+            let stream = data.user.and_then(|user| user.stream);
+            let recording = stream.and_then(|stream| stream.archive_video);
+            // Half a minute of advertisements comes before the broadcast, and
+            // none before its public recording, some seconds behind it.
+            if let Some(recording) = recording.filter(|_| !grant.hide_ads) {
+                match self.video(&recording.id, true).await {
+                    Ok(found) => return Ok(found),
+                    Err(error) => tracing::debug!(%error, "the recording is not public"),
+                }
+            }
+            let path = format!("api/channel/hls/{id}.m3u8");
+            return self.playlist(&path, &access, true, &grant).await;
+        }
+        let files = data.clip.ok_or_else(|| missing("video"))?;
+        let access = files.playback_access_token.ok_or_else(|| missing("clip"))?;
+        let grant = grant(&access)?;
+        let mut source = hls(String::new(), false, &grant);
+        source.delivery = Delivery::Progressive;
+        source.container = Container::Mp4;
+        let mut files = files.video_qualities;
+        for url in files.iter_mut().filter_map(|file| file.url.as_mut()) {
+            let mut signed = Url::parse(url).map_err(|_| Error::parse(ID, "address of a clip"))?;
+            signed
+                .query_pairs_mut()
+                .append_pair("sig", &access.signature)
+                .append_pair("token", &access.value);
+            *url = signed.into();
+        }
+        Ok((source, Streams::Files(files)))
     }
 }
 
@@ -323,6 +415,21 @@ impl Answer {
         .ok_or_else(|| Error::unavailable(ID, "no answer"))
         .and_then(|data| serde_json::from_value(data).map_err(|_| Error::parse(ID, "answer")))
     }
+}
+
+enum Streams {
+    /// All renditions, as an HLS playlist.
+    Playlist(String),
+    /// From the largest picture to the smallest, with the same sound.
+    Files(Vec<File>),
+}
+
+#[derive(Deserialize)]
+struct File {
+    #[serde(rename = "sourceURL")]
+    url: Option<String>,
+    /// The lines of the picture.
+    quality: Option<String>,
 }
 
 fn missing(what: &str) -> Error {
@@ -479,6 +586,7 @@ impl Provider for Twitch {
             search_artists: true,
             collections: true,
             audio: true,
+            video: true,
             ..Capabilities::default()
         }
     }
@@ -665,91 +773,37 @@ impl Provider for Twitch {
     }
 
     async fn resolve_audio(&self, track: &TrackInfo) -> Result<MediaSource> {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Data {
-            stream_playback_access_token: Option<Access>,
-            user: Option<Broadcaster>,
-            clip: Option<Files>,
-        }
-        #[derive(Deserialize)]
-        struct Broadcaster {
-            stream: Option<Broadcast>,
-        }
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Broadcast {
-            archive_video: Option<Recording>,
-        }
-        #[derive(Deserialize)]
-        struct Recording {
-            id: String,
-        }
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Files {
-            playback_access_token: Option<Access>,
-            #[serde(default)]
-            video_qualities: Vec<File>,
-        }
-        #[derive(Deserialize)]
-        struct File {
-            #[serde(rename = "sourceURL")]
-            url: Option<String>,
-        }
-        let (query, id) = match track.id.split_once('/') {
-            None => (
-                format!(
-                    "query($id:String!){{streamPlaybackAccessToken(channelName:$id,{ACCESS} \
-                     user(login:$id){{stream{{archiveVideo{{id}}}}}}}}"
-                ),
-                track.id.as_str(),
-            ),
-            Some(("video", id)) => return self.video(id, false).await,
-            Some(("clip", slug)) => (
-                format!(
-                    "query($id:ID!){{clip(slug:$id){{playbackAccessToken({ACCESS} \
-                     videoQualities{{sourceURL}}}}}}"
-                ),
-                slug,
-            ),
-            Some(_) => return Err(missing("video")),
+        let (mut source, streams) = self.streams(track, "sourceURL").await?;
+        let url = match streams {
+            Streams::Playlist(master) => audio_playlist(&master),
+            Streams::Files(files) => files.into_iter().filter_map(|f| f.url).next_back(),
         };
-        let data: Data = self.ask_access(&query, &json!({"id": id})).await?;
-        if let Some(access) = data.stream_playback_access_token {
-            let grant = grant(&access)?;
-            let stream = data.user.and_then(|user| user.stream);
-            let recording = stream.and_then(|stream| stream.archive_video);
-            // Half a minute of advertisements comes before the broadcast, and
-            // none before its public recording, some seconds behind it.
-            if let Some(recording) = recording.filter(|_| !grant.hide_ads) {
-                match self.video(&recording.id, true).await {
-                    Ok(source) => return Ok(source),
-                    Err(error) => tracing::debug!(%error, "the recording is not public"),
-                }
-            }
-            let path = format!("api/channel/hls/{id}.m3u8");
-            return Ok(hls(self.playlist(&path, &access).await?, true, &grant));
-        }
-        let files = data.clip.ok_or_else(|| missing("video"))?;
-        let access = files.playback_access_token.ok_or_else(|| missing("clip"))?;
-        let grant = grant(&access)?;
-        // From the largest picture to the smallest, with the same sound.
-        let file = files
-            .video_qualities
-            .into_iter()
-            .filter_map(|f| f.url)
-            .next_back();
-        let mut url = file
-            .and_then(|url| Url::parse(&url).ok())
-            .ok_or_else(|| Error::parse(ID, "clip without a file"))?;
-        url.query_pairs_mut()
-            .append_pair("sig", &access.signature)
-            .append_pair("token", &access.value);
-        let mut source = hls(url.into(), false, &grant);
-        source.delivery = Delivery::Progressive;
-        source.container = Container::Mp4;
+        source.url = url.ok_or_else(|| Error::parse(ID, "clip without a file"))?;
         Ok(source)
+    }
+
+    async fn resolve_video(
+        &self,
+        track: &TrackInfo,
+        max_height: Option<u32>,
+    ) -> Result<VideoSource> {
+        let (source, streams) = self.streams(track, "sourceURL quality").await?;
+        let all = match streams {
+            Streams::Playlist(master) => picture::variants(&master, &source),
+            Streams::Files(files) => {
+                let video = |file: File| {
+                    let mut video = VideoSource::from(source.clone());
+                    video.url = file.url?;
+                    video.height = file.quality.and_then(|lines| lines.parse().ok());
+                    Some(video)
+                };
+                files.into_iter().filter_map(video).collect()
+            }
+        };
+        picture::best(all, max_height, |video| video).ok_or_else(|| Error::NotPlayable {
+            provider: ID,
+            found: "a stream without a picture".into(),
+        })
     }
 
     /// Whether links play. Twitch refuses searches at times, and links do not

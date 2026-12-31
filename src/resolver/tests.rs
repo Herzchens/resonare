@@ -17,6 +17,7 @@ struct Fake {
     asked_as: Option<&'static str>,
     fail_audio: bool,
     audio_calls: AtomicUsize,
+    video_calls: AtomicUsize,
     searches: AtomicUsize,
     /// Searches announced before they came.
     expected: AtomicUsize,
@@ -56,6 +57,7 @@ impl Fake {
             fail_audio: false,
             asked_as: None,
             audio_calls: AtomicUsize::new(0),
+            video_calls: AtomicUsize::new(0),
             searches: AtomicUsize::new(0),
             expected: AtomicUsize::new(0),
             warmed: AtomicUsize::new(0),
@@ -82,6 +84,7 @@ impl Provider for Fake {
         Capabilities {
             search: true,
             audio: self.audio,
+            video: self.audio,
             related: !self.radio.is_empty(),
             ..Capabilities::default()
         }
@@ -121,6 +124,14 @@ impl Provider for Fake {
             .find(|t| t.id == id)
             .cloned()
             .ok_or_else(|| Error::NotFound(id.into()))
+    }
+    async fn resolve_video(&self, track: &TrackInfo, _: Option<u32>) -> Result<VideoSource> {
+        self.video_calls.fetch_add(1, Ordering::SeqCst);
+        if self.fail_audio {
+            return Err(Error::Timeout);
+        }
+        let url = format!("https://cdn.example.com/{}.mp4", track.id);
+        Ok(MediaSource::progressive(self.id, url).into())
     }
     async fn resolve_audio(&self, track: &TrackInfo) -> Result<MediaSource> {
         self.audio_calls.fetch_add(1, Ordering::SeqCst);
@@ -209,6 +220,28 @@ async fn metadata_only_track_falls_back_to_verified_recording_only() {
 }
 
 /// Covers and concerts are often put before the recording they are of.
+/// Who wants the sound pays for nothing else.
+#[tokio::test]
+async fn a_picture_is_looked_for_only_when_asked_for() {
+    let youtube = Arc::new(Fake::new(YouTube, true, vec![]));
+    let soundcloud = Arc::new(Fake::new(ProviderId::SoundCloud, false, vec![]));
+    let r = resolver(vec![youtube.clone(), soundcloud.clone()]);
+    let calls = || [&youtube.audio_calls, &youtube.video_calls].map(|c| c.load(Ordering::SeqCst));
+    let song = track(YouTube, "a", "Song", "Artist");
+
+    r.resolve_audio(&song, MatchMode::Exact, &[]).await.unwrap();
+    assert_eq!(calls(), [1, 0]);
+    let video = r.resolve_video(&song, Some(720)).await.unwrap();
+    assert!(video.url.ends_with("/a.mp4") && video.sound);
+    assert_eq!(calls(), [1, 1]);
+
+    let other = track(ProviderId::SoundCloud, "b", "Song", "Artist");
+    let refused = r.resolve_video(&other, None).await;
+    assert!(matches!(refused, Err(Error::Unsupported(_))));
+    assert_eq!(soundcloud.video_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(soundcloud.searches.load(Ordering::SeqCst), 0);
+}
+
 #[tokio::test]
 async fn a_recording_is_found_far_down_the_answer() {
     let covers = (0..19).map(|n| track(YouTube, &format!("c{n}"), "Song (Cover)", "Somebody"));
@@ -765,6 +798,21 @@ async fn an_offline_provider_is_left_out_until_it_is_brought_back() {
             .await
             .is_ok()
     );
+}
+
+#[tokio::test]
+async fn a_health_check_ends_a_pause_after_failed_pictures() {
+    let mut youtube = Fake::new(YouTube, true, vec![]);
+    youtube.fail_audio = true;
+    let r = resolver(vec![Arc::new(youtube)]);
+    for id in ["a", "b", "c"] {
+        let song = track(YouTube, id, "Song", "Artist");
+        assert!(r.resolve_video(&song, None).await.is_err());
+    }
+    let available = || r.status().iter().all(ProviderStatus::is_available);
+    assert!(!available());
+    r.health_check(YouTube).await.unwrap();
+    assert!(available());
 }
 
 #[tokio::test]
@@ -1331,4 +1379,23 @@ async fn a_web_page_nobody_knows_is_still_called_one() {
     let options = ResolveOptions::default();
     let error = r.resolve("https://example.com/", &options).await;
     assert!(matches!(error, Err(Error::NotPlayable { .. })), "{error:?}");
+}
+
+#[cfg(all(feature = "live-tests", feature = "all-providers"))]
+#[tokio::test]
+async fn live_pictures() {
+    let r = Resonare::new(ResonareConfig::default()).unwrap();
+    for (provider, id, sound) in [
+        (YouTube, "dQw4w9WgXcQ", false),
+        (ProviderId::Bilibili, "BV1Yt411u7UD", false),
+        (ProviderId::NicoNico, "sm9", true),
+        (ProviderId::TikTok, "6718335390845095173", true),
+        (ProviderId::Facebook, "10153231379946729", true),
+    ] {
+        let video = r
+            .resolve_video(&track(provider, id, "", ""), Some(720))
+            .await;
+        let video = video.unwrap_or_else(|e| panic!("{provider}: {e}"));
+        assert_eq!(video.sound, sound, "{video:?}");
+    }
 }

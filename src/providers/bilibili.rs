@@ -19,8 +19,10 @@ use crate::config::{CacheSettings, ResonareConfig};
 use crate::error::{Error, Result};
 use crate::net::Http;
 use crate::provider::{Capabilities, Link, Provider, SearchHit, SearchRequest};
-use crate::providers::ProviderContext;
-use crate::types::{Codec, Collection, Container, EntityKind, MediaSource, ProviderId, TrackInfo};
+use crate::providers::{ProviderContext, picture};
+use crate::types::{
+    Codec, Collection, Container, EntityKind, MediaSource, ProviderId, TrackInfo, VideoSource,
+};
 
 const ID: ProviderId = ProviderId::Bilibili;
 const API: &str = "https://api.bilibili.com";
@@ -186,6 +188,19 @@ impl Bilibili {
     }
 
     async fn video_audio(&self, bvid: &str, page: usize) -> Result<MediaSource> {
+        let (play, full) = self.playurl(bvid, page, &[]).await?;
+        let source = media_from_playurl(&play, full)?;
+        let others = best_audio(&play).map(mirrors).unwrap_or_default();
+        self.streamable(source, others).await
+    }
+
+    /// Where the streams of a video are, and how long it is.
+    async fn playurl(
+        &self,
+        bvid: &str,
+        page: usize,
+        extra: &[(&str, &str)],
+    ) -> Result<(Value, Option<Duration>)> {
         let video = self.video(bvid).await?;
         check_rights(&video)?;
         let part = &video["pages"][page - 1];
@@ -194,14 +209,10 @@ impl Bilibili {
             .ok_or_else(|| Error::NotFound(format!("{ID}: no such page")))?
             .to_string();
         let bvid = text(&video["bvid"]).ok_or_else(|| Error::parse(ID, "video without bvid"))?;
-        let play = self
-            .signed(
-                "/x/player/wbi/playurl",
-                &[("bvid", &bvid), ("cid", &cid), ("fnval", "16")],
-            )
-            .await?;
-        let source = media_from_playurl(&play, part["duration"].as_u64().map(Duration::from_secs))?;
-        self.streamable(source, mirrors(&play)).await
+        let mut query = vec![("bvid", bvid.as_str()), ("cid", &cid), ("fnval", "16")];
+        query.extend_from_slice(extra);
+        let play = self.signed("/x/player/wbi/playurl", &query).await?;
+        Ok((play, part["duration"].as_u64().map(Duration::from_secs)))
     }
 
     /// The first address that serves an open-ended range, which is how a
@@ -436,29 +447,65 @@ fn stream(url: &str) -> MediaSource {
     source
 }
 
-fn media_from_playurl(play: &Value, full: Option<Duration>) -> Result<MediaSource> {
+fn whole(play: &Value, full: Option<Duration>) -> Result<()> {
     let served = play["timelength"].as_u64().map(Duration::from_millis);
-    if let (Some(served), Some(full)) = (served, full)
-        && served + PREVIEW_TOLERANCE < full
-    {
-        return Err(Error::denied(ID, "only a preview is offered"));
+    match (served, full) {
+        (Some(served), Some(full)) if served + PREVIEW_TOLERANCE < full => {
+            Err(Error::denied(ID, "only a preview is offered"))
+        }
+        _ => Ok(()),
     }
-    let best = play["dash"]["audio"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .max_by_key(|a| a["bandwidth"].as_u64());
-    if let Some(audio) = best {
-        let url = audio["baseUrl"]
-            .as_str()
-            .or_else(|| audio["base_url"].as_str())
-            .ok_or_else(|| Error::parse(ID, "audio stream without URL"))?;
-        let mut source = stream(url);
+}
+
+fn best_audio(play: &Value) -> Option<&Value> {
+    let all = play["dash"]["audio"].as_array().into_iter().flatten();
+    all.max_by_key(|a| a["bandwidth"].as_u64())
+}
+
+fn address(stream: &Value) -> Result<&str> {
+    stream["baseUrl"]
+        .as_str()
+        .or_else(|| stream["base_url"].as_str())
+        .ok_or_else(|| Error::parse(ID, "stream without URL"))
+}
+
+/// The best picture of at most `max_height` lines, and its backup addresses.
+fn picture_from_playurl(
+    play: &Value,
+    full: Option<Duration>,
+    max_height: Option<u32>,
+) -> Result<(VideoSource, Vec<String>)> {
+    whole(play, full)?;
+    let number = |v: &Value| v.as_u64().and_then(|n| n.try_into().ok());
+    let mut all = Vec::new();
+    for entry in play["dash"]["video"].as_array().into_iter().flatten() {
+        let mut video = VideoSource::from(stream(address(entry)?));
+        video.codec = picture::codec(entry["codecs"].as_str().unwrap_or_default());
+        video.width = number(&entry["width"]);
+        video.height = number(&entry["height"]);
+        video.bitrate_bps = number(&entry["bandwidth"]);
+        video.sound = false;
+        all.push((video, entry));
+    }
+    match picture::best(all, max_height, |(video, _)| video) {
+        Some((video, entry)) => Ok((video, mirrors(entry))),
+        None => Ok((VideoSource::from(single_file(play)?), Vec::new())),
+    }
+}
+
+fn media_from_playurl(play: &Value, full: Option<Duration>) -> Result<MediaSource> {
+    whole(play, full)?;
+    if let Some(audio) = best_audio(play) {
+        let mut source = stream(address(audio)?);
         source.bitrate_bps = audio["bandwidth"]
             .as_u64()
             .and_then(|b| u32::try_from(b).ok());
         return Ok(source);
     }
+    single_file(play)
+}
+
+fn single_file(play: &Value) -> Result<MediaSource> {
     // Old uploads only have a single muxed MP4.
     match play["durl"].as_array().map(Vec::as_slice) {
         Some([only])
@@ -478,22 +525,15 @@ fn media_from_playurl(play: &Value, full: Option<Duration>) -> Result<MediaSourc
     }
 }
 
-/// The backup addresses of the audio stream `media_from_playurl` chose.
-fn mirrors(play: &Value) -> Vec<String> {
-    let best = play["dash"]["audio"]
-        .as_array()
+/// The backup addresses of a stream.
+fn mirrors(stream: &Value) -> Vec<String> {
+    let others = stream["backupUrl"].as_array();
+    let others = others.or_else(|| stream["backup_url"].as_array());
+    others
         .into_iter()
         .flatten()
-        .max_by_key(|a| a["bandwidth"].as_u64());
-    best.and_then(|a| {
-        a["backupUrl"]
-            .as_array()
-            .or_else(|| a["backup_url"].as_array())
-    })
-    .into_iter()
-    .flatten()
-    .filter_map(|u| u.as_str().map(str::to_owned))
-    .collect()
+        .filter_map(|u| u.as_str().map(str::to_owned))
+        .collect()
 }
 
 fn media_from_zone(data: &Value) -> Result<MediaSource> {
@@ -636,6 +676,7 @@ impl Provider for Bilibili {
             search_playlists: false,
             collections: true,
             audio: true,
+            video: true,
             related: true,
             requires_auth: false,
         }
@@ -911,6 +952,30 @@ impl Provider for Bilibili {
             TrackRef::Audio(sid) => self.zone_audio(sid).await,
             TrackRef::Video { id, page } => self.video_audio(id, page).await,
         }
+    }
+
+    async fn resolve_video(
+        &self,
+        track: &TrackInfo,
+        max_height: Option<u32>,
+    ) -> Result<VideoSource> {
+        let TrackRef::Video { id, page } = track_ref(&track.id)? else {
+            return Err(Error::NotPlayable {
+                provider: ID,
+                found: "a song without a picture".into(),
+            });
+        };
+        // Large pictures are only listed when asked for.
+        let (play, full) = self
+            .playurl(id, page, &[("qn", "120"), ("fourk", "1")])
+            .await?;
+        let (video, others) = picture_from_playurl(&play, full, max_height)?;
+        let media = self.streamable(stream(&video.url), others).await?;
+        Ok(VideoSource {
+            url: media.url,
+            expires_at: media.expires_at,
+            ..video
+        })
     }
 
     async fn related(&self, seed: &TrackInfo, limit: usize) -> Result<Vec<TrackInfo>> {
@@ -1261,6 +1326,21 @@ mod tests {
         assert!(source.expires_at.is_some());
         assert!(source.headers.iter().any(|(k, _)| k == "Referer"));
         assert!(media_from_playurl(&play, Some(Duration::from_secs(600))).is_err());
+        let play = json!({"timelength": 180_000, "dash": {"video": [
+            {"baseUrl": "https://c/480", "width": 852, "height": 480, "bandwidth": 9,
+             "codecs": "hev1.1.6.L120", "backupUrl": ["https://d/480"]},
+            {"baseUrl": "https://c/360", "width": 640, "height": 360, "bandwidth": 5,
+             "codecs": "avc1.64001E", "backupUrl": []},
+        ]}});
+        let (video, others) = picture_from_playurl(&play, None, None).unwrap();
+        assert_eq!((video.height, video.sound), (Some(480), false));
+        assert_eq!(others, ["https://d/480"]);
+        let (video, _) = picture_from_playurl(&play, None, Some(360)).unwrap();
+        assert_eq!(video.url, "https://c/360");
+        // Old uploads are one file with both.
+        let old = json!({"format": "mp4", "durl": [{"url": "https://c/old", "size": 7}]});
+        let (video, _) = picture_from_playurl(&old, None, None).unwrap();
+        assert_eq!((video.content_length, video.sound), (Some(7), true));
         assert!(media_from_zone(&json!({"type": -1, "cdns": ["https://x"]})).is_err());
         assert!(check_rights(&json!({"rights": {"ugc_pay": 1}})).is_err());
         assert!(matches!(

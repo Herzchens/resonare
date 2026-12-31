@@ -200,6 +200,7 @@ impl Provider for Deezer {
             search_playlists: true,
             collections: true,
             audio: false,
+            video: false,
             related: true,
             requires_auth: false,
         }

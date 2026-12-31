@@ -36,6 +36,15 @@ pub mod jamendo;
 pub mod netease;
 #[cfg(feature = "niconico")]
 pub mod niconico;
+#[cfg(any(
+    feature = "bilibili",
+    feature = "facebook",
+    feature = "niconico",
+    feature = "tiktok",
+    feature = "twitch",
+    feature = "youtube",
+))]
+mod picture;
 #[cfg(feature = "qqmusic")]
 pub mod qqmusic;
 #[cfg(feature = "radio")]

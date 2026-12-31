@@ -302,6 +302,7 @@ impl Provider for NetEase {
             search_playlists: true,
             collections: true,
             audio: true,
+            video: false,
             related: false,
             requires_auth: false,
         }

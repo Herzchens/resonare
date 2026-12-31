@@ -22,17 +22,14 @@ use self::session::Shared;
 use crate::error::{Error, Result};
 use crate::provider::{Capabilities, Link, Provider, SearchHit, SearchRequest};
 use crate::providers::ProviderContext;
-use crate::types::{Collection, MediaSource, ProviderId, TrackInfo};
+use crate::types::{Collection, MediaSource, ProviderId, TrackInfo, VideoSource};
 
 /// A long-lived public video used to prove that audio is delivered.
 const HEALTH_VIDEO: &str = "jNQXAC9IVRw";
 const HEALTH_QUERY: &str = "never gonna give you up";
 
-async fn resolve_audio(
-    shared: &Shared,
-    provider: ProviderId,
-    track: &TrackInfo,
-) -> Result<MediaSource> {
+/// Refuses what no stream can be found for.
+fn check(provider: ProviderId, track: &TrackInfo) -> Result<()> {
     if !matches!(
         track.provider,
         ProviderId::YouTube | ProviderId::YouTubeMusic
@@ -45,12 +42,13 @@ async fn resolve_audio(
     if !urls::is_video_id(&track.id) {
         return Err(Error::NotFound(format!("{provider}: invalid video id")));
     }
-    tokio::time::timeout(
-        stream::RESOLVE_BUDGET,
-        stream::resolve(shared, provider, &track.id),
-    )
-    .await
-    .map_err(|_| Error::Timeout)?
+    Ok(())
+}
+
+async fn within_budget<T>(found: impl Future<Output = Result<T>>) -> Result<T> {
+    tokio::time::timeout(stream::RESOLVE_BUDGET, found)
+        .await
+        .map_err(|_| Error::Timeout)?
 }
 
 /// Search answers and a known item delivers audio bytes.
@@ -59,13 +57,9 @@ async fn health(shared: &Shared, provider: ProviderId) -> Result<()> {
     if hits.is_empty() {
         return Err(Error::unavailable(provider, "search returned nothing"));
     }
-    tokio::time::timeout(
-        stream::RESOLVE_BUDGET,
-        stream::resolve(shared, provider, HEALTH_VIDEO),
-    )
-    .await
-    .map_err(|_| Error::Timeout)?
-    .map(drop)
+    within_budget(stream::resolve(shared, provider, HEALTH_VIDEO))
+        .await
+        .map(drop)
 }
 
 macro_rules! youtube_provider {
@@ -116,6 +110,7 @@ macro_rules! youtube_provider {
                     search_playlists: true,
                     collections: true,
                     audio: true,
+                    video: true,
                     related: true,
                     requires_auth: false,
                 }
@@ -143,7 +138,18 @@ macro_rules! youtube_provider {
             }
 
             async fn resolve_audio(&self, track: &TrackInfo) -> Result<MediaSource> {
-                resolve_audio(&self.shared, $id, track).await
+                check($id, track)?;
+                within_budget(stream::resolve(&self.shared, $id, &track.id)).await
+            }
+
+            async fn resolve_video(
+                &self,
+                track: &TrackInfo,
+                max_height: Option<u32>,
+            ) -> Result<VideoSource> {
+                check($id, track)?;
+                let found = stream::resolve_video(&self.shared, $id, &track.id, max_height);
+                within_budget(found).await
             }
 
             async fn related(&self, seed: &TrackInfo, limit: usize) -> Result<Vec<TrackInfo>> {

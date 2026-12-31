@@ -409,6 +409,7 @@ impl Provider for Audiomack {
             search_playlists: false,
             collections: ready,
             audio: ready,
+            video: false,
             related: false,
             requires_auth: true,
         }

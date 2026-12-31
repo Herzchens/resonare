@@ -14,8 +14,8 @@ use crate::cache::Described;
 use crate::error::{Error, Result};
 use crate::net::Http;
 use crate::provider::{Capabilities, Link, Provider};
-use crate::providers::ProviderContext;
-use crate::types::{Codec, Container, EntityKind, MediaSource, ProviderId, TrackInfo};
+use crate::providers::{ProviderContext, picture};
+use crate::types::{Codec, Container, EntityKind, MediaSource, ProviderId, TrackInfo, VideoSource};
 
 const ID: ProviderId = ProviderId::TikTok;
 const AGENT: &str = concat!("resonare/", env!("CARGO_PKG_VERSION"));
@@ -131,12 +131,15 @@ struct ItemVideo {
 #[serde(rename_all = "PascalCase")]
 struct ItemRendition {
     bitrate: Option<u64>,
+    codec_type: Option<String>,
     play_addr: Option<ItemFile>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct ItemFile {
+    width: Option<u32>,
+    height: Option<u32>,
     #[serde(default)]
     url_list: Option<Vec<String>>,
 }
@@ -173,11 +176,21 @@ struct Video {
 #[derive(Deserialize)]
 struct Rendition {
     bit_rate: Option<u64>,
+    #[serde(default)]
+    is_h265: Flag,
+    #[serde(default)]
+    is_bytevc1: Flag,
     play_addr: Option<File>,
 }
 
-#[derive(Deserialize)]
+/// The feed says 0 or 1.
+#[derive(Clone, Copy, Default, PartialEq, Deserialize)]
+struct Flag(u8);
+
+#[derive(Default, Deserialize)]
 struct File {
+    width: Option<u32>,
+    height: Option<u32>,
     #[serde(default)]
     url_list: Option<Vec<String>>,
 }
@@ -187,6 +200,7 @@ impl File {
         let url = url.filter(|url| !url.is_empty())?;
         Some(Self {
             url_list: Some(vec![url]),
+            ..Self::default()
         })
     }
 
@@ -267,7 +281,11 @@ impl Item {
         let video = self.video.map(|video| {
             let rendition = |r: ItemRendition| Rendition {
                 bit_rate: r.bitrate,
+                is_h265: Flag(r.codec_type.is_some_and(|c| c.starts_with("h265")).into()),
+                is_bytevc1: Flag::default(),
                 play_addr: r.play_addr.map(|file| File {
+                    width: file.width,
+                    height: file.height,
                     url_list: file.url_list,
                 }),
             };
@@ -362,6 +380,44 @@ impl Post {
             source.codec = Codec::Aac;
             source
         };
+        self.address(&mut source);
+        Ok(source)
+    }
+
+    fn picture(&self, max_height: Option<u32>) -> Result<VideoSource> {
+        let video = self.video.as_ref();
+        let video = video.filter(|_| self.image_post_info.is_none());
+        let found = |file: &File| {
+            let mut media = MediaSource::progressive(ID, file.url()?);
+            media.container = Container::Mp4;
+            self.address(&mut media);
+            let mut found = VideoSource::from(media);
+            (found.width, found.height) = (file.width, file.height);
+            Some(found)
+        };
+        let all = video
+            .and_then(|v| v.bit_rate.as_deref())
+            .unwrap_or_default();
+        let all = all.iter().filter_map(|r| {
+            let mut found = found(r.play_addr.as_ref()?)?;
+            let one = Flag(1);
+            found.codec = match r.is_h265 == one || r.is_bytevc1 == one {
+                true => picture::codec("h265"),
+                false => picture::codec("h264"),
+            };
+            found.bitrate_bps = r.bit_rate.and_then(|rate| rate.try_into().ok());
+            Some(found)
+        });
+        picture::best(all.collect(), max_height, |video| video)
+            .or_else(|| found(video?.play_addr.as_ref()?))
+            .ok_or_else(|| Error::NotPlayable {
+                provider: ID,
+                found: "a post without a video".into(),
+            })
+    }
+
+    /// Adds what the host of the address wants, and until when it holds.
+    fn address(&self, source: &mut MediaSource) {
         source.expires_at = expiry(&source.url);
         let site = Url::parse(&source.url).ok();
         let site = site.is_some_and(|url| url.host_str().is_some_and(is_tiktok));
@@ -372,7 +428,6 @@ impl Post {
                 ("Cookie".into(), cookie.clone()),
             ];
         }
-        Ok(source)
     }
 
     /// The first line of what was written with the post.
@@ -525,6 +580,7 @@ impl Provider for TikTok {
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             audio: true,
+            video: true,
             ..Capabilities::default()
         }
     }
@@ -558,6 +614,14 @@ impl Provider for TikTok {
         self.post(&track.id).await?.source()
     }
 
+    async fn resolve_video(
+        &self,
+        track: &TrackInfo,
+        max_height: Option<u32>,
+    ) -> Result<VideoSource> {
+        self.post(&track.id).await?.picture(max_height)
+    }
+
     /// Reads a video that has been up since 2019.
     async fn health(&self) -> Result<()> {
         self.post("6718335390845095173").await?.source().map(drop)
@@ -567,6 +631,7 @@ impl Provider for TikTok {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::VideoCodec;
     use serde_json::{Value, json};
 
     const VIDEO: &str = "7431473521395584288";
@@ -713,6 +778,31 @@ mod tests {
         assert_eq!(plays(pictures.clone()), ("song".into(), Codec::Mp3));
         let track = read(pictures).track();
         assert_eq!(track.duration, Some(Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn the_picture_is_the_best_within_the_limit() {
+        let mut video = post(own());
+        video["video"]["bit_rate"] = json!([
+            { "bit_rate": 900_000, "is_h265": 0, "play_addr": file("large") },
+            { "bit_rate": 200_000, "is_h265": 1, "play_addr": file("small") },
+        ]);
+        for (at, width) in [(0, 1080), (1, 576)] {
+            video["video"]["bit_rate"][at]["play_addr"]["width"] = json!(width);
+            video["video"]["bit_rate"][at]["play_addr"]["height"] = json!(width * 16 / 9);
+        }
+        let video = read(video);
+        let large = video.picture(None).unwrap();
+        assert!(large.url.contains("/large") && large.sound && large.expires_at.is_some());
+        assert_eq!((large.codec, large.width), (VideoCodec::H264, Some(1080)));
+        let small = video.picture(Some(720)).unwrap();
+        assert!(small.url.contains("/small"));
+        assert_eq!(small.codec, VideoCodec::H265);
+
+        let mut pictures = post(song());
+        pictures["image_post_info"] = json!({ "images": [] });
+        let none = read(pictures).picture(None);
+        assert!(matches!(none, Err(Error::NotPlayable { .. })));
     }
 
     #[test]

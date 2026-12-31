@@ -12,8 +12,8 @@ use crate::error::{Error, Result};
 use crate::html::unescape;
 use crate::net::Http;
 use crate::provider::{Capabilities, Link, Provider};
-use crate::providers::ProviderContext;
-use crate::types::{Codec, Container, EntityKind, MediaSource, ProviderId, TrackInfo};
+use crate::providers::{ProviderContext, picture};
+use crate::types::{Codec, Container, EntityKind, MediaSource, ProviderId, TrackInfo, VideoSource};
 
 const ID: ProviderId = ProviderId::Facebook;
 /// What a page calls the sound of a video in which it knows no song. Pages are
@@ -112,28 +112,40 @@ fn expiry(url: &str) -> Option<SystemTime> {
     SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(seconds))
 }
 
+fn attribute<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+    let (_, rest) = tag.split_once(&format!(" {name}=\""))?;
+    rest.split('"').next()
+}
+
+/// The streams of one `kind`, as their tags and addresses.
+fn streams<'a>(manifest: &'a str, kind: &'a str) -> impl Iterator<Item = (&'a str, String)> {
+    let parts = manifest.split("<Representation").skip(1);
+    parts.filter_map(move |part| {
+        let (tag, body) = part.split_once('>')?;
+        if !attribute(tag, "mimeType")?.starts_with(kind) {
+            return None;
+        }
+        let (_, address) = body.split_once("<BaseURL>")?;
+        Some((tag, unescape(address.split("</BaseURL>").next()?)))
+    })
+}
+
 /// The best sound without a picture, as its address and bits a second.
 fn sound_of(manifest: &str) -> Option<(String, Option<u32>)> {
-    let attribute = |tag: &str, name: &str| {
-        let (_, rest) = tag.split_once(&format!(" {name}=\""))?;
-        Some(rest.split('"').next()?.to_owned())
-    };
-    manifest
-        .split("<Representation")
-        .skip(1)
-        .filter_map(|part| {
-            let (tag, body) = part.split_once('>')?;
-            if !attribute(tag, "mimeType")?.starts_with("audio/") {
-                return None;
-            }
-            let (_, address) = body.split_once("<BaseURL>")?;
-            let address = unescape(address.split("</BaseURL>").next()?);
-            Some((address, attribute(tag, "bandwidth")?.parse().ok()))
-        })
+    streams(manifest, "audio/")
+        .filter_map(|(tag, address)| Some((address, attribute(tag, "bandwidth")?.parse().ok())))
         .max_by_key(|(_, bandwidth)| *bandwidth)
 }
 
-fn source_of(post: &Value) -> Result<MediaSource> {
+fn media(url: String) -> MediaSource {
+    let mut source = MediaSource::progressive(ID, url);
+    source.expires_at = expiry(&source.url);
+    source.container = Container::Mp4;
+    source
+}
+
+/// The files of a video.
+fn files_of(post: &Value) -> Result<&Value> {
     let video = &post["short_form_video_context"]["playback_video"];
     if video["is_live_streaming"].as_bool() == Some(true) {
         return Err(Error::NotPlayable {
@@ -141,7 +153,43 @@ fn source_of(post: &Value) -> Result<MediaSource> {
             found: "a broadcast that is on now".into(),
         });
     }
-    let files = &video["videoDeliveryLegacyFields"];
+    Ok(&video["videoDeliveryLegacyFields"])
+}
+
+fn no_file() -> Error {
+    Error::NotPlayable {
+        provider: ID,
+        found: "a video without a file".into(),
+    }
+}
+
+fn picture_of(post: &Value, max_height: Option<u32>) -> Result<VideoSource> {
+    let files = files_of(post)?;
+    let manifest = files["dash_manifest_xml_string"].as_str();
+    let all = manifest.into_iter().flat_map(|m| streams(m, "video/"));
+    let all = all.map(|(tag, address)| {
+        let number = |name: &str| attribute(tag, name)?.parse().ok();
+        let mut video = VideoSource::from(media(address));
+        video.codec = picture::codec(attribute(tag, "codecs").unwrap_or_default());
+        video.width = number("width");
+        video.height = number("height");
+        video.bitrate_bps = number("bandwidth");
+        video.sound = false;
+        video
+    });
+    // The size of whole files is not said. The large one starts at 720p.
+    let mut names = ["browser_native_hd_url", "browser_native_sd_url"];
+    if max_height.is_some_and(|lines| lines < 720) {
+        names.reverse();
+    }
+    let whole = || names.iter().find_map(|name| files[name].as_str());
+    picture::best(all.collect(), max_height, |video| video)
+        .or_else(|| Some(VideoSource::from(media(whole()?.to_owned()))))
+        .ok_or_else(no_file)
+}
+
+fn source_of(post: &Value) -> Result<MediaSource> {
+    let files = files_of(post)?;
     let sound = files["dash_manifest_xml_string"]
         .as_str()
         .and_then(sound_of);
@@ -150,13 +198,8 @@ fn source_of(post: &Value) -> Result<MediaSource> {
         .iter()
         .find_map(|name| files[name].as_str())
         .map(|url| (url.to_owned(), None));
-    let (url, bitrate) = sound.or(whole).ok_or_else(|| Error::NotPlayable {
-        provider: ID,
-        found: "a video without a file".into(),
-    })?;
-    let mut source = MediaSource::progressive(ID, url);
-    source.expires_at = expiry(&source.url);
-    source.container = Container::Mp4;
+    let (url, bitrate) = sound.or(whole).ok_or_else(no_file)?;
+    let mut source = media(url);
     source.codec = Codec::Aac;
     source.bitrate_bps = bitrate;
     Ok(source)
@@ -251,6 +294,7 @@ impl Provider for Facebook {
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             audio: true,
+            video: true,
             ..Capabilities::default()
         }
     }
@@ -282,6 +326,14 @@ impl Provider for Facebook {
             return Ok(source);
         }
         source_of(&self.post(&track.id).await?)
+    }
+
+    async fn resolve_video(
+        &self,
+        track: &TrackInfo,
+        max_height: Option<u32>,
+    ) -> Result<VideoSource> {
+        picture_of(&self.post(&track.id).await?, max_height)
     }
 
     /// Reads a video of Facebook's own page, up since 2014.
@@ -426,6 +478,22 @@ mod tests {
         }
         let error = post_of("<html>Bad gateway</html>", VIDEO).unwrap_err();
         assert!(matches!(error, Error::Parse { .. }), "{error}");
+    }
+
+    #[test]
+    fn the_picture_has_no_sound_unless_it_is_in_a_whole_file() {
+        let mut post = post(VIDEO, None);
+        let picture = picture_of(&post, None).unwrap();
+        assert_eq!(picture.url, "https://video.example/v.mp4?oe=6A000000");
+        assert_eq!(picture.bitrate_bps, Some(900_000));
+        assert!(!picture.sound);
+
+        let video = &mut post["short_form_video_context"]["playback_video"];
+        video["videoDeliveryLegacyFields"]["dash_manifest_xml_string"] = Value::Null;
+        for (lines, name) in [(None, "hd"), (Some(1080), "hd"), (Some(480), "sd")] {
+            let whole = picture_of(&post, lines).unwrap();
+            assert!(whole.url.contains(name) && whole.sound, "{lines:?}");
+        }
     }
 
     #[test]

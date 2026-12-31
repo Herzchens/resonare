@@ -334,6 +334,7 @@ impl Provider for AppleMusic {
             search_playlists: false,
             collections: true,
             audio: false,
+            video: false,
             related: false,
             requires_auth: false,
         }

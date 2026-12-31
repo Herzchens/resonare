@@ -349,6 +349,7 @@ impl Provider for QqMusic {
             search_playlists: false,
             collections: true,
             audio: self.cookie().is_some(),
+            video: false,
             related: false,
             requires_auth: true,
         }
