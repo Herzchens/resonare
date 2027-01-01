@@ -9,7 +9,7 @@ Finds music across more than twenty services, for Rust programs.
 [![Downloads](https://img.shields.io/crates/d/resonare?label=Downloads&color=5865F2)](https://crates.io/crates/resonare)
 [![CI](https://github.com/Herzchens/resonare/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Herzchens/resonare/actions/workflows/ci.yml)
 [![Rust](https://img.shields.io/badge/Rust-1.96%2B-B7410E)](https://www.rust-lang.org/)
-[![License](https://img.shields.io/badge/License-MIT%20or%20Apache--2.0-3B82F6)](#license)
+[![License](https://img.shields.io/badge/License-MPL--2.0-3B82F6)](#license)
 
 [Install](#-installation) · [Use](#-use) · [Providers](#-providers) · [Accuracy](#-how-often-it-picks-the-right-song) · [Safety](#-safety) · [Development](#development) · [Docs](https://docs.rs/resonare) · [Issues](https://github.com/Herzchens/resonare/issues)
 
@@ -193,6 +193,6 @@ Tests run against local servers. The `live-tests` feature enables the ones that 
 
 ## License
 
-Licensed under either [Apache-2.0](https://github.com/Herzchens/resonare/blob/main/LICENSE-APACHE) or [MIT](https://github.com/Herzchens/resonare/blob/main/LICENSE-MIT), at your option. Contributions are accepted under the same terms.
+Licensed under the [Mozilla Public License 2.0](https://github.com/Herzchens/resonare/blob/main/LICENSE). You can use Resonare in any program, also a closed one. If you change its files and distribute the result, publish those files under the same license. Contributions are accepted under the same terms.
 
 ⭐ If Resonare is useful to you, [give it a star](https://github.com/Herzchens/resonare): it helps others find it.

@@ -4,7 +4,7 @@
 all-features = true
 
 [licenses]
-# All permissive, as Resonare is MIT or Apache-2.0.
+# All compatible with MPL-2.0, the license of Resonare.
 allow = [
     "0BSD",
     "Apache-2.0",
@@ -15,6 +15,7 @@ allow = [
     "CDLA-Permissive-2.0",
     "ISC",
     "MIT",
+    "MPL-2.0",
     "Unicode-3.0",
     "Unlicense",
     "Zlib",
