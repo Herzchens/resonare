@@ -11,7 +11,7 @@ Finds music across more than twenty services, for Rust programs.
 [![Rust](https://img.shields.io/badge/Rust-1.96%2B-B7410E)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/License-MPL--2.0-3B82F6)](#license)
 
-[Install](#-installation) · [Use](#-use) · [Providers](#-providers) · [Accuracy](#-how-often-it-picks-the-right-song) · [Safety](#-safety) · [Development](#development) · [Docs](https://docs.rs/resonare) · [Issues](https://github.com/Herzchens/resonare/issues)
+[Install](#-installation) · [Use](#-use) · [Providers](#-providers) · [Accuracy](#-how-often-it-picks-the-right-song) · [Safety](#-safety) · [Development](#development) · [Credits](#credits) · [Docs](https://docs.rs/resonare) · [Issues](https://github.com/Herzchens/resonare/issues)
 
 </div>
 
@@ -190,6 +190,14 @@ cargo clippy --all-targets --all-features -- -D warnings
 Before 1.0 a minor version may change the API; [CHANGELOG.md](https://github.com/Herzchens/resonare/blob/main/CHANGELOG.md) says how.
 
 Tests run against local servers. The `live-tests` feature enables the ones that contact real services.
+
+## Credits
+
+Developed by [Herzchens](https://github.com/Herzchens), with thanks to the authors and contributors of:
+
+- [yt-dlp](https://github.com/yt-dlp/yt-dlp) and its solver [ejs](https://github.com/yt-dlp/ejs). The YouTube provider is a port of their methods to Rust.
+- [tiktok-cli](https://github.com/tamnd/tiktok-cli), which showed how to read a TikTok post from its page.
+- [tiktok-api-dl](https://github.com/TobyG74/tiktok-api-dl), for the feed that is asked when the page does not answer.
 
 ## License
 
